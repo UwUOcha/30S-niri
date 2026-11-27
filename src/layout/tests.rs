@@ -4993,6 +4993,7 @@ fn free_view_scroll_does_not_snap_to_column() {
 
         let ws = layout.active_workspace().unwrap();
         match ws.scrolling().view_offset() {
+            crate::layout::scrolling::ViewOffset::Static(x) => *x,
             crate::layout::scrolling::ViewOffset::Animation(anim) => anim.to(),
             other => panic!("unexpected view offset: {other:?}"),
         }
@@ -5046,6 +5047,7 @@ fn free_view_scroll_does_not_snap_with_wide_column() {
 
         let ws = layout.active_workspace().unwrap();
         match ws.scrolling().view_offset() {
+            crate::layout::scrolling::ViewOffset::Static(x) => *x,
             crate::layout::scrolling::ViewOffset::Animation(anim) => anim.to(),
             other => panic!("unexpected view offset: {other:?}"),
         }
@@ -5091,12 +5093,14 @@ fn free_view_scroll_survives_update_config_and_window_commit() {
     check_ops_on_layout(&mut layout, gesture_ops);
 
     let target_before = match layout.active_workspace().unwrap().scrolling().view_offset() {
+        crate::layout::scrolling::ViewOffset::Static(x) => *x,
         crate::layout::scrolling::ViewOffset::Animation(anim) => anim.to(),
         other => panic!("unexpected view offset: {other:?}"),
     };
 
     layout.update_options(options);
     let target_after_cfg = match layout.active_workspace().unwrap().scrolling().view_offset() {
+        crate::layout::scrolling::ViewOffset::Static(x) => *x,
         crate::layout::scrolling::ViewOffset::Animation(anim) => anim.to(),
         other => panic!("unexpected view offset: {other:?}"),
     };
@@ -5104,6 +5108,7 @@ fn free_view_scroll_survives_update_config_and_window_commit() {
 
     check_ops_on_layout(&mut layout, [Op::Communicate(1)]);
     let target_after_commit = match layout.active_workspace().unwrap().scrolling().view_offset() {
+        crate::layout::scrolling::ViewOffset::Static(x) => *x,
         crate::layout::scrolling::ViewOffset::Animation(anim) => anim.to(),
         other => panic!("unexpected view offset: {other:?}"),
     };
@@ -5144,6 +5149,77 @@ fn free_view_scroll_still_snaps_fullscreen_and_pan_view_works() {
         ],
     );
     assert_eq!(layout.active_workspace().unwrap().scrolling().view_pos(), 0.);
+}
+
+#[test]
+fn free_view_scroll_has_no_inertia_on_mouse_drag() {
+    let mut options = Options::default();
+    options.gestures.free_view_scroll = true;
+    options.layout.view_lock = true;
+
+    let mut layout = check_ops_with_options(
+        options,
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(2),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(3),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(4),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(5),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(6),
+            },
+            Op::Communicate(1),
+            Op::Communicate(2),
+            Op::Communicate(3),
+            Op::Communicate(4),
+            Op::Communicate(5),
+            Op::Communicate(6),
+            Op::CompleteAnimations,
+        ],
+    );
+
+    let view_pos_before = layout.active_workspace().unwrap().scrolling().view_pos();
+
+    // Drag across the strip at high velocity (~3125 px/s): must stop at the exact
+    // release position with Static offset and zero inertia.
+    let mut gesture_ops = vec![Op::ViewOffsetGestureBegin {
+        output_idx: 1,
+        workspace_idx: None,
+        is_touchpad: false,
+    }];
+    for i in 0..8 {
+        gesture_ops.push(Op::ViewOffsetGestureUpdate {
+            delta: 50.,
+            timestamp: Duration::from_millis(16 * i),
+            is_touchpad: false,
+        });
+    }
+    gesture_ops.push(Op::ViewOffsetGestureEnd {
+        is_touchpad: Some(false),
+    });
+    check_ops_on_layout(&mut layout, gesture_ops);
+
+    let ws = layout.active_workspace().unwrap();
+    assert!(
+        matches!(
+            ws.scrolling().view_offset(),
+            crate::layout::scrolling::ViewOffset::Static(_)
+        ),
+        "expected static view offset, got {:?}",
+        ws.scrolling().view_offset()
+    );
+    assert!((ws.scrolling().view_pos() - (view_pos_before + 400.)).abs() < 1e-6);
 }
 
 #[test]

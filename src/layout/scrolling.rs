@@ -3606,21 +3606,22 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         // Find the closest snapping point.
         snapping_points.sort_by_key(|snap| NotNan::new(snap.view_pos).unwrap());
 
+        let effective_target_view_pos = if self.options.gestures.free_view_scroll {
+            current_view_pos
+        } else {
+            target_view_pos
+        };
+
         let target_snap = snapping_points
             .iter()
-            .min_by_key(|snap| NotNan::new((snap.view_pos - target_view_pos).abs()).unwrap())
+            .min_by_key(|snap| {
+                NotNan::new((snap.view_pos - effective_target_view_pos).abs()).unwrap()
+            })
             .unwrap();
 
         let final_view_pos = if self.options.gestures.free_view_scroll {
-            let (min_pos, max_pos) =
-                if self.is_centering_focused_column() || snapping_points.len() <= 1 {
-                    self.free_scroll_bounds()
-                } else {
-                    let bound_a = snapping_points.first().unwrap().view_pos;
-                    let bound_b = snapping_points.last().unwrap().view_pos;
-                    (f64::min(bound_a, bound_b), f64::max(bound_a, bound_b))
-                };
-            target_view_pos.clamp(min_pos, max_pos)
+            let (min_pos, max_pos) = self.free_scroll_bounds();
+            current_view_pos.clamp(min_pos, max_pos)
         } else {
             target_snap.view_pos
         };
@@ -3629,7 +3630,12 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
         if !self.is_centering_focused_column() {
             // Focus the furthest window towards the direction of the gesture.
-            if target_view_offset >= current_view_offset {
+            let direction_forward = if self.options.gestures.free_view_scroll {
+                velocity >= 0.
+            } else {
+                target_view_offset >= current_view_offset
+            };
+            if direction_forward {
                 for col_idx in (new_col_idx + 1)..self.columns.len() {
                     let col = &self.columns[col_idx];
                     let col_x = self.column_x(col_idx);
@@ -3717,13 +3723,24 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
         let target_view_offset = final_view_pos - new_col_x;
 
-        self.view_offset = ViewOffset::Animation(Animation::new(
-            self.clock.clone(),
-            current_view_offset + delta,
-            target_view_offset,
-            velocity,
-            self.options.animations.horizontal_view_movement.0,
-        ));
+        if self.options.gestures.free_view_scroll
+            && (final_view_pos - current_view_pos).abs() < 1e-6
+        {
+            self.view_offset = ViewOffset::Static(target_view_offset);
+        } else {
+            let anim_velocity = if self.options.gestures.free_view_scroll {
+                0.
+            } else {
+                velocity
+            };
+            self.view_offset = ViewOffset::Animation(Animation::new(
+                self.clock.clone(),
+                current_view_offset + delta,
+                target_view_offset,
+                anim_velocity,
+                self.options.animations.horizontal_view_movement.0,
+            ));
+        }
 
         // HACK: deal with things like snapping to the right edge of a larger-than-view window.
         if !self.view_lock
