@@ -5521,3 +5521,72 @@ fn center_first_column_centers_with_optional_jitter_and_respects_view_lock() {
     }
     assert!(saw_offset, "jitter never produced a non-zero offset");
 }
+
+#[test]
+fn free_scroll_allows_panning_multiple_columns_offscreen_keeping_outer_column() {
+    let mut options = Options::default();
+    options.gestures.free_view_scroll = true;
+    options.layout.view_lock = true;
+    options.layout.gaps = niri_config::Gaps { min: 16., max: 16. };
+    options.layout.default_column_width = Some(PresetSize::Proportion(0.25));
+
+    let mut layout = check_ops_with_options(
+        options,
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(2),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(3),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(4),
+            },
+            Op::Communicate(1),
+            Op::Communicate(2),
+            Op::Communicate(3),
+            Op::Communicate(4),
+            Op::CompleteAnimations,
+        ],
+    );
+
+    let ws = layout.active_workspace().unwrap();
+    let working_w = ws.working_area().size.w;
+    let col_w = ws.scrolling().tiles().next().unwrap().tile_size().w;
+    let gaps = 16.;
+
+    // Pan far left: the first column should stick at the right edge of the working area,
+    // letting columns 2..4 scroll off-screen to the right.
+    check_ops_on_layout(&mut layout, [Op::PanView(-10_000.), Op::CompleteAnimations]);
+    let min_pos = layout.active_workspace().unwrap().scrolling().view_pos();
+    let expected_min = col_w + gaps - working_w;
+    assert!(
+        (min_pos - expected_min).abs() < 1e-6,
+        "expected first column at right edge ({expected_min}), got {min_pos}"
+    );
+
+    // Pan far right: the last column should stick at the left edge of the working area,
+    // letting columns 1..3 scroll off-screen to the left.
+    check_ops_on_layout(&mut layout, [Op::PanView(20_000.), Op::CompleteAnimations]);
+    let max_pos = layout.active_workspace().unwrap().scrolling().view_pos();
+    let last_x = 3. * (col_w + gaps);
+    let expected_max = last_x - gaps;
+    assert!(
+        (max_pos - expected_max).abs() < 1e-6,
+        "expected last column at left edge ({expected_max}), got {max_pos}"
+    );
+
+    // Closing the only remaining visible column (4) while view-locked must pull column 3
+    // back onto screen instead of leaving an empty viewport.
+    check_ops_on_layout(&mut layout, [Op::CloseWindow(4), Op::CompleteAnimations]);
+    let after_close_pos = layout.active_workspace().unwrap().scrolling().view_pos();
+    let new_expected_max = 2. * (col_w + gaps) - gaps;
+    assert!(
+        (after_close_pos - new_expected_max).abs() < 1e-6,
+        "expected camera clamped to new last column ({new_expected_max}), got {after_close_pos}"
+    );
+}

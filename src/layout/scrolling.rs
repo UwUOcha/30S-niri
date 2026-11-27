@@ -1336,6 +1336,19 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                 self.view_offset_to_restore = None;
                 self.interactive_resize = None;
             }
+            if !self.view_offset.is_gesture() {
+                let (min_pos, max_pos) = self.free_scroll_bounds();
+                let current_pos = self.target_view_pos();
+                let clamped_pos = current_pos.clamp(min_pos, max_pos);
+                if (clamped_pos - current_pos).abs() > 1e-6 {
+                    let target_offset = clamped_pos - self.column_x(self.active_column_idx);
+                    self.animate_view_offset_with_config(
+                        self.active_column_idx,
+                        target_offset,
+                        anim_config.unwrap_or(self.options.animations.horizontal_view_movement.0),
+                    );
+                }
+            }
             return column;
         }
 
@@ -2394,10 +2407,13 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let gaps = self.options.layout.gaps.nominal();
         let view_width = self.view_size.w;
 
+        // Allow scrolling the strip in either direction until only one outermost column
+        // remains anchored at the opposite edge of the screen, so windows can move off-screen
+        // without ever losing the whole strip out of view.
         let first = &self.columns[0];
         let first_w = first.width();
         let first_mode = first.sizing_mode();
-        let first_left = if first_mode.is_fullscreen() {
+        let min_pos = if first_mode.is_fullscreen() {
             0.
         } else {
             let area = if first_mode.is_maximized() {
@@ -2410,7 +2426,10 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             } else {
                 ((area.size.w - first_w) / 2.).clamp(0., gaps)
             };
-            -padding - area.loc.x
+            let right_strut = view_width - area.size.w - area.loc.x;
+            let at_left = -padding - area.loc.x;
+            let at_right = first_w + padding + right_strut - view_width;
+            f64::min(at_left, at_right)
         };
 
         let last_idx = self.columns.len() - 1;
@@ -2418,7 +2437,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let last_x = self.column_x(last_idx);
         let last_w = last.width();
         let last_mode = last.sizing_mode();
-        let last_right = if last_mode.is_fullscreen() {
+        let max_pos = if last_mode.is_fullscreen() {
             last_x
         } else {
             let area = if last_mode.is_maximized() {
@@ -2432,10 +2451,12 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                 ((area.size.w - last_w) / 2.).clamp(0., gaps)
             };
             let right_strut = view_width - area.size.w - area.loc.x;
-            last_x + last_w + padding + right_strut - view_width
+            let at_left = last_x - padding - area.loc.x;
+            let at_right = last_x + last_w + padding + right_strut - view_width;
+            f64::max(at_left, at_right)
         };
 
-        (f64::min(first_left, last_right), f64::max(first_left, last_right))
+        (f64::min(min_pos, max_pos), f64::max(min_pos, max_pos))
     }
 
     pub fn pan_view(&mut self, delta: f64) {
