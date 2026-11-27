@@ -3167,5 +3167,32 @@ mod tests {
             "layout { preset-column-widths { fixed 1000 800; }; }",
             "max fixed size must be greater than or equal to min fixed size",
         );
+
+        let cfg = Config::parse_mem(
+            r#"
+            layout {
+                preset-column-widths {
+                    proportion 0.9 1
+                }
+            }
+            binds {
+                Super+Left { pan-view -200; }
+                Super+Right { pan-view 200.5; }
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.layout.preset_column_widths,
+            vec![crate::PresetSize::ProportionRange(0.9, 1.0)]
+        );
+        assert_eq!(
+            cfg.binds.0[0].press_action(),
+            Some(&crate::Action::PanView(crate::utils::FloatOrInt(-200.0)))
+        );
+        assert_eq!(
+            cfg.binds.0[1].press_action(),
+            Some(&crate::Action::PanView(crate::utils::FloatOrInt(200.5)))
+        );
     }
 }

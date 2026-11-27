@@ -2029,7 +2029,7 @@ impl State {
                 self.niri.queue_redraw_all();
             }
             Action::PanView(delta) => {
-                self.niri.layout.pan_view(delta);
+                self.niri.layout.pan_view(delta.0);
                 // FIXME: granular
                 self.niri.queue_redraw_all();
             }

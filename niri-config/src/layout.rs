@@ -319,9 +319,13 @@ impl<S: knuffel::traits::ErrorSpan> knuffel::Decode<S> for PresetSize {
                 let first = iter_args.next().ok_or_else(|| {
                     DecodeError::missing(node, "additional argument `proportion` is required")
                 })?;
-                let min: f64 = knuffel::traits::DecodeScalar::decode(first, ctx)?;
+                let min: crate::utils::FloatOrInt<0, 10000> =
+                    knuffel::traits::DecodeScalar::decode(first, ctx)?;
+                let min = min.0;
                 let rv = if let Some(second) = iter_args.next() {
-                    let max: f64 = knuffel::traits::DecodeScalar::decode(second, ctx)?;
+                    let max: crate::utils::FloatOrInt<0, 10000> =
+                        knuffel::traits::DecodeScalar::decode(second, ctx)?;
+                    let max = max.0;
                     if min > max {
                         ctx.emit_error(DecodeError::conversion(
                             &second.literal,
