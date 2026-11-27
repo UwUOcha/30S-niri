@@ -29,6 +29,7 @@ pub struct Debug {
     pub nested_show_host_cursor: bool,
     pub keep_previous_frame_buffer: bool,
     pub disable_keep_previous_frame_buffer: bool,
+    pub force_tearing: bool,
 }
 
 #[derive(knuffel::Decode, Debug, Default, PartialEq)]
@@ -83,6 +84,8 @@ pub struct DebugPart {
     pub keep_previous_frame_buffer: Option<Flag>,
     #[knuffel(child)]
     pub disable_keep_previous_frame_buffer: Option<Flag>,
+    #[knuffel(child)]
+    pub force_tearing: Option<Flag>,
 }
 
 impl MergeWith<DebugPart> for Debug {
@@ -111,6 +114,7 @@ impl MergeWith<DebugPart> for Debug {
             nested_show_host_cursor,
             keep_previous_frame_buffer,
             disable_keep_previous_frame_buffer,
+            force_tearing,
         );
 
         merge_clone_opt!((self, part), preview_render, render_drm_device);

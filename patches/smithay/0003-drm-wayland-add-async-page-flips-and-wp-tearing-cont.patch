@@ -1,0 +1,2048 @@
+From 875061eb1f85fd6a4751362931fc1a1402276d4e Mon Sep 17 00:00:00 2001
+From: Mikhail <ochalitva@gmail.com>
+Date: Fri, 27 Nov 2026 20:05:26 +0300
+Subject: [PATCH] drm/wayland: add async page flips and wp-tearing-control-v1
+ support
+
+---
+ src/backend/drm/compositor/mod.rs             | 383 +++++++++++++++---
+ src/backend/drm/device/mod.rs                 |  13 +
+ src/backend/drm/mod.rs                        | 116 ++++++
+ src/backend/drm/output.rs                     |  36 +-
+ src/backend/drm/surface/atomic.rs             |  52 ++-
+ src/backend/drm/surface/gbm.rs                |  19 +-
+ src/backend/drm/surface/legacy.rs             |  39 +-
+ src/backend/drm/surface/mod.rs                |  17 +-
+ src/backend/renderer/element/mod.rs           |  38 +-
+ src/backend/renderer/element/surface.rs       |   8 +-
+ .../renderer/element/utils/elements.rs        |  14 +-
+ src/backend/renderer/element/utils/wayland.rs |   5 +
+ src/backend/renderer/mod.rs                   |   9 +
+ src/desktop/wayland/utils.rs                  |   7 +-
+ src/wayland/mod.rs                            |   1 +
+ src/wayland/tearing_control/dispatch.rs       | 132 ++++++
+ src/wayland/tearing_control/mod.rs            | 175 ++++++++
+ 17 files changed, 957 insertions(+), 107 deletions(-)
+ create mode 100644 src/wayland/tearing_control/dispatch.rs
+ create mode 100644 src/wayland/tearing_control/mod.rs
+
+diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
+index 361ea60b..fbe68baa 100644
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -63,6 +63,7 @@
+ //!         exporter::gbm::GbmFramebufferExporter,
+ //!         DrmSurface,
+ //!     },
++//!     backend::renderer::PresentationMode,
+ //!     output::{Output, PhysicalProperties, Subpixel},
+ //!     utils::Size,
+ //! };
+@@ -109,7 +110,7 @@
+ //!
+ //! # let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
+ //! let render_frame_result = compositor
+-//!     .render_frame::<_, _>(&mut renderer, &elements, CLEAR_COLOR, FrameFlags::DEFAULT)
++//!     .render_frame::<_, _>(&mut renderer, &elements, CLEAR_COLOR, FrameFlags::DEFAULT, PresentationMode::VSync)
+ //!     .expect("failed to render frame");
+ //!
+ //! if !render_frame_result.is_empty {
+@@ -135,7 +136,7 @@ use std::{
+ 
+ use drm::{
+     Device, DriverCapability,
+-    control::{Device as _, Mode, PlaneType, connector, crtc, framebuffer, plane},
++    control::{Device as _, Mode, PageFlipFlags, PlaneType, connector, crtc, framebuffer, plane},
+ };
+ use drm_fourcc::{DrmFormat, DrmFourcc, DrmModifier};
+ use indexmap::{IndexMap, IndexSet};
+@@ -159,7 +160,8 @@ use crate::{
+         },
+         drm::{DrmError, PlaneDamageClips, plane_has_property},
+         renderer::{
+-            Bind, Color32F, DebugFlags, Renderer, RendererSuper, Texture, buffer_y_inverted,
++            Bind, Color32F, DebugFlags, PresentationMode, Renderer, RendererSuper, Texture,
++            buffer_y_inverted,
+             damage::{Error as OutputDamageTrackerError, OutputDamageTracker},
+             element::{
+                 Element, Id, Kind, RenderElement, RenderElementPresentationState, RenderElementState,
+@@ -196,6 +198,14 @@ impl RenderElementState {
+         }
+     }
+ 
++    pub(crate) fn zero_copy_async(visible_area: usize) -> Self {
++        RenderElementState {
++            visible_area,
++            presentation_state: RenderElementPresentationState::Async,
++            needs_capture: false,
++        }
++    }
++
+     pub(crate) fn rendering_with_reason(reason: RenderingReason) -> Self {
+         RenderElementState {
+             visible_area: 0,
+@@ -570,6 +580,7 @@ impl<B: Buffer, F: Framebuffer> Clone for PlaneState<B, F> {
+ #[derive(Debug)]
+ struct FrameState<B: Buffer, F: Framebuffer> {
+     planes: SmallVec<[(plane::Handle, PlaneState<B, F>); 10]>,
++    async_flip_failed: bool,
+ }
+ 
+ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+@@ -646,11 +657,23 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+                 .map(|info| (info.handle, PlaneState::default())),
+         );
+ 
+-        FrameState { planes: tmp }
++        FrameState {
++            planes: tmp,
++            async_flip_failed: false,
++        }
+     }
+ }
+ 
+ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
++    fn is_fully_compatible(&self, previous_frame: &Self) -> bool {
++        self.planes.iter().all(|(handle, state)| {
++            previous_frame
++                .plane_state(*handle)
++                .map(|other| state.is_compatible(other))
++                .unwrap_or(false)
++        })
++    }
++
+     #[profiling::function]
+     #[inline]
+     fn set_state(&mut self, plane: plane::Handle, state: PlaneState<B, F>) {
+@@ -669,6 +692,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+         plane: plane::Handle,
+         state: PlaneState<B, F>,
+         allow_modeset: bool,
++        presentation_mode: PresentationMode,
+     ) -> Result<(), DrmError> {
+         let current_config = match self.plane_state_mut(plane) {
+             Some(config) => config,
+@@ -677,7 +701,11 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+         let backup = current_config.clone();
+         *current_config = state;
+ 
+-        let res = surface.test_state(self.build_planes(surface, supports_fencing, true), allow_modeset);
++        let res = surface.test_state(
++            self.build_planes(surface, supports_fencing, true),
++            allow_modeset,
++            presentation_mode == PresentationMode::Async,
++        );
+ 
+         if res.is_err() {
+             // test failed, restore previous state
+@@ -699,14 +727,10 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+         supports_fencing: bool,
+         allow_modeset: bool,
+         allow_partial_update: bool,
++        presentation_mode: PresentationMode,
+     ) -> Result<(), DrmError> {
+         let needs_test = self.planes.iter().any(|(_, state)| state.needs_test);
+-        let is_fully_compatible = self.planes.iter().all(|(handle, state)| {
+-            previous_frame
+-                .plane_state(*handle)
+-                .map(|other| state.is_compatible(other))
+-                .unwrap_or(false)
+-        });
++        let is_fully_compatible = self.is_fully_compatible(previous_frame);
+ 
+         if allow_partial_update && (!needs_test || is_fully_compatible) {
+             trace!("skipping fully compatible state test");
+@@ -719,6 +743,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+         let res = surface.test_state(
+             self.build_planes(surface, supports_fencing, allow_partial_update),
+             allow_modeset,
++            presentation_mode == PresentationMode::Async,
+         );
+ 
+         if res.is_ok() {
+@@ -736,12 +761,11 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+         surface: &DrmSurface,
+         supports_fencing: bool,
+         allow_partial_update: bool,
+-        event: bool,
+     ) -> Result<(), crate::backend::drm::error::Error> {
+         debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
+         surface.commit(
+             self.build_planes(surface, supports_fencing, allow_partial_update),
+-            event,
++            PageFlipFlags::EVENT,
+         )
+     }
+ 
+@@ -751,12 +775,12 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+         surface: &DrmSurface,
+         supports_fencing: bool,
+         allow_partial_update: bool,
+-        event: bool,
++        flip_flags: PageFlipFlags,
+     ) -> Result<(), crate::backend::drm::error::Error> {
+         debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
+         surface.page_flip(
+             self.build_planes(surface, supports_fencing, allow_partial_update),
+-            event,
++            flip_flags,
+         )
+     }
+ 
+@@ -946,6 +970,7 @@ impl From<&PlaneInfo> for PlaneAssignment {
+ struct PendingFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>, U> {
+     frame: CompositorFrameState<A, F>,
+     user_data: U,
++    presentation_mode: PresentationMode,
+ }
+ 
+ impl<A, F, U> std::fmt::Debug for PendingFrame<A, F, U>
+@@ -994,6 +1019,7 @@ enum PreparedFrameKind {
+ struct PreparedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> {
+     frame: CompositorFrameState<A, F>,
+     kind: PreparedFrameKind,
++    presentation_mode: PresentationMode,
+ }
+ 
+ impl<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> PreparedFrame<A, F> {
+@@ -1043,6 +1069,16 @@ bitflags::bitflags! {
+     }
+ }
+ 
++/// A reference to a frame
++#[derive(Debug)]
++pub struct FrameRef<'a, U> {
++    /// User-data of the frame
++    pub user_data: &'a U,
++
++    /// Presentation mode of this frame
++    pub presentation_mode: PresentationMode,
++}
++
+ /// Composite an output using a combination of planes and rendering
+ ///
+ /// see the [`module docs`](crate::backend::drm::compositor) for more information
+@@ -1580,7 +1616,14 @@ where
+             }),
+         };
+ 
+-        match current_frame_state.test_state(drm, supports_fencing, drm.plane(), plane_state, true) {
++        match current_frame_state.test_state(
++            drm,
++            supports_fencing,
++            drm.plane(),
++            plane_state,
++            true,
++            PresentationMode::VSync,
++        ) {
+             Ok(_) => Ok((swapchain, use_opaque)),
+             Err(err) => {
+                 warn!(
+@@ -1697,6 +1740,7 @@ where
+         elements: &'a [E],
+         clear_color: impl Into<Color32F>,
+         frame_flags: FrameFlags,
++        presentation_mode: PresentationMode,
+     ) -> Result<RenderFrameResult<'a, A::Buffer, F::Framebuffer, E>, RenderFrameErrorType<A, F, R>>
+     where
+         E: RenderElement<R>,
+@@ -2036,6 +2080,7 @@ where
+                 output_geometry,
+                 try_assign_primary_plane,
+                 frame_flags,
++                presentation_mode,
+             ) {
+                 Ok(direct_scan_out_plane) => {
+                     match direct_scan_out_plane.type_ {
+@@ -2047,8 +2092,17 @@ where
+                     }
+ 
+                     if let Some(state) = render_element_states.states.get_mut(element_id) {
+-                        state.presentation_state = RenderElementPresentationState::ZeroCopy;
++                        state.presentation_state = if presentation_mode == PresentationMode::Async {
++                            RenderElementPresentationState::Async
++                        } else {
++                            RenderElementPresentationState::ZeroCopy
++                        };
+                         state.visible_area += element_visible_area;
++                    } else if presentation_mode == PresentationMode::Async {
++                        render_element_states.states.insert(
++                            element_id.clone(),
++                            RenderElementState::zero_copy_async(*element_visible_area),
++                        );
+                     } else {
+                         render_element_states.states.insert(
+                             element_id.clone(),
+@@ -2097,6 +2151,7 @@ where
+                 self.supports_fencing,
+                 false,
+                 allow_partial_update,
++                presentation_mode,
+             )
+             .is_err()
+         {
+@@ -2403,6 +2458,48 @@ where
+             }
+         }
+ 
++        // In case we want to do an async page flip make sure
++        // that we at least now that it won't fail.
++        let presentation_mode = if presentation_mode == PresentationMode::Async
++            && next_frame_state.is_fully_compatible(previous_state)
++        {
++            let async_page_flip_might_supported =
++                next_frame_state.planes.iter().all(|(plane_handle, state)| {
++                    let Some(buffer) = state.buffer() else {
++                        return true;
++                    };
++
++                    let Some(plane_info) = self
++                        .planes
++                        .primary
++                        .iter()
++                        .find(|plane| plane.handle == *plane_handle)
++                        .or_else(|| {
++                            self.planes
++                                .overlay
++                                .iter()
++                                .find(|plane| plane.handle == *plane_handle)
++                        })
++                    else {
++                        return false;
++                    };
++
++                    let Some(async_formats) = plane_info.formats_async.as_ref() else {
++                        return true;
++                    };
++
++                    async_formats.contains(&buffer.format())
++                });
++
++            if async_page_flip_might_supported {
++                presentation_mode
++            } else {
++                PresentationMode::VSync
++            }
++        } else {
++            PresentationMode::VSync
++        };
++
+         let next_frame = PreparedFrame {
+             kind: if allow_partial_update {
+                 PreparedFrameKind::Partial
+@@ -2410,6 +2507,7 @@ where
+                 PreparedFrameKind::Full
+             },
+             frame: next_frame_state,
++            presentation_mode,
+         };
+         let frame_reference: RenderFrameResult<'a, A::Buffer, F::Framebuffer, E> = RenderFrameResult {
+             is_empty: next_frame.is_empty(),
+@@ -2519,7 +2617,8 @@ where
+ 
+         let flip = prepared_frame
+             .frame
+-            .commit(&self.surface, self.supports_fencing, false, false);
++            .commit(&self.surface, self.supports_fencing, false)
++            .map(|_| PresentationMode::VSync);
+ 
+         let res = self.handle_flip(&prepared_frame, flip);
+ 
+@@ -2529,7 +2628,7 @@ where
+             self.current_frame = prepared_frame.frame;
+         }
+ 
+-        res
++        res.map(|_| ())
+     }
+ 
+     /// Re-evaluates the current state of the crtc and forces calls to [`render_frame`](DrmCompositor::render_frame)
+@@ -2548,7 +2647,7 @@ where
+     }
+ 
+     #[profiling::function]
+-    fn submit(&mut self) -> FrameResult<(), A, F> {
++    fn submit(&mut self) -> FrameResult<PresentationMode, A, F> {
+         let QueuedFrame {
+             mut prepared_frame,
+             user_data,
+@@ -2558,19 +2657,78 @@ where
+         let flip = if self.surface.commit_pending() {
+             prepared_frame
+                 .frame
+-                .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
++                .commit(&self.surface, self.supports_fencing, allow_partial_update)
++                .map(|_| PresentationMode::VSync)
+         } else {
+-            prepared_frame
++            let previous_state = self
++                .pending_frame
++                .as_ref()
++                .map(|f| &f.frame)
++                .unwrap_or(&self.current_frame);
++
++            let is_fully_compatible = prepared_frame.frame.is_fully_compatible(previous_state);
++
++            // If the properties of the plane did not change we can expect the async flip state to
++            // also stay unchanged. So in case it failed previously we can skip trying again.
++            if is_fully_compatible {
++                prepared_frame.frame.async_flip_failed = previous_state.async_flip_failed;
++            }
++
++            let mut flip_flags = PageFlipFlags::EVENT;
++
++            // As already noted async page flips are only allowed when only the primary plane
++            // changed in a compatible way. We also want to skip it in case we already tried
++            // and failed. An async page flip can for example also fail for certain modifiers,
++            // for example on intel compressed formats might not be allowed.
++            if prepared_frame.presentation_mode == PresentationMode::Async
++                && is_fully_compatible
++                && allow_partial_update
++                && !prepared_frame.frame.async_flip_failed
++            {
++                flip_flags |= PageFlipFlags::ASYNC;
++            }
++
++            let flip = prepared_frame
+                 .frame
+-                .page_flip(&self.surface, self.supports_fencing, allow_partial_update, true)
++                .page_flip(
++                    &self.surface,
++                    self.supports_fencing,
++                    allow_partial_update,
++                    flip_flags,
++                )
++                .map(|_| {
++                    if flip_flags.contains(PageFlipFlags::ASYNC) {
++                        PresentationMode::Async
++                    } else {
++                        PresentationMode::VSync
++                    }
++                });
++
++            // If an async page flip fails we retry without async and note
++            // that it failed to not try again until the plane properties change.
++            if flip.is_err() && flip_flags.contains(PageFlipFlags::ASYNC) {
++                prepared_frame.frame.async_flip_failed = true;
++                prepared_frame
++                    .frame
++                    .page_flip(
++                        &self.surface,
++                        self.supports_fencing,
++                        allow_partial_update,
++                        PageFlipFlags::EVENT,
++                    )
++                    .map(|_| PresentationMode::VSync)
++            } else {
++                flip
++            }
+         };
+ 
+         let res = self.handle_flip(&prepared_frame, flip);
+ 
+-        if res.is_ok() {
++        if let Ok(presentation_mode) = &res {
+             self.pending_frame = Some(PendingFrame {
+                 frame: prepared_frame.frame,
+                 user_data,
++                presentation_mode: *presentation_mode,
+             });
+         }
+ 
+@@ -2580,8 +2738,8 @@ where
+     fn handle_flip(
+         &mut self,
+         prepared_frame: &PreparedFrame<A, F>,
+-        flip: Result<(), crate::backend::drm::error::Error>,
+-    ) -> FrameResult<(), A, F> {
++        flip: Result<PresentationMode, crate::backend::drm::error::Error>,
++    ) -> FrameResult<PresentationMode, A, F> {
+         match flip {
+             Ok(_) => {
+                 if prepared_frame.kind == PreparedFrameKind::Full {
+@@ -2619,37 +2777,57 @@ where
+         flip.map_err(FrameError::DrmError)
+     }
+ 
++    /// Access the currently pending frame without submitting it
++    pub fn pending_frame(&self) -> Option<FrameRef<'_, U>> {
++        self.pending_frame.as_ref().map(|frame| FrameRef {
++            user_data: &frame.user_data,
++            presentation_mode: frame.presentation_mode,
++        })
++    }
++
++    /// Access the currently queued frame
++    pub fn queued_frame(&self) -> Option<FrameRef<'_, U>> {
++        self.queued_frame.as_ref().map(|frame| FrameRef {
++            user_data: &frame.user_data,
++            presentation_mode: frame.prepared_frame.presentation_mode,
++        })
++    }
++
+     /// Marks the current frame as submitted.
+     ///
+     /// *Note*: Needs to be called, after the vblank event of the matching [`DrmDevice`](super::DrmDevice)
+     /// was received after calling [`DrmCompositor::queue_frame`] on this surface.
+     /// Otherwise the underlying swapchain will run out of buffers eventually.
+     #[profiling::function]
+-    pub fn frame_submitted(&mut self) -> FrameResult<Option<U>, A, F> {
+-        if let Some(PendingFrame { mut frame, user_data }) = self.pending_frame.take() {
+-            // Optionally hold on to the primary plane buffer of the frame we are retiring for one
+-            // more frame, so that the next render does not reuse the buffer that was scanned out
+-            // until this very vblank (NVIDIA + DSC flicker mitigation).
+-            self.previous_primary_slot = if self.keep_previous_frame_buffer {
+-                self.current_frame
+-                    .plane_state(self.surface.plane())
+-                    .and_then(|state| state.buffer())
+-                    .and_then(|buffer| match &buffer.buffer {
+-                        ScanoutBuffer::Swapchain(slot) => Some(slot.clone()),
+-                        _ => None,
+-                    })
+-            } else {
+-                None
+-            };
++    pub fn frame_submitted(&mut self) -> FrameResult<U, A, F> {
++        let Some(PendingFrame {
++            mut frame, user_data, ..
++        }) = self.pending_frame.take()
++        else {
++            return Err(FrameError::EmptyFrame);
++        };
+ 
+-            std::mem::swap(&mut frame, &mut self.current_frame);
+-            if self.queued_frame.is_some() {
+-                self.submit()?;
+-            }
+-            Ok(Some(user_data))
++        // Optionally hold on to the primary plane buffer of the frame we are retiring for one
++        // more frame, so that the next render does not reuse the buffer that was scanned out
++        // until this very vblank (NVIDIA + DSC flicker mitigation).
++        self.previous_primary_slot = if self.keep_previous_frame_buffer {
++            self.current_frame
++                .plane_state(self.surface.plane())
++                .and_then(|state| state.buffer())
++                .and_then(|buffer| match &buffer.buffer {
++                    ScanoutBuffer::Swapchain(slot) => Some(slot.clone()),
++                    _ => None,
++                })
+         } else {
+-            Ok(None)
++            None
++        };
++
++        std::mem::swap(&mut frame, &mut self.current_frame);
++        if self.queued_frame.is_some() {
++            self.submit()?;
+         }
++
++        Ok(user_data)
+     }
+ 
+     /// Reset the underlying buffers
+@@ -2864,6 +3042,7 @@ where
+         output_geometry: Rectangle<i32, Physical>,
+         try_assign_primary_plane: bool,
+         frame_flags: FrameFlags,
++        presentation_mode: PresentationMode,
+     ) -> Result<PlaneAssignment, Option<RenderingReason>>
+     where
+         R: Renderer + Bind<Dmabuf>,
+@@ -2895,6 +3074,7 @@ where
+                 output_transform,
+                 output_geometry,
+                 frame_flags,
++                presentation_mode,
+             ) {
+                 Ok(plane) => {
+                     trace!(
+@@ -2918,6 +3098,7 @@ where
+             output_transform,
+             output_geometry,
+             frame_flags,
++            presentation_mode,
+         ) {
+             trace!("assigned element {:?} to cursor {:?}", element.id(), plane.handle);
+             return Ok(plane);
+@@ -2936,6 +3117,7 @@ where
+             output_transform,
+             output_geometry,
+             frame_flags,
++            presentation_mode,
+         ) {
+             Ok(plane) => {
+                 trace!(
+@@ -2966,6 +3148,7 @@ where
+         output_transform: Transform,
+         output_geometry: Rectangle<i32, Physical>,
+         frame_flags: FrameFlags,
++        presentation_mode: PresentationMode,
+     ) -> Result<PlaneAssignment, Option<RenderingReason>>
+     where
+         R: Renderer,
+@@ -3033,7 +3216,14 @@ where
+         }
+ 
+         if element_config.failed_planes.primary {
+-            return Err(Some(RenderingReason::ScanoutFailed));
++            // Note: This might not be completely correct, but it is easier than remembering
++            // why it failed. But it should not be wrong either, so...
++            let rendering_reason = if presentation_mode == PresentationMode::Async {
++                RenderingReason::AsyncScanoutFailed
++            } else {
++                RenderingReason::ScanoutFailed
++            };
++            return Err(Some(rendering_reason));
+         }
+ 
+         let res = self.try_assign_plane(
+@@ -3042,9 +3232,10 @@ where
+             self.surface.plane_info(),
+             scale,
+             frame_state,
++            presentation_mode,
+         );
+ 
+-        if let Err(Some(RenderingReason::ScanoutFailed)) = res {
++        if res.is_err() {
+             element_config.failed_planes.primary = true;
+         }
+ 
+@@ -3065,6 +3256,7 @@ where
+         output_transform: Transform,
+         output_geometry: Rectangle<i32, Physical>,
+         frame_flags: FrameFlags,
++        presentation_mode: PresentationMode,
+     ) -> Option<PlaneAssignment>
+     where
+         R: Renderer,
+@@ -3088,6 +3280,14 @@ where
+             return None;
+         }
+ 
++        if presentation_mode == PresentationMode::Async {
++            trace!(
++                "skipping element {:?} on cursor plane(s), async presentation not supported",
++                element.id(),
++            );
++            return None;
++        }
++
+         let element_size = output_transform.transform_size(element_geometry.size);
+ 
+         // if the element is greater than the cursor size we can not
+@@ -3472,6 +3672,7 @@ where
+                     plane_info.handle,
+                     plane_state,
+                     false,
++                    PresentationMode::VSync,
+                 )
+                 .is_ok()
+         };
+@@ -3756,6 +3957,7 @@ where
+         output_transform: Transform,
+         output_geometry: Rectangle<i32, Physical>,
+         frame_flags: FrameFlags,
++        presentation_mode: PresentationMode,
+     ) -> Result<PlaneAssignment, Option<RenderingReason>>
+     where
+         R: Renderer,
+@@ -3903,7 +4105,14 @@ where
+                 return Err(None);
+             }
+ 
+-            self.try_assign_plane(element, element_config, plane, scale, frame_state)
++            self.try_assign_plane(
++                element,
++                element_config,
++                plane,
++                scale,
++                frame_state,
++                presentation_mode,
++            )
+         };
+ 
+         // First try to assign the element to a compatible plane, this can save us
+@@ -3927,7 +4136,12 @@ where
+                     "skipping direct scan-out on {:?} with zpos {:?}, element {:?} geometry {:?}, test already known to fail",
+                     plane.handle, plane.zpos, element_id, element_config.geometry,
+                 );
+-                rendering_reason = rendering_reason.or(Some(RenderingReason::ScanoutFailed));
++                rendering_reason =
++                    rendering_reason.or(Some(if presentation_mode == PresentationMode::Async {
++                        RenderingReason::AsyncScanoutFailed
++                    } else {
++                        RenderingReason::ScanoutFailed
++                    }));
+                 continue;
+             }
+ 
+@@ -3935,7 +4149,10 @@ where
+                 Ok(plane) => return Ok(plane),
+                 Err(err) => {
+                     // if the test failed save that in the tested element state
+-                    if let Some(RenderingReason::ScanoutFailed) = err {
++                    if matches!(
++                        err,
++                        Some(RenderingReason::ScanoutFailed) | Some(RenderingReason::AsyncScanoutFailed)
++                    ) {
+                         element_config.failed_planes.overlay_bitmask |= 1 << index;
+                     }
+ 
+@@ -3961,6 +4178,7 @@ where
+         plane: &PlaneInfo,
+         scale: Scale<f64>,
+         frame_state: &mut CompositorFrameState<A, F>,
++        presentation_mode: PresentationMode,
+     ) -> Result<PlaneAssignment, Option<RenderingReason>>
+     where
+         R: Renderer,
+@@ -3982,7 +4200,28 @@ where
+             element_id, plane.handle, plane.zpos, &element_config.buffer.fb, element_config.geometry
+         );
+ 
+-        if !plane.formats.contains(&element_config.properties.format) {
++        if presentation_mode == PresentationMode::Async {
++            // For async page flips we want to make sure to avoid unnecessary testing.
++            // If we know the supported formats we will make sure to only test if the
++            // buffer format is actually supported.
++            //
++            // If we don't know because the driver does not announce async formats we
++            // will take the slower path and test what actually works.
++            // At the time of writing only the intel driver supports the async formats.
++            let async_format_might_supported = plane
++                .formats_async
++                .as_ref()
++                .map(|formats| formats.contains(&element_config.properties.format))
++                .unwrap_or(true);
++
++            if !async_format_might_supported {
++                trace!(
++                    "skipping direct scan-out on {:?} with zpos {:?} for element {:?}, async format {:?} not supported",
++                    plane.handle, plane.zpos, element_id, element_config.properties.format,
++                );
++                return Err(Some(RenderingReason::AsyncFormatUnsupported));
++            }
++        } else if !plane.formats.contains(&element_config.properties.format) {
+             trace!(
+                 "skipping direct scan-out on {:?} with zpos {:?} for element {:?}, format {:?} not supported",
+                 plane.handle, plane.zpos, element_id, element_config.properties.format,
+@@ -4078,7 +4317,14 @@ where
+             config: Some(config),
+         };
+ 
+-        let res = if is_compatible {
++        // In case we try to change the presentation mode we have to re-test
++        let presentation_mode_unchanged = self
++            .pending_frame
++            .as_ref()
++            .map(|frame| frame.presentation_mode == presentation_mode)
++            .unwrap_or(false);
++
++        let res = if is_compatible && presentation_mode_unchanged {
+             trace!(
+                 "skipping atomic test for compatible element {:?} on {:?} with zpos {:?}",
+                 element_id, plane.handle, plane.zpos,
+@@ -4086,6 +4332,26 @@ where
+             frame_state.set_state(plane.handle, plane_state);
+             true
+         } else {
++            // Async page flips are a bit special as they are only allowed to
++            // change the fb_id, damage rects and fence. An async page flip will
++            // fail if we change anything else, including enabling the plane or
++            // changing the position.
++            //
++            // So how to we get the element on the plane if the plane support the format
++            // but we are not allowed to enable the plane?
++            // We will lie here and do a non async test to check if we can even put the
++            // element on the plane. This will make the async page flip fail, but might
++            // put the element on it and allow the next async flip to succeed.
++            // The next test will detect that the presentation mode has changed and the
++            // plane is compatible, in which case we will do an async test commit.
++            // If this fails we are out of luck and the element won't be put on a plane.
++            // The logic around failed planes should prevent a test cycle.
++            let presentation_mode_test = if is_compatible {
++                presentation_mode
++            } else {
++                PresentationMode::VSync
++            };
++
+             frame_state
+                 .test_state(
+                     &self.surface,
+@@ -4093,6 +4359,7 @@ where
+                     plane.handle,
+                     plane_state,
+                     false,
++                    presentation_mode_test,
+                 )
+                 .is_ok()
+         };
+@@ -4110,7 +4377,11 @@ where
+                 plane.handle, plane.zpos, element_id
+             );
+ 
+-            Err(Some(RenderingReason::ScanoutFailed))
++            if presentation_mode == PresentationMode::Async {
++                Err(Some(RenderingReason::AsyncScanoutFailed))
++            } else {
++                Err(Some(RenderingReason::ScanoutFailed))
++            }
+         }
+     }
+ 
+diff --git a/src/backend/drm/device/mod.rs b/src/backend/drm/device/mod.rs
+index 0075a9e6..e93a135a 100644
+--- a/src/backend/drm/device/mod.rs
++++ b/src/backend/drm/device/mod.rs
+@@ -109,6 +109,7 @@ pub struct DrmDevice {
+     pub(super) dev_id: dev_t,
+     pub(crate) internal: Arc<DrmDeviceInternal>,
+     has_universal_planes: bool,
++    has_async_page_flips: bool,
+     cursor_size: Size<u32, Buffer>,
+     resources: ResourceHandles,
+     plane_claim_storage: PlaneClaimStorage,
+@@ -142,6 +143,14 @@ impl DrmDeviceInternal {
+         }
+     }
+ 
++    fn has_async_page_flips(&self) -> bool {
++        let async_cap = match self {
++            DrmDeviceInternal::Atomic(_) => DriverCapability::AtomicASyncPageFlip,
++            DrmDeviceInternal::Legacy(_) => DriverCapability::ASyncPageFlip,
++        };
++        self.device_fd().get_driver_capability(async_cap).unwrap_or(0) == 1
++    }
++
+     fn span(&self) -> &tracing::Span {
+         match self {
+             DrmDeviceInternal::Atomic(internal) => &internal.span,
+@@ -214,12 +223,14 @@ impl DrmDevice {
+         })?;
+ 
+         let internal = Arc::new(DrmDevice::create_internal(fd, active, disable_connectors)?);
++        let has_async_page_flips = internal.has_async_page_flips();
+ 
+         Ok((
+             DrmDevice {
+                 dev_id,
+                 internal: internal.clone(),
+                 has_universal_planes,
++                has_async_page_flips,
+                 cursor_size,
+                 resources,
+                 plane_claim_storage: Default::default(),
+@@ -373,6 +384,7 @@ impl DrmDevice {
+                 mapping,
+                 mode,
+                 connectors,
++                self.has_async_page_flips,
+             )?)
+         } else {
+             DrmSurfaceInternal::Legacy(LegacyDrmSurface::new(
+@@ -381,6 +393,7 @@ impl DrmDevice {
+                 crtc,
+                 mode,
+                 connectors,
++                self.has_async_page_flips,
+             )?)
+         };
+         let internal = Arc::new(internal);
+diff --git a/src/backend/drm/mod.rs b/src/backend/drm/mod.rs
+index b33a96a4..eb4522fe 100644
+--- a/src/backend/drm/mod.rs
++++ b/src/backend/drm/mod.rs
+@@ -145,6 +145,8 @@ pub struct PlaneInfo {
+     pub zpos: Option<i32>,
+     /// Formats supported by this plane
+     pub formats: FormatSet,
++    /// Async formats supported by this plane
++    pub formats_async: Option<FormatSet>,
+     /// Recommended plane size in order of preference
+     pub size_hints: Option<Vec<Size<u16, Physical>>>,
+ }
+@@ -187,12 +189,14 @@ fn planes(
+             let zpos = plane_zpos(dev, plane).ok().flatten();
+             let type_ = plane_type(dev, plane)?;
+             let formats = plane_formats(dev, plane)?;
++            let formats_async = plane_formats_async(dev, plane)?;
+             let size_hints = plane_size_hints(dev, plane)?;
+             let plane_info = PlaneInfo {
+                 handle: plane,
+                 type_,
+                 zpos,
+                 formats,
++                formats_async,
+                 size_hints,
+             };
+             match type_ {
+@@ -408,6 +412,118 @@ fn plane_formats(dev: &(impl ControlDevice + DevPath), plane: plane::Handle) ->
+     Ok(FormatSet::from_formats(formats))
+ }
+ 
++fn plane_formats_async(
++    dev: &(impl ControlDevice + DevPath),
++    plane: plane::Handle,
++) -> Result<Option<FormatSet>, DrmError> {
++    let Ok(1) = dev.get_driver_capability(DriverCapability::AddFB2Modifiers) else {
++        return Ok(None);
++    };
++
++    let set = dev.get_properties(plane).map_err(|source| {
++        DrmError::Access(AccessError {
++            errmsg: "Failed to query properties",
++            dev: dev.dev_path(),
++            source,
++        })
++    })?;
++    let (handles, _) = set.as_props_and_values();
++
++    // for every handle ...
++    let prop = handles
++        .iter()
++        .find(|handle| {
++            // get information of that property
++            if let Ok(info) = dev.get_property(**handle) {
++                // to find out, if we got the handle of the "IN_FORMATS_ASYNC" property ...
++                if info
++                    .name()
++                    .to_str()
++                    .map(|x| x == "IN_FORMATS_ASYNC")
++                    .unwrap_or(false)
++                {
++                    // so we can use that to get formats
++                    return true;
++                }
++            }
++            false
++        })
++        .copied();
++
++    let Some(prop) = prop else {
++        return Ok(None);
++    };
++
++    let prop_info = dev.get_property(prop).map_err(|source| {
++        DrmError::Access(AccessError {
++            errmsg: "Failed to query property",
++            dev: dev.dev_path(),
++            source,
++        })
++    })?;
++    let (handles, raw_values) = set.as_props_and_values();
++    let raw_value = raw_values[handles
++        .iter()
++        .enumerate()
++        .find_map(|(i, handle)| if *handle == prop { Some(i) } else { None })
++        .unwrap()];
++
++    let drm::control::property::Value::Blob(blob) = prop_info.value_type().convert_value(raw_value) else {
++        return Ok(None);
++    };
++
++    let data = dev.get_property_blob(blob).map_err(|source| {
++        DrmError::Access(AccessError {
++            errmsg: "Failed to query property blob data",
++            dev: dev.dev_path(),
++            source,
++        })
++    })?;
++
++    let mut formats = IndexSet::new();
++
++    // be careful here, we have no idea about the alignment inside the blob, so always copy using `read_unaligned`,
++    // although slice::from_raw_parts would be so much nicer to iterate and to read.
++    unsafe {
++        let fmt_mod_blob_ptr = data.as_ptr() as *const drm_ffi::drm_format_modifier_blob;
++        let fmt_mod_blob = &*fmt_mod_blob_ptr;
++
++        let formats_ptr: *const u32 = fmt_mod_blob_ptr
++            .cast::<u8>()
++            .offset(fmt_mod_blob.formats_offset as isize) as *const _;
++        let modifiers_ptr: *const drm_ffi::drm_format_modifier = fmt_mod_blob_ptr
++            .cast::<u8>()
++            .offset(fmt_mod_blob.modifiers_offset as isize)
++            as *const _;
++        #[allow(clippy::unnecessary_cast)]
++        let formats_ptr = formats_ptr as *const u32;
++        #[allow(clippy::unnecessary_cast)]
++        let modifiers_ptr = modifiers_ptr as *const drm_ffi::drm_format_modifier;
++
++        for i in 0..fmt_mod_blob.count_modifiers {
++            let mod_info = modifiers_ptr.offset(i as isize).read_unaligned();
++            for j in 0..64 {
++                if mod_info.formats & (1u64 << j) != 0 {
++                    let code = DrmFourcc::try_from(
++                        formats_ptr
++                            .offset((j + mod_info.offset) as isize)
++                            .read_unaligned(),
++                    )
++                    .ok();
++                    let modifier = DrmModifier::from(mod_info.modifier);
++                    if let Some(code) = code {
++                        formats.insert(DrmFormat { code, modifier });
++                    }
++                }
++            }
++        }
++    }
++
++    trace!("Supported async formats for plane ({:?}): {:?}", plane, formats);
++
++    Ok(Some(FormatSet::from_formats(formats)))
++}
++
+ #[cfg(feature = "backend_gbm")]
+ fn plane_has_property(
+     dev: &(impl drm::control::Device + DevPath),
+diff --git a/src/backend/drm/output.rs b/src/backend/drm/output.rs
+index c19163bf..89372b55 100644
+--- a/src/backend/drm/output.rs
++++ b/src/backend/drm/output.rs
+@@ -18,7 +18,10 @@ use crate::{
+             dmabuf::{AsDmabuf, Dmabuf},
+             gbm::GbmDevice,
+         },
+-        renderer::{Bind, Color32F, DebugFlags, Renderer, RendererSuper, Texture, element::RenderElement},
++        renderer::{
++            Bind, Color32F, DebugFlags, PresentationMode, Renderer, RendererSuper, Texture,
++            element::RenderElement,
++        },
+     },
+     output::OutputModeSource,
+ };
+@@ -26,7 +29,7 @@ use crate::{
+ use super::{
+     DrmDevice, DrmError, Planes,
+     compositor::{
+-        DrmCompositor, FrameError, FrameFlags, FrameResult, PrimaryPlaneElement, RenderFrameError,
++        DrmCompositor, FrameError, FrameFlags, FrameRef, FrameResult, PrimaryPlaneElement, RenderFrameError,
+         RenderFrameErrorType, RenderFrameResult,
+     },
+     exporter::ExportFramebuffer,
+@@ -671,12 +674,28 @@ where
+         self.with_compositor(|compositor| compositor.reset_buffers());
+     }
+ 
++    /// Access the currently pending frame without submitting it
++    pub fn with_pending_frame<T, R>(&self, f: T) -> R
++    where
++        T: Fn(Option<FrameRef<'_, U>>) -> R,
++    {
++        self.with_compositor(|compositor| f(compositor.pending_frame()))
++    }
++
++    /// Access the currently queued frame
++    pub fn with_queued_frame<T, R>(&self, f: T) -> R
++    where
++        T: Fn(Option<FrameRef<'_, U>>) -> R,
++    {
++        self.with_compositor(|compositor| f(compositor.queued_frame()))
++    }
++
+     /// Marks the current frame as submitted.
+     ///
+     /// *Note*: Needs to be called, after the vblank event of the matching [`DrmDevice`]
+     /// was received after calling [`DrmOutput::queue_frame`] on this surface.
+     /// Otherwise the underlying swapchain will run out of buffers eventually.
+-    pub fn frame_submitted(&self) -> FrameResult<Option<U>, A, F> {
++    pub fn frame_submitted(&self) -> FrameResult<U, A, F> {
+         self.with_compositor(|compositor| compositor.frame_submitted())
+     }
+ 
+@@ -695,6 +714,7 @@ where
+         elements: &'a [E],
+         clear_color: impl Into<Color32F>,
+         frame_mode: FrameFlags,
++        presentation_mode: PresentationMode,
+     ) -> Result<RenderFrameResult<'a, A::Buffer, F::Framebuffer, E>, RenderFrameErrorType<A, F, R>>
+     where
+         E: RenderElement<R>,
+@@ -703,7 +723,7 @@ where
+         R::Error: Send + Sync + 'static,
+     {
+         self.with_compositor(|compositor| {
+-            compositor.render_frame(renderer, elements, clear_color, frame_mode)
++            compositor.render_frame(renderer, elements, clear_color, frame_mode, presentation_mode)
+         })
+     }
+ 
+@@ -1017,7 +1037,13 @@ where
+             .map(|(elements, color)| (&**elements, color))
+             .unwrap_or((&[], &Color32F::BLACK));
+         let frame_result = compositor
+-            .render_frame(renderer, elements, *clear_color, FrameFlags::empty())
++            .render_frame(
++                renderer,
++                elements,
++                *clear_color,
++                FrameFlags::empty(),
++                PresentationMode::VSync,
++            )
+             .map_err(DrmOutputManagerError::RenderFrame)?;
+         if frame_result.needs_sync() {
+             if let PrimaryPlaneElement::Swapchain(primary_swapchain_element) = frame_result.primary_element {
+diff --git a/src/backend/drm/surface/atomic.rs b/src/backend/drm/surface/atomic.rs
+index e7e17393..577addca 100644
+--- a/src/backend/drm/surface/atomic.rs
++++ b/src/backend/drm/surface/atomic.rs
+@@ -3,7 +3,8 @@ use drm::control::atomic::AtomicModeReq;
+ use drm::control::connector::Interface;
+ use drm::control::property::ValueType;
+ use drm::control::{
+-    AtomicCommitFlags, Mode, PlaneType, connector, crtc, dumbbuffer::DumbBuffer, framebuffer, plane, property,
++    AtomicCommitFlags, Mode, PageFlipFlags, PlaneType, connector, crtc, dumbbuffer::DumbBuffer, framebuffer,
++    plane, property,
+ };
+ 
+ #[cfg(debug_assertions)]
+@@ -173,6 +174,7 @@ pub struct AtomicDrmSurface {
+     state: RwLock<State>,
+     pending: RwLock<State>,
+     pub(super) span: tracing::Span,
++    supports_async_page_flips: bool,
+ }
+ 
+ impl AtomicDrmSurface {
+@@ -185,6 +187,7 @@ impl AtomicDrmSurface {
+         prop_mapping: Arc<RwLock<PropMapping>>,
+         mode: Mode,
+         connectors: &[connector::Handle],
++        supports_async_page_flips: bool,
+     ) -> Result<Self, Error> {
+         let span = info_span!("drm_atomic", crtc = ?crtc);
+         let _guard = span.enter();
+@@ -210,6 +213,7 @@ impl AtomicDrmSurface {
+         };
+ 
+         drop(_guard);
++
+         let surface = AtomicDrmSurface {
+             fd,
+             active,
+@@ -220,6 +224,7 @@ impl AtomicDrmSurface {
+             state: RwLock::new(state),
+             pending: RwLock::new(pending),
+             span,
++            supports_async_page_flips,
+         };
+ 
+         Ok(surface)
+@@ -695,6 +700,7 @@ impl AtomicDrmSurface {
+         &self,
+         planes: impl IntoIterator<Item = PlaneState<'a>>,
+         allow_modeset: bool,
++        async_commit: bool,
+     ) -> Result<(), Error> {
+         if !self.active.load(Ordering::SeqCst) {
+             return Err(Error::DeviceInactive);
+@@ -703,13 +709,14 @@ impl AtomicDrmSurface {
+         let current = self.state.read().unwrap();
+         let pending = self.pending.read().unwrap();
+ 
+-        self.test_state_internal(planes, allow_modeset, &current, &pending)
++        self.test_state_internal(planes, allow_modeset, async_commit, &current, &pending)
+     }
+ 
+     fn test_state_internal<'a>(
+         &self,
+         planes: impl IntoIterator<Item = PlaneState<'a>>,
+         allow_modeset: bool,
++        async_commit: bool,
+         current: &'_ State,
+         pending: &'_ State,
+     ) -> Result<(), Error> {
+@@ -730,11 +737,15 @@ impl AtomicDrmSurface {
+             &*planes,
+         )?;
+ 
+-        let flags = if allow_modeset {
+-            AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY
+-        } else {
+-            AtomicCommitFlags::TEST_ONLY
+-        };
++        let mut flags = AtomicCommitFlags::TEST_ONLY;
++        if allow_modeset {
++            flags |= AtomicCommitFlags::ALLOW_MODESET;
++        }
++
++        if async_commit {
++            flags |= AtomicCommitFlags::PAGE_FLIP_ASYNC;
++        }
++
+         self.fd.atomic_commit(flags, req.build()?).map_err(|source| {
+             Error::Access(AccessError {
+                 errmsg: "Error testing state",
+@@ -744,13 +755,26 @@ impl AtomicDrmSurface {
+         })
+     }
+ 
++    fn flip_flags(&self, value: PageFlipFlags) -> AtomicCommitFlags {
++        let mut v = AtomicCommitFlags::empty();
++        if value.contains(PageFlipFlags::EVENT) {
++            v |= AtomicCommitFlags::PAGE_FLIP_EVENT;
++        }
++        if self.supports_async_page_flips && value.contains(PageFlipFlags::ASYNC) {
++            v |= AtomicCommitFlags::PAGE_FLIP_ASYNC;
++        }
++        v
++    }
++
+     #[instrument(level = "trace", parent = &self.span, skip(self, planes))]
+     #[profiling::function]
+     pub fn commit<'a>(
+         &self,
+         planes: impl IntoIterator<Item = PlaneState<'a>>,
+-        event: bool,
++        flip_flags: super::PageFlipFlags,
+     ) -> Result<(), Error> {
++        let flip_flags = self.flip_flags(flip_flags);
++
+         if !self.active.load(Ordering::SeqCst) {
+             return Err(Error::DeviceInactive);
+         }
+@@ -825,9 +849,9 @@ impl AtomicDrmSurface {
+         let result = self
+             .fd
+             .atomic_commit(
+-                if event {
++                if flip_flags.contains(AtomicCommitFlags::PAGE_FLIP_EVENT) {
+                     // on the atomic api we can modeset and trigger a page_flip event on the same call!
+-                    AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::ALLOW_MODESET
++                    flip_flags | AtomicCommitFlags::ALLOW_MODESET
+                     // we also *should* not need to wait for completion, like with `set_crtc`,
+                     // because we have tested this exact commit already, so we do not expect any errors later down the line.
+                     //
+@@ -868,8 +892,10 @@ impl AtomicDrmSurface {
+     pub fn page_flip<'a>(
+         &self,
+         planes: impl IntoIterator<Item = PlaneState<'a>>,
+-        event: bool,
++        flip_flags: PageFlipFlags,
+     ) -> Result<(), Error> {
++        let flip_flags = self.flip_flags(flip_flags);
++
+         if !self.active.load(Ordering::SeqCst) {
+             return Err(Error::DeviceInactive);
+         }
+@@ -896,8 +922,8 @@ impl AtomicDrmSurface {
+         let res = self
+             .fd
+             .atomic_commit(
+-                if event {
+-                    AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
++                if flip_flags.contains(AtomicCommitFlags::PAGE_FLIP_EVENT) {
++                    flip_flags | AtomicCommitFlags::NONBLOCK
+                 } else {
+                     AtomicCommitFlags::NONBLOCK
+                 },
+diff --git a/src/backend/drm/surface/gbm.rs b/src/backend/drm/surface/gbm.rs
+index 83b5ec53..bdc29634 100644
+--- a/src/backend/drm/surface/gbm.rs
++++ b/src/backend/drm/surface/gbm.rs
+@@ -1,7 +1,7 @@
+ use std::os::unix::io::AsFd;
+ use std::sync::Arc;
+ 
+-use drm::control::{Mode, connector, crtc, plane};
++use drm::control::{Mode, PageFlipFlags, connector, crtc, plane};
+ use drm::{Device, DriverCapability};
+ use indexmap::IndexSet;
+ 
+@@ -13,7 +13,7 @@ use crate::backend::allocator::{Allocator, Format, Fourcc, Modifier, Slot, Swapc
+ use crate::backend::drm::error::AccessError;
+ use crate::backend::drm::gbm::{GbmFramebuffer, framebuffer_from_bo};
+ use crate::backend::drm::{DrmError, DrmSurface, plane_has_property};
+-use crate::backend::renderer::sync::SyncPoint;
++use crate::backend::renderer::{PresentationMode, sync::SyncPoint};
+ use crate::utils::{DevPath, Physical, Rectangle, Transform};
+ 
+ use tracing::{debug, info_span, instrument, trace, warn};
+@@ -26,6 +26,7 @@ struct QueuedFb<U> {
+     sync: Option<SyncPoint>,
+     damage: Option<Vec<Rectangle<i32, Physical>>>,
+     user_data: U,
++    presentation_mode: PresentationMode,
+ }
+ 
+ /// Simplified abstraction of a swapchain for gbm-buffers displayed on a [`DrmSurface`].
+@@ -229,7 +230,7 @@ where
+             }),
+         };
+ 
+-        match drm.test_state([plane_state], true) {
++        match drm.test_state([plane_state], true, false) {
+             Ok(_) => {
+                 debug!("Chosen format: {:?}", format);
+                 Ok((buffer, swapchain, use_opaque))
+@@ -292,6 +293,7 @@ where
+         sync: Option<SyncPoint>,
+         damage: Option<Vec<Rectangle<i32, Physical>>>,
+         user_data: U,
++        presentation_mode: PresentationMode,
+     ) -> Result<(), Error<A::Error>> {
+         if !self.drm.is_active() {
+             return Err(Error::<A::Error>::DrmError(DrmError::DeviceInactive));
+@@ -306,6 +308,7 @@ where
+             sync,
+             damage,
+             user_data,
++            presentation_mode,
+         });
+         if self.pending_fb.is_none() {
+             self.submit()?;
+@@ -342,6 +345,7 @@ where
+             sync,
+             damage,
+             user_data,
++            presentation_mode,
+         } = self.queued_fb.take().unwrap();
+         let handle = slot.userdata().get::<GbmFramebuffer>().unwrap();
+         let mode = self.drm.pending_mode();
+@@ -395,10 +399,15 @@ where
+             }),
+         };
+ 
++        let mut flip_flags = PageFlipFlags::EVENT;
++        if presentation_mode == PresentationMode::Async {
++            flip_flags |= PageFlipFlags::ASYNC;
++        }
++
+         let flip = if self.drm.commit_pending() {
+-            self.drm.commit([plane_state], true)
++            self.drm.commit([plane_state], flip_flags)
+         } else {
+-            self.drm.page_flip([plane_state], true)
++            self.drm.page_flip([plane_state], flip_flags)
+         };
+         if flip.is_ok() {
+             self.pending_fb = Some((slot, user_data));
+diff --git a/src/backend/drm/surface/legacy.rs b/src/backend/drm/surface/legacy.rs
+index 8184acb6..1e7913a6 100644
+--- a/src/backend/drm/surface/legacy.rs
++++ b/src/backend/drm/surface/legacy.rs
+@@ -88,6 +88,7 @@ pub struct LegacyDrmSurface {
+     pending: RwLock<State>,
+     dpms: Mutex<bool>,
+     pub(super) span: tracing::Span,
++    supports_async_page_flips: bool,
+ }
+ 
+ impl LegacyDrmSurface {
+@@ -97,6 +98,7 @@ impl LegacyDrmSurface {
+         crtc: crtc::Handle,
+         mode: Mode,
+         connectors: &[connector::Handle],
++        supports_async_page_flips: bool,
+     ) -> Result<Self, Error> {
+         let span = info_span!("drm_legacy", crtc = ?crtc);
+         let _guard = span.enter();
+@@ -117,6 +119,7 @@ impl LegacyDrmSurface {
+             pending: RwLock::new(pending),
+             dpms: Mutex::new(true),
+             span,
++            supports_async_page_flips,
+         };
+ 
+         Ok(surface)
+@@ -226,9 +229,18 @@ impl LegacyDrmSurface {
+         *self.pending.read().unwrap() != *self.state.read().unwrap()
+     }
+ 
++    fn flip_flags(&self, mut flip_flags: PageFlipFlags) -> PageFlipFlags {
++        if !self.supports_async_page_flips {
++            flip_flags.remove(PageFlipFlags::ASYNC);
++        }
++        flip_flags
++    }
++
+     #[instrument(level = "trace", parent = &self.span, skip(self))]
+     #[profiling::function]
+-    pub fn commit(&self, framebuffer: framebuffer::Handle, event: bool) -> Result<(), Error> {
++    pub fn commit(&self, framebuffer: framebuffer::Handle, flip_flags: PageFlipFlags) -> Result<(), Error> {
++        let flip_flags = self.flip_flags(flip_flags);
++
+         if !self.active.load(Ordering::SeqCst) {
+             return Err(Error::DeviceInactive);
+         }
+@@ -311,13 +323,13 @@ impl LegacyDrmSurface {
+ 
+         *current = pending.clone();
+ 
+-        if event {
++        if flip_flags.contains(PageFlipFlags::EVENT) {
+             // set crtc does not trigger page_flip events, so we immediately queue a flip
+             // with the same framebuffer.
+             // this will result in wasting a frame, because this flip will need to wait
+             // for `set_crtc`, but is necessary to drive the event loop and thus provide
+             // a more consistent api.
+-            ControlDevice::page_flip(&*self.fd, self.crtc, framebuffer, PageFlipFlags::EVENT, None).map_err(
++            ControlDevice::page_flip(&*self.fd, self.crtc, framebuffer, flip_flags, None).map_err(
+                 |source| {
+                     Error::Access(AccessError {
+                         errmsg: "Failed to queue page flip",
+@@ -333,7 +345,13 @@ impl LegacyDrmSurface {
+ 
+     #[instrument(level = "trace", parent = &self.span, skip(self))]
+     #[profiling::function]
+-    pub fn page_flip(&self, framebuffer: framebuffer::Handle, event: bool) -> Result<(), Error> {
++    pub fn page_flip(
++        &self,
++        framebuffer: framebuffer::Handle,
++        flip_flags: PageFlipFlags,
++    ) -> Result<(), Error> {
++        let flip_flags = self.flip_flags(flip_flags);
++
+         trace!("Queueing Page flip");
+ 
+         if !self.active.load(Ordering::SeqCst) {
+@@ -347,18 +365,7 @@ impl LegacyDrmSurface {
+             *dpms = true;
+         }
+ 
+-        ControlDevice::page_flip(
+-            &*self.fd,
+-            self.crtc,
+-            framebuffer,
+-            if event {
+-                PageFlipFlags::EVENT
+-            } else {
+-                PageFlipFlags::empty()
+-            },
+-            None,
+-        )
+-        .map_err(|source| {
++        ControlDevice::page_flip(&*self.fd, self.crtc, framebuffer, flip_flags, None).map_err(|source| {
+             Error::Access(AccessError {
+                 errmsg: "Failed to page flip",
+                 dev: self.fd.dev_path(),
+diff --git a/src/backend/drm/surface/mod.rs b/src/backend/drm/surface/mod.rs
+index 677fa132..52d64de1 100644
+--- a/src/backend/drm/surface/mod.rs
++++ b/src/backend/drm/surface/mod.rs
+@@ -4,7 +4,7 @@ use std::sync::Arc;
+ use std::sync::atomic::Ordering;
+ 
+ use drm::Device as BasicDevice;
+-use drm::control::{Device as ControlDevice, Mode, connector, crtc, framebuffer, plane};
++use drm::control::{Device as ControlDevice, Mode, PageFlipFlags, connector, crtc, framebuffer, plane};
+ 
+ use libc::dev_t;
+ 
+@@ -384,9 +384,10 @@ impl DrmSurface {
+         &self,
+         planes: impl IntoIterator<Item = PlaneState<'a>>,
+         allow_modeset: bool,
++        async_commit: bool,
+     ) -> Result<(), Error> {
+         match &*self.internal {
+-            DrmSurfaceInternal::Atomic(surf) => surf.test_state(planes, allow_modeset),
++            DrmSurfaceInternal::Atomic(surf) => surf.test_state(planes, allow_modeset, async_commit),
+             DrmSurfaceInternal::Legacy(surf) => {
+                 let fb = ensure_legacy_planes(self, planes)?;
+ 
+@@ -416,13 +417,13 @@ impl DrmSurface {
+     pub fn commit<'a>(
+         &self,
+         planes: impl IntoIterator<Item = PlaneState<'a>>,
+-        event: bool,
++        flip_flags: PageFlipFlags,
+     ) -> Result<(), Error> {
+         match &*self.internal {
+-            DrmSurfaceInternal::Atomic(surf) => surf.commit(planes, event),
++            DrmSurfaceInternal::Atomic(surf) => surf.commit(planes, flip_flags),
+             DrmSurfaceInternal::Legacy(surf) => {
+                 let fb = ensure_legacy_planes(self, planes)?;
+-                surf.commit(fb, event)
++                surf.commit(fb, flip_flags)
+             }
+         }
+     }
+@@ -438,13 +439,13 @@ impl DrmSurface {
+     pub fn page_flip<'a>(
+         &self,
+         planes: impl IntoIterator<Item = PlaneState<'a>>,
+-        event: bool,
++        flip_flags: PageFlipFlags,
+     ) -> Result<(), Error> {
+         match &*self.internal {
+-            DrmSurfaceInternal::Atomic(surf) => surf.page_flip(planes, event),
++            DrmSurfaceInternal::Atomic(surf) => surf.page_flip(planes, flip_flags),
+             DrmSurfaceInternal::Legacy(surf) => {
+                 let fb = ensure_legacy_planes(self, planes)?;
+-                surf.page_flip(fb, event)
++                surf.page_flip(fb, flip_flags)
+             }
+         }
+     }
+diff --git a/src/backend/renderer/element/mod.rs b/src/backend/renderer/element/mod.rs
+index bef7a6d6..e4d5894a 100644
+--- a/src/backend/renderer/element/mod.rs
++++ b/src/backend/renderer/element/mod.rs
+@@ -35,7 +35,7 @@ use crate::{
+ #[cfg(feature = "wayland_frontend")]
+ use super::utils::Buffer;
+ use super::{
+-    Color32F, Renderer,
++    Color32F, PresentationMode, Renderer,
+     utils::{CommitCounter, DamageSet, OpaqueRegions},
+ };
+ 
+@@ -266,8 +266,12 @@ pub enum UnderlyingStorage<'a> {
+ pub enum RenderingReason {
+     /// The element buffer format is unsuited for direct scan-out
+     FormatUnsupported,
++    /// The element buffer format is unsuited for async direct scan-out
++    AsyncFormatUnsupported,
+     /// Element was selected for direct scan-out but failed
+     ScanoutFailed,
++    /// Element was selected for async direct scan-out but failed
++    AsyncScanoutFailed,
+ }
+ 
+ /// Defines the presentation state of an element after rendering
+@@ -283,6 +287,8 @@ pub enum RenderElementPresentationState {
+     },
+     /// The element was selected for zero-copy scan-out
+     ZeroCopy,
++    /// The element was selected for zero-copy async scan-out
++    Async,
+     /// The element was skipped as it is current not visible
+     Skipped,
+ }
+@@ -568,6 +574,11 @@ pub trait Element {
+     fn is_framebuffer_effect(&self) -> bool {
+         false
+     }
++
++    /// Hint for DRM backend on how the element should be presented
++    fn presentation_mode(&self) -> PresentationMode {
++        PresentationMode::VSync
++    }
+ }
+ 
+ /// A single render element
+@@ -672,6 +683,10 @@ where
+     fn is_framebuffer_effect(&self) -> bool {
+         (*self).is_framebuffer_effect()
+     }
++
++    fn presentation_mode(&self) -> PresentationMode {
++        (*self).presentation_mode()
++    }
+ }
+ 
+ impl<R, E> RenderElement<R> for &E
+@@ -789,6 +804,10 @@ impl<E: Element> Element for NamespacedElement<E> {
+     fn is_framebuffer_effect(&self) -> bool {
+         self.inner.is_framebuffer_effect()
+     }
++
++    fn presentation_mode(&self) -> PresentationMode {
++        self.inner.presentation_mode()
++    }
+ }
+ 
+ impl<R: Renderer, E: Element + RenderElement<R>> RenderElement<R> for NamespacedElement<E> {
+@@ -1113,6 +1132,19 @@ macro_rules! render_elements_internal {
+                 Self::_GenericCatcher(_) => unreachable!(),
+             }
+         }
++
++        fn presentation_mode(&self) -> $crate::backend::renderer::PresentationMode {
++            match self {
++                $(
++                    #[allow(unused_doc_comments)]
++                    $(
++                        #[$meta]
++                    )*
++                    Self::$body(x) => $crate::render_elements_internal!(@call presentation_mode; x)
++                ),*,
++                Self::_GenericCatcher(_) => unreachable!(),
++            }
++        }
+     };
+     (@draw <$renderer:ty>; $($(#[$meta:meta])* $body:ident=$field:ty $(as <$other_renderer:ty>)?),* $(,)?) => {
+         fn draw(
+@@ -1802,6 +1834,10 @@ where
+     fn is_framebuffer_effect(&self) -> bool {
+         self.0.is_framebuffer_effect()
+     }
++
++    fn presentation_mode(&self) -> PresentationMode {
++        self.0.presentation_mode()
++    }
+ }
+ 
+ impl<R, C> RenderElement<R> for Wrap<C>
+diff --git a/src/backend/renderer/element/surface.rs b/src/backend/renderer/element/surface.rs
+index 1d7bffd9..45e3cebf 100644
+--- a/src/backend/renderer/element/surface.rs
++++ b/src/backend/renderer/element/surface.rs
+@@ -69,7 +69,7 @@ use wayland_server::protocol::wl_surface;
+ 
+ use crate::{
+     backend::renderer::{
+-        Color32F, Frame, ImportAll, Renderer, Texture,
++        Color32F, Frame, ImportAll, PresentationMode, Renderer, Texture,
+         utils::{
+             Buffer, DamageSet, DamageSnapshot, OpaqueRegions, RendererSurfaceState,
+             RendererSurfaceStateUserData, SurfaceView,
+@@ -435,6 +435,12 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
+     fn kind(&self) -> Kind {
+         self.kind
+     }
++
++    fn presentation_mode(&self) -> PresentationMode {
++        // On Wayland assume VSync as default preference
++        PresentationMode::VSync
++        // TODO: Return Async in case wp_tearing is attached to the surface
++    }
+ }
+ 
+ impl<R> RenderElement<R> for WaylandSurfaceRenderElement<R>
+diff --git a/src/backend/renderer/element/utils/elements.rs b/src/backend/renderer/element/utils/elements.rs
+index e6dff4ae..179835e1 100644
+--- a/src/backend/renderer/element/utils/elements.rs
++++ b/src/backend/renderer/element/utils/elements.rs
+@@ -2,7 +2,7 @@
+ 
+ use crate::{
+     backend::renderer::{
+-        Renderer,
++        PresentationMode, Renderer,
+         element::{AsRenderElements, Element, Id, Kind, RenderElement, UnderlyingStorage},
+         utils::{DamageSet, OpaqueRegions},
+     },
+@@ -91,6 +91,10 @@ impl<E: Element> Element for RescaleRenderElement<E> {
+     fn is_framebuffer_effect(&self) -> bool {
+         self.element.is_framebuffer_effect()
+     }
++
++    fn presentation_mode(&self) -> PresentationMode {
++        self.element.presentation_mode()
++    }
+ }
+ 
+ impl<R: Renderer, E: RenderElement<R>> RenderElement<R> for RescaleRenderElement<E> {
+@@ -290,6 +294,10 @@ impl<E: Element> Element for CropRenderElement<E> {
+     fn is_framebuffer_effect(&self) -> bool {
+         self.element.is_framebuffer_effect()
+     }
++
++    fn presentation_mode(&self) -> PresentationMode {
++        self.element.presentation_mode()
++    }
+ }
+ 
+ impl<R: Renderer, E: RenderElement<R>> RenderElement<R> for CropRenderElement<E> {
+@@ -407,6 +415,10 @@ impl<E: Element> Element for RelocateRenderElement<E> {
+     fn is_framebuffer_effect(&self) -> bool {
+         self.element.is_framebuffer_effect()
+     }
++
++    fn presentation_mode(&self) -> PresentationMode {
++        self.element.presentation_mode()
++    }
+ }
+ 
+ impl<R: Renderer, E: RenderElement<R>> RenderElement<R> for RelocateRenderElement<E> {
+diff --git a/src/backend/renderer/element/utils/wayland.rs b/src/backend/renderer/element/utils/wayland.rs
+index 8c040b52..bd45de56 100644
+--- a/src/backend/renderer/element/utils/wayland.rs
++++ b/src/backend/renderer/element/utils/wayland.rs
+@@ -13,6 +13,7 @@ pub fn select_dmabuf_feedback<'a>(
+     render_element_states: &RenderElementStates,
+     default_feedback: &'a DmabufFeedback,
+     scanout_feedback: &'a DmabufFeedback,
++    async_feedback: &'a DmabufFeedback,
+ ) -> &'a DmabufFeedback {
+     let id = element.into();
+ 
+@@ -25,9 +26,13 @@ pub fn select_dmabuf_feedback<'a>(
+             Some(RenderingReason::FormatUnsupported) | Some(RenderingReason::ScanoutFailed) => {
+                 scanout_feedback
+             }
++            Some(RenderingReason::AsyncFormatUnsupported) | Some(RenderingReason::AsyncScanoutFailed) => {
++                async_feedback
++            }
+             None => default_feedback,
+         },
+         RenderElementPresentationState::ZeroCopy => scanout_feedback,
++        RenderElementPresentationState::Async => async_feedback,
+         RenderElementPresentationState::Skipped => default_feedback,
+     }
+ }
+diff --git a/src/backend/renderer/mod.rs b/src/backend/renderer/mod.rs
+index 2efa08c3..eebfff13 100644
+--- a/src/backend/renderer/mod.rs
++++ b/src/backend/renderer/mod.rs
+@@ -66,6 +66,15 @@ use sync::SyncPoint;
+ #[cfg(any(feature = "renderer_test", test, doctest))]
+ pub mod test;
+ 
++/// Hint for DRM backend on how the surface should be presented
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum PresentationMode {
++    /// Vertical synchronization
++    VSync,
++    /// Tearing presentationres
++    Async,
++}
++
+ /// Identifies a renderer context for a specific texture type.
+ ///
+ /// Renderers with the same `ContextId` are assumed to be texture-compatible,
+diff --git a/src/desktop/wayland/utils.rs b/src/desktop/wayland/utils.rs
+index 40104bec..5950f1d0 100644
+--- a/src/desktop/wayland/utils.rs
++++ b/src/desktop/wayland/utils.rs
+@@ -492,7 +492,12 @@ pub fn surface_presentation_feedback_flags_from_states(
+                 .map(|val| Id::from(surface).namespaced(val))
+                 .unwrap_or(surface.into()),
+         )
+-        .map(|state| state.presentation_state == RenderElementPresentationState::ZeroCopy)
++        .map(|state| {
++            matches!(
++                state.presentation_state,
++                RenderElementPresentationState::ZeroCopy | RenderElementPresentationState::Async
++            )
++        })
+         .unwrap_or(false);
+ 
+     if zero_copy {
+diff --git a/src/wayland/mod.rs b/src/wayland/mod.rs
+index c346308b..96fc173b 100644
+--- a/src/wayland/mod.rs
++++ b/src/wayland/mod.rs
+@@ -86,6 +86,7 @@ pub mod shm;
+ pub mod single_pixel_buffer;
+ pub mod socket;
+ pub mod tablet_manager;
++pub mod tearing_control;
+ pub mod text_input;
+ pub mod viewporter;
+ pub mod virtual_keyboard;
+diff --git a/src/wayland/tearing_control/dispatch.rs b/src/wayland/tearing_control/dispatch.rs
+new file mode 100644
+index 00000000..5ec2fdcd
+--- /dev/null
++++ b/src/wayland/tearing_control/dispatch.rs
+@@ -0,0 +1,132 @@
++use wayland_protocols::wp::tearing_control::v1::server::{
++    wp_tearing_control_manager_v1::{self, WpTearingControlManagerV1},
++    wp_tearing_control_v1::{self, WpTearingControlV1},
++};
++use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, New, Resource, backend::ClientId};
++
++use super::{TearingControlSurfaceCachedState, TearingControlSurfaceData, TearingControlUserData};
++use crate::wayland::{Dispatch2, GlobalData, GlobalDispatch2, compositor};
++
++impl<D> GlobalDispatch2<WpTearingControlManagerV1, D> for GlobalData
++where
++    D: Dispatch<WpTearingControlManagerV1, GlobalData>,
++    D: 'static,
++{
++    fn bind(
++        &self,
++        _state: &mut D,
++        _: &DisplayHandle,
++        _: &Client,
++        resource: New<WpTearingControlManagerV1>,
++        data_init: &mut DataInit<'_, D>,
++    ) {
++        data_init.init(resource, GlobalData);
++    }
++}
++
++impl<D> Dispatch2<WpTearingControlManagerV1, D> for GlobalData
++where
++    D: Dispatch<WpTearingControlV1, TearingControlUserData>,
++    D: 'static,
++{
++    fn request(
++        &self,
++        _state: &mut D,
++        _: &Client,
++        manager: &WpTearingControlManagerV1,
++        request: wp_tearing_control_manager_v1::Request,
++        _dh: &DisplayHandle,
++        data_init: &mut DataInit<'_, D>,
++    ) {
++        match request {
++            wp_tearing_control_manager_v1::Request::GetTearingControl { id, surface } => {
++                let already_taken = compositor::with_states(&surface, |states| {
++                    states
++                        .data_map
++                        .insert_if_missing_threadsafe(TearingControlSurfaceData::new);
++                    let data = states.data_map.get::<TearingControlSurfaceData>().unwrap();
++
++                    let already_taken = data.is_resource_attached();
++
++                    if !already_taken {
++                        data.set_is_resource_attached(true);
++                    }
++
++                    already_taken
++                });
++
++                if already_taken {
++                    manager.post_error(
++                        wp_tearing_control_manager_v1::Error::TearingControlExists,
++                        "WlSurface already has WpTearingControlV1 attached",
++                    )
++                } else {
++                    data_init.init(id, TearingControlUserData::new(surface));
++                }
++            }
++
++            wp_tearing_control_manager_v1::Request::Destroy => {}
++            _ => unreachable!(),
++        }
++    }
++}
++
++impl<D> Dispatch2<WpTearingControlV1, D> for TearingControlUserData {
++    fn request(
++        &self,
++        _state: &mut D,
++        _: &Client,
++        _: &WpTearingControlV1,
++        request: wp_tearing_control_v1::Request,
++        _dh: &DisplayHandle,
++        _: &mut DataInit<'_, D>,
++    ) {
++        match request {
++            wp_tearing_control_v1::Request::SetPresentationHint { hint } => {
++                let wayland_server::WEnum::Value(hint) = hint else {
++                    return;
++                };
++                let Some(surface) = self.wl_surface() else {
++                    return;
++                };
++
++                compositor::with_states(&surface, |states| {
++                    states
++                        .cached_state
++                        .get::<TearingControlSurfaceCachedState>()
++                        .pending()
++                        .presentation_hint = hint;
++                })
++            }
++            // Switch back to default PresentationHint.
++            // This is equivalent to setting the hint to Vsync,
++            // including double buffering semantics.
++            wp_tearing_control_v1::Request::Destroy => {
++                let Some(surface) = self.wl_surface() else {
++                    return;
++                };
++
++                compositor::with_states(&surface, |states| {
++                    states
++                        .data_map
++                        .get::<TearingControlSurfaceData>()
++                        .unwrap()
++                        .set_is_resource_attached(false);
++
++                    states
++                        .cached_state
++                        .get::<TearingControlSurfaceCachedState>()
++                        .pending()
++                        .presentation_hint = wp_tearing_control_v1::PresentationHint::Vsync;
++                });
++            }
++            _ => unreachable!(),
++        }
++    }
++
++    fn destroyed(&self, _state: &mut D, _client: ClientId, _object: &WpTearingControlV1) {
++        // Nothing to do here, graceful Destroy is already handled with double buffering
++        // and in case of client close WlSurface destroyed handler will clean up the data anyway,
++        // so there is no point in queuing new update
++    }
++}
+diff --git a/src/wayland/tearing_control/mod.rs b/src/wayland/tearing_control/mod.rs
+new file mode 100644
+index 00000000..437d6216
+--- /dev/null
++++ b/src/wayland/tearing_control/mod.rs
+@@ -0,0 +1,175 @@
++//! Implementation of wp_tearing_control protocol
++//!
++//! ### Example
++//!
++//! ```no_run
++//! # extern crate wayland_server;
++//! #
++//! use wayland_server::{protocol::wl_surface::WlSurface, DisplayHandle};
++//! use smithay::{
++//!     delegate_dispatch2,
++//!     wayland::compositor::{self, CompositorState, CompositorClientState, CompositorHandler},
++//!     wayland::tearing_control::{TearingControlSurfaceCachedState, TearingControlState},
++//! };
++//!
++//! pub struct State {
++//!     compositor_state: CompositorState,
++//! };
++//! struct ClientState { compositor_state: CompositorClientState }
++//! impl wayland_server::backend::ClientData for ClientState {}
++//!
++//! smithay::delegate_dispatch2!(State);
++//!
++//! impl CompositorHandler for State {
++//!    fn compositor_state(&mut self) -> &mut CompositorState {
++//!        &mut self.compositor_state
++//!    }
++//!
++//!    fn client_compositor_state<'a>(&self, client: &'a wayland_server::Client) -> &'a CompositorClientState {
++//!        &client.get_data::<ClientState>().unwrap().compositor_state
++//!    }
++//!
++//!    fn commit(&mut self, surface: &WlSurface) {
++//!        compositor::with_states(&surface, |states| {
++//!            let mut state = states.cached_state.get::<TearingControlSurfaceCachedState>();
++//!            let current = state.current();
++//!            dbg!(current.presentation_hint());
++//!        });
++//!    }
++//! }
++//!
++//! let mut display = wayland_server::Display::<State>::new().unwrap();
++//!
++//! let compositor_state = CompositorState::new::<State>(&display.handle());
++//! TearingControlState::new::<State>(&display.handle());
++//!
++//! let state = State {
++//!     compositor_state,
++//! };
++//! ```
++
++use std::sync::{
++    Mutex,
++    atomic::{self, AtomicBool},
++};
++
++use wayland_protocols::wp::tearing_control::v1::server::{
++    wp_tearing_control_manager_v1::WpTearingControlManagerV1,
++    wp_tearing_control_v1::{self, WpTearingControlV1},
++};
++use wayland_server::{
++    Dispatch, DisplayHandle, GlobalDispatch, Resource, Weak, backend::GlobalId,
++    protocol::wl_surface::WlSurface,
++};
++
++use super::compositor::Cacheable;
++
++use crate::wayland::GlobalData;
++
++mod dispatch;
++
++/// Data associated with WlSurface
++/// Represents the client pending state
++///
++/// ```no_run
++/// use smithay::wayland::compositor;
++/// use smithay::wayland::tearing_control::TearingControlSurfaceCachedState;
++///
++/// # let wl_surface = todo!();
++/// compositor::with_states(&wl_surface, |states| {
++///     let mut state = states.cached_state.get::<TearingControlSurfaceCachedState>();
++///     let current = state.current();
++///     dbg!(current.presentation_hint());
++/// });
++/// ```
++#[derive(Debug, Clone, Copy)]
++pub struct TearingControlSurfaceCachedState {
++    presentation_hint: wp_tearing_control_v1::PresentationHint,
++}
++
++impl TearingControlSurfaceCachedState {
++    /// Provides information for if submitted frames from the client may be presented with tearing.
++    pub fn presentation_hint(&self) -> &wp_tearing_control_v1::PresentationHint {
++        &self.presentation_hint
++    }
++}
++
++impl Default for TearingControlSurfaceCachedState {
++    fn default() -> Self {
++        Self {
++            presentation_hint: wp_tearing_control_v1::PresentationHint::Vsync,
++        }
++    }
++}
++
++impl Cacheable for TearingControlSurfaceCachedState {
++    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
++        *self
++    }
++
++    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
++        *into = self;
++    }
++}
++
++#[derive(Debug)]
++struct TearingControlSurfaceData {
++    is_resource_attached: AtomicBool,
++}
++
++impl TearingControlSurfaceData {
++    fn new() -> Self {
++        Self {
++            is_resource_attached: AtomicBool::new(false),
++        }
++    }
++
++    fn set_is_resource_attached(&self, is_attached: bool) {
++        self.is_resource_attached
++            .store(is_attached, atomic::Ordering::Release)
++    }
++
++    fn is_resource_attached(&self) -> bool {
++        self.is_resource_attached.load(atomic::Ordering::Acquire)
++    }
++}
++
++/// User data of [WpTearingControlV1] object
++#[derive(Debug)]
++pub struct TearingControlUserData(Mutex<Weak<WlSurface>>);
++
++impl TearingControlUserData {
++    fn new(surface: WlSurface) -> Self {
++        Self(Mutex::new(surface.downgrade()))
++    }
++
++    fn wl_surface(&self) -> Option<WlSurface> {
++        self.0.lock().unwrap().upgrade().ok()
++    }
++}
++
++/// Delegate type for [WpTearingControlManagerV1] global.
++#[derive(Debug)]
++pub struct TearingControlState {
++    global: GlobalId,
++}
++
++impl TearingControlState {
++    /// Regiseter new [WpTearingControlManagerV1] global
++    pub fn new<D>(display: &DisplayHandle) -> TearingControlState
++    where
++        D: GlobalDispatch<WpTearingControlManagerV1, GlobalData>
++            + Dispatch<WpTearingControlManagerV1, GlobalData>
++            + Dispatch<WpTearingControlV1, TearingControlUserData>
++            + 'static,
++    {
++        let global = display.create_global::<D, WpTearingControlManagerV1, _>(1, GlobalData);
++
++        TearingControlState { global }
++    }
++
++    /// Returns the [WpTearingControlManagerV1] global id
++    pub fn global(&self) -> GlobalId {
++        self.global.clone()
++    }
++}
+-- 
+2.56.1
+

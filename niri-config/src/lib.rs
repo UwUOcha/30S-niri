@@ -1974,6 +1974,10 @@ mod tests {
                 ],
                 center_focused_column: OnOverflow,
                 always_center_single_column: false,
+                center_first_column: CenterFirstColumn {
+                    enabled: false,
+                    jitter: 0.0,
+                },
                 empty_workspace_above_first: false,
                 view_lock: false,
                 default_column_display: Tabbed,
@@ -2399,6 +2403,7 @@ mod tests {
                     clip_to_geometry: None,
                     baba_is_float: None,
                     block_out_from: None,
+                    allow_tearing: None,
                     variable_refresh_rate: Some(
                         FullscreenOnly,
                     ),
@@ -2901,6 +2906,7 @@ mod tests {
                 nested_show_host_cursor: false,
                 keep_previous_frame_buffer: false,
                 disable_keep_previous_frame_buffer: false,
+                force_tearing: false,
             },
             workspaces: [
                 Workspace {
@@ -3193,6 +3199,29 @@ mod tests {
         assert_eq!(
             cfg.binds.0[1].press_action(),
             Some(&crate::Action::PanView(crate::utils::FloatOrInt(200.5)))
+        );
+
+        let cfg = Config::parse_mem("layout { center-first-column; }").unwrap();
+        assert_eq!(
+            cfg.layout.center_first_column,
+            CenterFirstColumn {
+                enabled: true,
+                jitter: 0.0,
+            }
+        );
+
+        let cfg = Config::parse_mem("layout { center-first-column 0.04; }").unwrap();
+        assert_eq!(
+            cfg.layout.center_first_column,
+            CenterFirstColumn {
+                enabled: true,
+                jitter: 0.04,
+            }
+        );
+
+        assert_parse_error(
+            "layout { center-first-column 0.6; }",
+            "center-first-column jitter must be between 0.0 and 0.5",
         );
     }
 }

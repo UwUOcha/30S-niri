@@ -19,6 +19,7 @@ pub struct Layout {
     pub preset_window_heights: Vec<PresetSize>,
     pub center_focused_column: CenterFocusedColumn,
     pub always_center_single_column: bool,
+    pub center_first_column: CenterFirstColumn,
     pub empty_workspace_above_first: bool,
     pub view_lock: bool,
     pub default_column_display: ColumnDisplay,
@@ -44,6 +45,7 @@ impl Default for Layout {
             default_column_width: Some(PresetSize::Proportion(0.5)),
             center_focused_column: CenterFocusedColumn::Never,
             always_center_single_column: false,
+            center_first_column: CenterFirstColumn::default(),
             empty_workspace_above_first: false,
             view_lock: false,
             default_column_display: ColumnDisplay::Normal,
@@ -70,6 +72,7 @@ impl MergeWith<LayoutPart> for Layout {
             tab_indicator,
             insert_hint,
             always_center_single_column,
+            center_first_column,
             empty_workspace_above_first,
             view_lock,
             gaps,
@@ -123,6 +126,8 @@ pub struct LayoutPart {
     #[knuffel(child)]
     pub always_center_single_column: Option<Flag>,
     #[knuffel(child)]
+    pub center_first_column: Option<CenterFirstColumn>,
+    #[knuffel(child)]
     pub empty_workspace_above_first: Option<Flag>,
     #[knuffel(child)]
     pub view_lock: Option<Flag>,
@@ -136,6 +141,76 @@ pub struct LayoutPart {
     pub background_color: Option<Color>,
     #[knuffel(child)]
     pub fullscreen_backdrop_color: Option<Color>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CenterFirstColumn {
+    pub enabled: bool,
+    pub jitter: f64,
+}
+
+impl MergeWith<CenterFirstColumn> for CenterFirstColumn {
+    fn merge_with(&mut self, part: &Self) {
+        *self = *part;
+    }
+}
+
+impl<S: knuffel::traits::ErrorSpan> knuffel::Decode<S> for CenterFirstColumn {
+    fn decode_node(
+        node: &knuffel::ast::SpannedNode<S>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<Self, DecodeError<S>> {
+        if let Some(type_name) = &node.type_name {
+            ctx.emit_error(DecodeError::unexpected(
+                type_name,
+                "type name",
+                "no type name expected for this node",
+            ));
+        }
+        for name in node.properties.keys() {
+            ctx.emit_error(DecodeError::unexpected(
+                name,
+                "property",
+                format!("unexpected property `{}`", name.escape_default()),
+            ));
+        }
+        for child in node.children() {
+            ctx.emit_error(DecodeError::unexpected(
+                child,
+                "node",
+                format!("unexpected node `{}`", child.node_name.escape_default()),
+            ));
+        }
+
+        let mut iter_args = node.arguments.iter();
+        let jitter = if let Some(first) = iter_args.next() {
+            let val: FloatOrInt<0, 1> = knuffel::traits::DecodeScalar::decode(first, ctx)?;
+            if !(0.0..=0.5).contains(&val.0) {
+                ctx.emit_error(DecodeError::conversion(
+                    &first.literal,
+                    "center-first-column jitter must be between 0.0 and 0.5",
+                ));
+                0.0
+            } else {
+                val.0
+            }
+        } else {
+            0.0
+        };
+
+        for extra in iter_args {
+            ctx.emit_error(DecodeError::unexpected(
+                &extra.literal,
+                "argument",
+                "unexpected argument",
+            ));
+        }
+
+        Ok(Self {
+            enabled: true,
+            jitter,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

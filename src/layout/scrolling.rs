@@ -25,7 +25,7 @@ use crate::render_helpers::xray::XrayPos;
 use crate::render_helpers::RenderCtx;
 use crate::utils::id::IdCounter;
 use crate::utils::transaction::{Transaction, TransactionBlocker};
-use crate::utils::ResizeEdge;
+use crate::utils::{round_logical_in_physical, ResizeEdge};
 use crate::window::ResolvedWindowRules;
 
 /// Amount of touchpad movement to scroll the view for the width of one working area.
@@ -1037,6 +1037,46 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         self.add_tile(Some(col_idx), tile, activate, width, is_full_width, anim);
     }
 
+    fn compute_initial_view_offset_for_column(&self, idx: usize) -> f64 {
+        let center_first = self.options.layout.center_first_column;
+        if !center_first.enabled {
+            return self.compute_new_view_offset_for_column(None, idx, None);
+        }
+
+        let col = &self.columns[idx];
+        let mode = col.pending_sizing_mode();
+        if mode.is_fullscreen() {
+            return self.compute_new_view_offset_for_column_fit(None, idx);
+        }
+
+        let width = col.expected_width();
+        let area = if mode.is_maximized() {
+            self.parent_area
+        } else {
+            self.working_area
+        };
+
+        if area.size.w <= width {
+            return self.compute_new_view_offset_for_column_fit(None, idx);
+        }
+
+        let centered = -(area.size.w - width) / 2. - area.loc.x;
+        if center_first.jitter <= 0. || mode.is_maximized() {
+            return centered;
+        }
+
+        let gap = self.options.layout.gaps.nominal();
+        let max_margin = ((area.size.w - width) / 2. - gap).max(0.);
+        let max_jitter = (area.size.w * center_first.jitter).min(max_margin);
+        if max_jitter <= 0. {
+            return centered;
+        }
+
+        let jitter = (fastrand::f64() * 2. - 1.) * max_jitter;
+        let jitter = round_logical_in_physical(self.scale, jitter);
+        centered + jitter
+    }
+
     pub fn add_column(
         &mut self,
         idx: Option<usize>,
@@ -1088,7 +1128,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             if was_empty {
                 self.view_offset = ViewOffset::Static(0.);
                 self.view_offset =
-                    ViewOffset::Static(self.compute_new_view_offset_for_column(None, idx, None));
+                    ViewOffset::Static(self.compute_initial_view_offset_for_column(idx));
             }
 
             let prev_offset = (!was_empty && idx == self.active_column_idx + 1)
@@ -5145,6 +5185,23 @@ impl<W: LayoutElement> Column<W> {
             .unwrap();
 
         if self.display_mode == ColumnDisplay::Tabbed && self.sizing_mode().is_normal() {
+            let extra_size = self.tab_indicator.extra_size(self.tiles.len(), self.scale);
+            tiles_width += extra_size.w;
+        }
+
+        tiles_width
+    }
+
+    fn expected_width(&self) -> f64 {
+        let mut tiles_width = self
+            .tiles
+            .iter()
+            .map(|tile| NotNan::new(tile.tile_expected_or_current_size().w).unwrap())
+            .max()
+            .map(NotNan::into_inner)
+            .unwrap();
+
+        if self.display_mode == ColumnDisplay::Tabbed && self.pending_sizing_mode().is_normal() {
             let extra_size = self.tab_indicator.extra_size(self.tiles.len(), self.scale);
             tiles_width += extra_size.w;
         }

@@ -22,6 +22,7 @@ use niri_config::{
     WorkspaceReference, Xkb,
 };
 use smithay::backend::allocator::Fourcc;
+use smithay::backend::drm::DrmDeviceFd;
 use smithay::backend::input::{InputTime, Keycode};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
@@ -61,6 +62,7 @@ use smithay::reexports::calloop::{
     Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
 };
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
+use smithay::reexports::wayland_protocols::wp::tearing_control::v1::server::wp_tearing_control_v1::PresentationHint;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities;
 use smithay::reexports::wayland_protocols_misc::server_decoration as _server_decoration;
 use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
@@ -76,11 +78,13 @@ use smithay::utils::{
 };
 use smithay::wayland::background_effect::BackgroundEffectState;
 use smithay::wayland::compositor::{
-    with_states, with_surface_tree_downward, CompositorClientState, CompositorHandler,
+    with_states, with_surface_tree_downward, Barrier, CompositorClientState, CompositorHandler,
     CompositorState, HookId, SurfaceData, TraversalAction,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::DmabufState;
+use smithay::wayland::drm_syncobj::{supports_syncobj_eventfd, DrmSyncobjState};
+use smithay::wayland::fifo::{FifoBarrierCachedState, FifoManagerState};
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
 use smithay::wayland::idle_notify::IdleNotifierState;
@@ -112,6 +116,7 @@ use smithay::wayland::shm::ShmState;
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::socket::ListeningSocketSource;
 use smithay::wayland::tablet_manager::TabletManagerState;
+use smithay::wayland::tearing_control::{TearingControlState, TearingControlSurfaceCachedState};
 use smithay::wayland::text_input::TextInputManagerState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
@@ -328,6 +333,7 @@ pub struct Niri {
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
     pub dmabuf_state: DmabufState,
+    pub drm_syncobj_state: Option<DrmSyncobjState>,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub seat_state: SeatState<State>,
     pub tablet_state: TabletManagerState,
@@ -348,10 +354,12 @@ pub struct Niri {
     pub popups: PopupManager,
     pub popup_grab: Option<PopupGrabState>,
     pub presentation_state: PresentationState,
+    pub tearing_control_state: TearingControlState,
     pub security_context_state: SecurityContextState,
     pub gamma_control_manager_state: GammaControlManagerState,
     pub activation_state: XdgActivationState,
     pub mutter_x11_interop_state: MutterX11InteropManagerState,
+    pub fifo_manager_state: FifoManagerState,
 
     // This will not work as is outside of tests, so it is gated with #[cfg(test)] for now. In
     // particular, shaders will need to learn about the single pixel buffer. Also, it must be
@@ -2705,6 +2713,7 @@ impl Niri {
         );
         let presentation_state =
             PresentationState::new::<State>(&display_handle, Monotonic::ID as u32);
+        let tearing_control_state = TearingControlState::new::<State>(&display_handle);
         let security_context_state =
             SecurityContextState::new::<State, _>(&display_handle, client_is_unrestricted);
 
@@ -2759,6 +2768,7 @@ impl Niri {
 
         let mutter_x11_interop_state =
             MutterX11InteropManagerState::new::<State, _>(&display_handle, move |_| true);
+        let fifo_manager_state = FifoManagerState::new::<State>(&display_handle);
 
         #[cfg(test)]
         let single_pixel_buffer_state = SinglePixelBufferState::new::<State>(&display_handle);
@@ -2962,6 +2972,7 @@ impl Niri {
             shm_state,
             output_manager_state,
             dmabuf_state,
+            drm_syncobj_state: None,
             fractional_scale_manager_state,
             seat_state,
             tablet_state,
@@ -2984,10 +2995,12 @@ impl Niri {
             bind_cooldown_timers: HashMap::new(),
             bind_repeat_timer: Option::default(),
             presentation_state,
+            tearing_control_state,
             security_context_state,
             gamma_control_manager_state,
             activation_state,
             mutter_x11_interop_state,
+            fifo_manager_state,
             #[cfg(test)]
             single_pixel_buffer_state,
 
@@ -4207,6 +4220,124 @@ impl Niri {
             trace!("redrawing output");
             let output = output.clone();
             self.redraw(backend, &output);
+
+            let state = self.output_state.get(&output).unwrap();
+            if matches!(state.redraw_state, RedrawState::Idle) {
+                self.signal_fifo(&output);
+            }
+        }
+    }
+
+    pub fn for_each_output_surface(
+        &self,
+        output: &Output,
+        mut f: impl FnMut(&WlSurface, &SurfaceData),
+    ) {
+        let Some(output_state) = self.output_state.get(output) else {
+            return;
+        };
+
+        for mapped in self.layout.windows_for_output(output) {
+            mapped
+                .window
+                .with_surfaces(|surface, states| f(surface, states));
+        }
+
+        for surface in layer_map_for_output(output).layers() {
+            surface.with_surfaces(|surface, states| f(surface, states));
+        }
+
+        if let Some(surface) = &output_state.lock_surface {
+            with_surfaces_surface_tree(surface.wl_surface(), |surface, states| {
+                f(surface, states);
+            });
+        }
+
+        if let Some(surface) = self.dnd_icon.as_ref().map(|icon| &icon.surface) {
+            with_surfaces_surface_tree(surface, |surface, states| f(surface, states));
+        }
+
+        if let CursorImageStatus::Surface(surface) = self.cursor_manager.cursor_image() {
+            with_surfaces_surface_tree(surface, |surface, states| f(surface, states));
+        }
+    }
+
+    pub fn get_fifo_barriers(&self, output: &Output) -> Vec<(Barrier, Client)> {
+        let mut barriers = Vec::new();
+
+        self.for_each_output_surface(output, |surface, states| {
+            if !states.cached_state.has::<FifoBarrierCachedState>() {
+                return;
+            }
+
+            let primary_scanout_output = surface_primary_scanout_output(surface, states);
+            if primary_scanout_output.as_ref().is_some_and(|o| o != output) {
+                return;
+            }
+
+            let fifo_barrier = states
+                .cached_state
+                .get::<FifoBarrierCachedState>()
+                .current()
+                .barrier
+                .clone();
+
+            if let Some(fifo_barrier) = fifo_barrier {
+                if !fifo_barrier.is_signaled() {
+                    if let Some(client) = surface.client() {
+                        barriers.push((fifo_barrier, client));
+                    }
+                }
+            }
+        });
+
+        barriers
+    }
+
+    pub fn signal_fifo(&self, output: &Output) {
+        let tx = self.blocker_cleared_tx.clone();
+
+        self.for_each_output_surface(output, |surface, states| {
+            if !states.cached_state.has::<FifoBarrierCachedState>() {
+                return;
+            }
+
+            let primary_scanout_output = surface_primary_scanout_output(surface, states);
+            if primary_scanout_output.as_ref().is_some_and(|o| o != output) {
+                return;
+            }
+
+            Self::signal_fifo_surface(surface, states, &tx);
+        });
+
+        self.signal_fifo_unmapped();
+    }
+
+    pub fn signal_fifo_unmapped(&self) {
+        let tx = self.blocker_cleared_tx.clone();
+
+        for unmapped in self.unmapped_windows.values() {
+            unmapped.window.with_surfaces(|surface, states| {
+                if states.cached_state.has::<FifoBarrierCachedState>() {
+                    Self::signal_fifo_surface(surface, states, &tx);
+                }
+            });
+        }
+    }
+
+    fn signal_fifo_surface(surface: &WlSurface, states: &SurfaceData, tx: &Sender<Client>) {
+        let fifo_barrier = states
+            .cached_state
+            .get::<FifoBarrierCachedState>()
+            .current()
+            .barrier
+            .take();
+
+        if let Some(fifo_barrier) = fifo_barrier {
+            fifo_barrier.signal();
+            if let Some(client) = surface.client() {
+                let _ = tx.send(client);
+            }
         }
     }
 
@@ -5450,6 +5581,14 @@ impl Niri {
             let monitors_active = self.monitors_active && backend.is_active();
             self.send_frame_callbacks(&output, monitors_active);
         }
+
+        let idle = self
+            .output_state
+            .get(&output)
+            .is_some_and(|state| matches!(state.redraw_state, RedrawState::Idle));
+        if idle {
+            self.signal_fifo(&output);
+        }
     }
 
     pub fn refresh_on_demand_vrr(&mut self, backend: &mut Backend, output: &Output) {
@@ -5496,6 +5635,31 @@ impl Niri {
             });
 
         backend.set_output_on_demand_vrr(self, output, current);
+    }
+
+    pub fn output_allows_tearing(&self, output: &Output) -> bool {
+        self.layout.windows_for_output(output).any(|mapped| {
+            let mut visible = false;
+            let mut hint = false;
+
+            mapped.window.with_surfaces(|surface, states| {
+                if surface_primary_scanout_output(surface, states).as_ref() != Some(output) {
+                    return;
+                }
+
+                visible = true;
+                let mut state = states
+                    .cached_state
+                    .get::<TearingControlSurfaceCachedState>();
+                hint |= *state.current().presentation_hint() == PresentationHint::Async;
+            });
+
+            match mapped.rules().allow_tearing {
+                Some(true) => visible,
+                Some(false) => false,
+                None => hint,
+            }
+        })
     }
 
     pub fn update_primary_scanout_output(
@@ -5702,6 +5866,47 @@ impl Niri {
         }
     }
 
+    pub fn update_drm_syncobj_state(&mut self, import_device: DrmDeviceFd) {
+        if !supports_syncobj_eventfd(&import_device) {
+            debug!("not exposing DRM syncobj: DRM device lacks syncobj eventfd support");
+            self.disable_drm_syncobj_state();
+            return;
+        }
+
+        if let Some(state) = &mut self.drm_syncobj_state {
+            state.update_device(import_device);
+            debug!("updated DRM syncobj import device");
+        } else {
+            self.drm_syncobj_state = Some(DrmSyncobjState::new::<State>(
+                &self.display_handle,
+                import_device,
+            ));
+            info!("exposing DRM syncobj protocol");
+        }
+    }
+
+    pub fn disable_drm_syncobj_state(&mut self) {
+        let Some(state) = self.drm_syncobj_state.take() else {
+            return;
+        };
+
+        let global = state.into_global();
+        self.display_handle.disable_global::<State>(global.clone());
+        self.event_loop
+            .insert_source(
+                Timer::from_duration(Duration::from_secs(10)),
+                move |_, _, state| {
+                    state
+                        .niri
+                        .display_handle
+                        .remove_global::<State>(global.clone());
+                    TimeoutAction::Drop
+                },
+            )
+            .unwrap();
+        debug!("disabled DRM syncobj protocol");
+    }
+
     pub fn send_dmabuf_feedbacks(
         &self,
         output: &Output,
@@ -5723,6 +5928,7 @@ impl Niri {
                         render_element_states,
                         &feedback.render,
                         &feedback.scanout,
+                        &feedback.r#async,
                     )
                 },
             );
@@ -5738,6 +5944,7 @@ impl Niri {
                         render_element_states,
                         &feedback.render,
                         &feedback.scanout,
+                        &feedback.r#async,
                     )
                 },
             );
@@ -5756,6 +5963,7 @@ impl Niri {
                         render_element_states,
                         &feedback.render,
                         &feedback.scanout,
+                        &feedback.r#async,
                     )
                 },
             );
@@ -5772,6 +5980,7 @@ impl Niri {
                             render_element_states,
                             &feedback.render,
                             &feedback.scanout,
+                            &feedback.r#async,
                         )
                     },
                 );
@@ -5789,6 +5998,7 @@ impl Niri {
                         render_element_states,
                         &feedback.render,
                         &feedback.scanout,
+                        &feedback.r#async,
                     )
                 },
             );
@@ -5805,6 +6015,7 @@ impl Niri {
                         render_element_states,
                         &feedback.render,
                         &feedback.scanout,
+                        &feedback.r#async,
                     )
                 },
             );

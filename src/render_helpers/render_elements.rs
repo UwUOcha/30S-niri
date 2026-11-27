@@ -99,6 +99,12 @@ macro_rules! niri_render_elements {
                     $($name::$variant(elem) => elem.is_framebuffer_effect()),+
                 }
             }
+
+            fn presentation_mode(&self) -> smithay::backend::renderer::PresentationMode {
+                match self {
+                    $($name::$variant(elem) => elem.presentation_mode()),+
+                }
+            }
         }
 
         impl smithay::backend::renderer::element::RenderElement<smithay::backend::renderer::gles::GlesRenderer>

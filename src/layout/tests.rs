@@ -5441,3 +5441,83 @@ fn randomized_gaps_and_presets_stay_within_bounds() {
         .h;
     assert_eq!(h1, h2, "preset height changed across benign commit");
 }
+
+#[test]
+fn center_first_column_centers_with_optional_jitter_and_respects_view_lock() {
+    let mut options = Options::default();
+    options.layout.view_lock = true;
+    options.layout.center_first_column = niri_config::CenterFirstColumn {
+        enabled: true,
+        jitter: 0.0,
+    };
+    options.layout.default_column_width = Some(PresetSize::Proportion(0.25));
+
+    let mut layout = check_ops_with_options(
+        options.clone(),
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+            Op::Communicate(1),
+            Op::CompleteAnimations,
+        ],
+    );
+
+    let ws = layout.active_workspace().unwrap();
+    let working_w = ws.working_area().size.w;
+    let col_w = ws.scrolling().tiles().next().unwrap().tile_size().w;
+    let expected_centered = -(working_w - col_w) / 2.;
+    assert!(
+        (ws.scrolling().view_pos() - expected_centered).abs() < 1e-6,
+        "expected exact center {expected_centered}, got {}",
+        ws.scrolling().view_pos()
+    );
+
+    // Adding a second window with view_lock must keep the camera where it is.
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::AddWindow {
+                params: TestWindowParams::new(2),
+            },
+            Op::Communicate(2),
+            Op::CompleteAnimations,
+        ],
+    );
+    assert!(
+        (layout.active_workspace().unwrap().scrolling().view_pos() - expected_centered).abs()
+            < 1e-6
+    );
+
+    // With jitter enabled, the first window opens within [centered - max_jitter, centered + max_jitter].
+    options.layout.center_first_column.jitter = 0.04;
+    let mut saw_offset = false;
+    for _ in 0..20 {
+        let layout = check_ops_with_options(
+            options.clone(),
+            [
+                Op::AddOutput(1),
+                Op::AddWindow {
+                    params: TestWindowParams::new(1),
+                },
+                Op::Communicate(1),
+                Op::CompleteAnimations,
+            ],
+        );
+        let ws = layout.active_workspace().unwrap();
+        let w = ws.working_area().size.w;
+        let cw = ws.scrolling().tiles().next().unwrap().tile_size().w;
+        let center = -(w - cw) / 2.;
+        let max_jitter = w * 0.04;
+        let pos = ws.scrolling().view_pos();
+        assert!(
+            (pos - center).abs() <= max_jitter + 1.0,
+            "pos {pos} outside center {center} +/- {max_jitter}"
+        );
+        if (pos - center).abs() > 0.5 {
+            saw_offset = true;
+        }
+    }
+    assert!(saw_offset, "jitter never produced a non-zero offset");
+}
