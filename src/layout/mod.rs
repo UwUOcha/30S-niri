@@ -682,7 +682,8 @@ impl Options {
     }
 
     fn adjusted_for_scale(mut self, scale: f64) -> Self {
-        self.layout.gaps = round_logical_in_physical_max1(scale, self.layout.gaps);
+        self.layout.gaps.min = round_logical_in_physical_max1(scale, self.layout.gaps.min);
+        self.layout.gaps.max = round_logical_in_physical_max1(scale, self.layout.gaps.max);
         self
     }
 }

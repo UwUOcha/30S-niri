@@ -111,6 +111,8 @@ niri_render_elements! {
 struct ColumnData {
     /// Cached actual column width.
     width: f64,
+    /// Horizontal gap after this column.
+    gap_after: f64,
 }
 
 #[derive(Debug)]
@@ -256,6 +258,9 @@ struct TileData {
     /// Cached actual size of the tile.
     size: Size<f64, Logical>,
 
+    /// Vertical gap after this tile.
+    gap_after: f64,
+
     /// Cached whether the tile is being interactively resized by its left edge.
     interactively_resizing_by_left_edge: bool,
 }
@@ -291,8 +296,8 @@ pub enum WindowHeight {
     Auto { weight: f64 },
     /// Fixed *window* height in logical pixels.
     Fixed(f64),
-    /// One of the preset heights (tile or window).
-    Preset(usize),
+    /// One of the preset heights (tile or window) with its resolved sample.
+    Preset { idx: usize, resolved: PresetSize },
 }
 
 /// Horizontal direction for an operation.
@@ -355,9 +360,14 @@ impl<W: LayoutElement> ScrollingSpace<W> {
     ) {
         let working_area = compute_working_area(parent_area, scale, options.layout.struts);
 
+        let gaps_changed = self.options.layout.gaps != options.layout.gaps;
+
         for (column, data) in zip(&mut self.columns, &mut self.data) {
             column.update_config(view_size, working_area, parent_area, scale, options.clone());
             data.update(column);
+            if gaps_changed {
+                data.gap_after = options.layout.gaps.sample();
+            }
         }
 
         self.view_size = view_size;
@@ -523,7 +533,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             border_config,
             self.working_area.size,
             extra_size,
-            self.options.layout.gaps,
+            self.options.layout.gaps.nominal(),
         )
     }
 
@@ -563,7 +573,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             0
         };
 
-        let mut full_height = self.working_area.size.h - self.options.layout.gaps * 2.;
+        let mut full_height = self.working_area.size.h - self.options.layout.gaps.nominal() * 2.;
         if !border.off {
             full_height -= border.width * 2.;
         }
@@ -605,7 +615,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let (area, padding) = if mode.is_maximized() {
             (self.parent_area, 0.)
         } else {
-            (self.working_area, self.options.layout.gaps)
+            (self.working_area, self.options.layout.gaps.nominal())
         };
 
         let target_x = target_x.unwrap_or_else(|| self.target_view_pos());
@@ -711,7 +721,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                 } else {
                     // Source is right from target.
                     source_col_x - target_col_x + source_col_width
-                } + self.options.layout.gaps * 2.;
+                } + self.options.layout.gaps.nominal() * 2.;
 
                 // If it fits together, do a normal animation, otherwise center the new column.
                 if total_width <= self.working_area.size.w {
@@ -872,8 +882,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let x = pos.x + self.view_pos();
 
         // Aim for the center of the gap.
-        let x = x + self.options.layout.gaps / 2.;
-        let y = pos.y + self.options.layout.gaps / 2.;
+        let x = x + self.options.layout.gaps.nominal() / 2.;
+        let y = pos.y + self.options.layout.gaps.nominal() / 2.;
 
         // Insert position is before the first column.
         if x < 0. {
@@ -1051,7 +1061,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             self.scale,
             self.options.clone(),
         );
-        self.data.insert(idx, ColumnData::new(&column));
+        self.data
+            .insert(idx, ColumnData::new(&column, self.options.layout.gaps.sample()));
         self.columns.insert(idx, column);
 
         if !was_empty && idx <= self.active_column_idx {
@@ -2340,7 +2351,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
     }
 
     fn free_scroll_bounds(&self) -> (f64, f64) {
-        let gaps = self.options.layout.gaps;
+        let gaps = self.options.layout.gaps.nominal();
         let view_width = self.view_size.w;
 
         let first = &self.columns[0];
@@ -2425,7 +2436,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let mut leftmost_col_x = None;
         let mut active_col_x = None;
 
-        let gap = self.options.layout.gaps;
+        let gap = self.options.layout.gaps.nominal();
         let col_xs = self.column_xs(self.data.iter().copied());
         for (idx, col_x) in col_xs.take(self.columns.len()).enumerate() {
             if col_x < view_x + working_x + gap {
@@ -2475,16 +2486,18 @@ impl<W: LayoutElement> ScrollingSpace<W> {
     // HACK: pass a self.data iterator in manually as a workaround for the lack of method partial
     // borrowing. Note that this method's return value does not borrow the entire &Self!
     fn column_xs(&self, data: impl Iterator<Item = ColumnData>) -> impl Iterator<Item = f64> {
-        let gaps = self.options.layout.gaps;
         let mut x = 0.;
 
         // Chain with a dummy value to be able to get one past all columns' X.
-        let dummy = ColumnData { width: 0. };
+        let dummy = ColumnData {
+            width: 0.,
+            gap_after: 0.,
+        };
         let data = data.chain(iter::once(dummy));
 
         data.map(move |data| {
             let rv = x;
-            x += data.width + gaps;
+            x += data.width + data.gap_after;
             rv
         })
     }
@@ -2655,30 +2668,26 @@ impl<W: LayoutElement> ScrollingSpace<W> {
     ) -> Option<Rectangle<f64, Logical>> {
         let mut hint_area = match position {
             InsertPosition::NewColumn(column_index) => {
+                let gaps = self.options.layout.gaps.nominal();
                 if column_index == 0 || column_index == self.columns.len() {
-                    let size = Size::from((
-                        300.,
-                        self.working_area.size.h - self.options.layout.gaps * 2.,
-                    ));
+                    let size = Size::from((300., self.working_area.size.h - gaps * 2.));
                     let mut loc = Point::from((
                         self.column_x(column_index),
-                        self.working_area.loc.y + self.options.layout.gaps,
+                        self.working_area.loc.y + gaps,
                     ));
                     if column_index == 0 && !self.columns.is_empty() {
-                        loc.x -= size.w + self.options.layout.gaps;
+                        loc.x -= size.w + gaps;
                     }
                     Rectangle::new(loc, size)
                 } else if column_index > self.columns.len() {
                     error!("insert hint column index is out of range");
                     return None;
                 } else {
-                    let size = Size::from((
-                        300.,
-                        self.working_area.size.h - self.options.layout.gaps * 2.,
-                    ));
+                    let gap_before = self.data[column_index - 1].gap_after;
+                    let size = Size::from((300., self.working_area.size.h - gaps * 2.));
                     let loc = Point::from((
-                        self.column_x(column_index) - size.w / 2. - self.options.layout.gaps / 2.,
-                        self.working_area.loc.y + self.options.layout.gaps,
+                        self.column_x(column_index) - size.w / 2. - gap_before / 2.,
+                        self.working_area.loc.y + gaps,
                     ));
                     Rectangle::new(loc, size)
                 }
@@ -2714,9 +2723,11 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                     if tile_index == 0 {
                         (150., top)
                     } else if tile_index == col.tiles.len() {
-                        (150., top - self.options.layout.gaps - 150.)
+                        let gap_before = col.data[tile_index - 1].gap_after;
+                        (150., top - gap_before - 150.)
                     } else {
-                        (300., top - self.options.layout.gaps / 2. - 150.)
+                        let gap_before = col.data[tile_index - 1].gap_after;
+                        (300., top - gap_before / 2. - 150.)
                     }
                 };
 
@@ -2991,7 +3002,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let mut active_col_x = None;
         let mut counted_non_active_column = false;
 
-        let gap = self.options.layout.gaps;
+        let gap = self.options.layout.gaps.nominal();
         let col_xs = self.column_xs(self.data.iter().copied());
         for (idx, col_x) in col_xs.take(self.columns.len()).enumerate() {
             if col_x < view_x + working_x + gap {
@@ -3358,24 +3369,22 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let (leftmost, rightmost) = if self.columns.is_empty() {
             (0., 0.)
         } else {
-            let gaps = self.options.layout.gaps;
-
             let mut leftmost = -self.working_area.size.w;
 
             let last_col_idx = self.columns.len() - 1;
             let last_col_x = self
-                .columns
+                .data
                 .iter()
                 .take(last_col_idx)
-                .fold(0., |col_x, col| col_x + col.width() + gaps);
+                .fold(0., |col_x, d| col_x + d.width + d.gap_after);
             let last_col_width = self.data[last_col_idx].width;
             let mut rightmost = last_col_x + last_col_width - self.working_area.loc.x;
 
             let active_col_x = self
-                .columns
+                .data
                 .iter()
                 .take(self.active_column_idx)
-                .fold(0., |col_x, col| col_x + col.width() + gaps);
+                .fold(0., |col_x, d| col_x + d.width + d.gap_after);
             leftmost -= active_col_x;
             rightmost -= active_col_x;
 
@@ -3464,7 +3473,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                 };
                 snapping_points.push(Snap { view_pos, col_idx });
 
-                col_x += col_w + self.options.layout.gaps;
+                col_x += col_w + self.data[col_idx].gap_after;
             }
         } else {
             let center_on_overflow = matches!(
@@ -3473,7 +3482,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             );
 
             let view_width = self.view_size.w;
-            let gaps = self.options.layout.gaps;
+            let gaps = self.options.layout.gaps.nominal();
 
             // The first column's left snap and the last column's right snap, for restricting the
             // view gesture from easily going past them (since that is generally annoying).
@@ -3573,7 +3582,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                     }
                 }
 
-                col_x += col_w + gaps;
+                col_x += col_w + self.data[col_idx].gap_after;
             }
 
             // Prevent the gesture from easily snapping further than the first/last column,
@@ -3643,7 +3652,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                         let padding = if mode.is_maximized() {
                             0.
                         } else {
-                            ((area.size.w - col_w) / 2.).clamp(0., self.options.layout.gaps)
+                            ((area.size.w - col_w) / 2.)
+                                .clamp(0., self.options.layout.gaps.nominal())
                         };
 
                         if final_view_pos + left_strut + area.size.w < col_x + col_w + padding {
@@ -3676,7 +3686,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                         let padding = if mode.is_maximized() {
                             0.
                         } else {
-                            ((area.size.w - col_w) / 2.).clamp(0., self.options.layout.gaps)
+                            ((area.size.w - col_w) / 2.)
+                                .clamp(0., self.options.layout.gaps.nominal())
                         };
 
                         if col_x - padding < final_view_pos + left_strut {
@@ -3930,7 +3941,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                     border_config,
                     self.working_area.size,
                     extra_size,
-                    self.options.layout.gaps,
+                    self.options.layout.gaps.nominal(),
                 );
                 win.set_bounds(bounds);
 
@@ -4143,8 +4154,11 @@ impl ViewGesture {
 }
 
 impl ColumnData {
-    pub fn new<W: LayoutElement>(column: &Column<W>) -> Self {
-        let mut rv = Self { width: 0. };
+    pub fn new<W: LayoutElement>(column: &Column<W>, gap_after: f64) -> Self {
+        let mut rv = Self {
+            width: 0.,
+            gap_after,
+        };
         rv.update(column);
         rv
     }
@@ -4155,10 +4169,11 @@ impl ColumnData {
 }
 
 impl TileData {
-    pub fn new<W: LayoutElement>(tile: &Tile<W>, height: WindowHeight) -> Self {
+    pub fn new<W: LayoutElement>(tile: &Tile<W>, height: WindowHeight, gap_after: f64) -> Self {
         let mut rv = Self {
             height,
             size: Size::default(),
+            gap_after,
             interactively_resizing_by_left_edge: false,
         };
         rv.update(tile);
@@ -4174,11 +4189,26 @@ impl TileData {
     }
 }
 
+fn preset_matches_column_width(preset: PresetSize, width: ColumnWidth) -> bool {
+    match (preset, width) {
+        (PresetSize::Proportion(p), ColumnWidth::Proportion(w)) => w == p.clamp(0., 10000.),
+        (PresetSize::ProportionRange(min, max), ColumnWidth::Proportion(w)) => {
+            w >= min.clamp(0., 10000.) && w <= max.clamp(0., 10000.)
+        }
+        (PresetSize::Fixed(f), ColumnWidth::Fixed(w)) => w == f64::from(f.clamp(1, 100000)),
+        (PresetSize::FixedRange(min, max), ColumnWidth::Fixed(w)) => {
+            w >= f64::from(min.clamp(1, 100000)) && w <= f64::from(max.clamp(1, 100000))
+        }
+        _ => false,
+    }
+}
+
 impl From<PresetSize> for ColumnWidth {
     fn from(value: PresetSize) -> Self {
-        match value {
+        match value.resolve_random() {
             PresetSize::Proportion(p) => Self::Proportion(p.clamp(0., 10000.)),
             PresetSize::Fixed(f) => Self::Fixed(f64::from(f.clamp(1, 100000))),
+            PresetSize::ProportionRange(..) | PresetSize::FixedRange(..) => unreachable!(),
         }
     }
 }
@@ -4221,7 +4251,7 @@ impl<W: LayoutElement> Column<W> {
             .layout
             .preset_column_widths
             .iter()
-            .position(|preset| width == ColumnWidth::from(*preset));
+            .position(|preset| preset_matches_column_width(*preset, width));
 
         let mut rv = Self {
             tiles: vec![],
@@ -4301,7 +4331,8 @@ impl<W: LayoutElement> Column<W> {
             update_sizes = true;
         }
 
-        if self.options.layout.gaps != options.layout.gaps {
+        let gaps_changed = self.options.layout.gaps != options.layout.gaps;
+        if gaps_changed {
             update_sizes = true;
         }
 
@@ -4318,6 +4349,9 @@ impl<W: LayoutElement> Column<W> {
         for (tile, data) in zip(&mut self.tiles, &mut self.data) {
             tile.update_config(view_size, scale, options.clone());
             data.update(tile);
+            if gaps_changed {
+                data.gap_after = options.layout.gaps.sample();
+            }
         }
 
         self.tab_indicator
@@ -4665,8 +4699,10 @@ impl<W: LayoutElement> Column<W> {
             self.is_pending_maximized = false;
         }
 
-        self.data
-            .insert(idx, TileData::new(&tile, WindowHeight::auto_1()));
+        self.data.insert(
+            idx,
+            TileData::new(&tile, WindowHeight::auto_1(), self.options.layout.gaps.sample()),
+        );
         self.tiles.insert(idx, tile);
         self.update_tile_sizes(true);
 
@@ -4758,7 +4794,7 @@ impl<W: LayoutElement> Column<W> {
 
     fn resolve_column_width(&self, width: ColumnWidth) -> f64 {
         let working_size = self.working_area.size;
-        let gaps = self.options.layout.gaps;
+        let gaps = self.options.layout.gaps.nominal();
         let extra = self.extra_size();
 
         match width {
@@ -4770,11 +4806,12 @@ impl<W: LayoutElement> Column<W> {
     }
 
     fn width_px_to_proportion(&self, width_px: f64) -> f64 {
-        let full = self.working_area.size.w - self.options.layout.gaps;
+        let gaps = self.options.layout.gaps.nominal();
+        let full = self.working_area.size.w - gaps;
         if full == 0. {
             1.
         } else {
-            (width_px + self.options.layout.gaps + self.extra_size().w) / full
+            (width_px + gaps + self.extra_size().w) / full
         }
     }
 
@@ -4854,7 +4891,12 @@ impl<W: LayoutElement> Column<W> {
 
         let width = self.resolve_column_width(width);
         let width = f64::max(f64::min(width, max_width), min_width);
-        let max_tile_height = working_size.h - self.options.layout.gaps * 2. - extra_size.h;
+        let outer_gap = self.options.layout.gaps.nominal();
+        let inter_tile_gaps: f64 = self.data[..self.tiles.len().saturating_sub(1)]
+            .iter()
+            .map(|d| d.gap_after)
+            .sum();
+        let max_tile_height = working_size.h - outer_gap * 2. - extra_size.h;
 
         // If there are multiple windows in a column, clamp the non-auto window's height according
         // to other windows' min sizes.
@@ -4869,8 +4911,9 @@ impl<W: LayoutElement> Column<W> {
                     .iter()
                     .enumerate()
                     .filter(|(idx, _)| *idx != non_auto_idx)
-                    .map(|(_, min_size)| min_size.h + self.options.layout.gaps)
-                    .sum::<f64>();
+                    .map(|(_, min_size)| min_size.h)
+                    .sum::<f64>()
+                    + inter_tile_gaps;
 
                 let tile = &self.tiles[non_auto_idx];
                 let height_left = max_tile_height - min_height_taken;
@@ -4897,9 +4940,8 @@ impl<W: LayoutElement> Column<W> {
 
                     WindowHeight::Fixed(tile.tile_height_for_window_height(window_height))
                 }
-                WindowHeight::Preset(idx) => {
-                    let preset = self.options.layout.preset_window_heights[idx];
-                    let window_height = match self.resolve_preset_height(preset) {
+                WindowHeight::Preset { resolved, .. } => {
+                    let window_height = match self.resolve_preset_height(resolved) {
                         ResolvedSize::Tile(h) => tile.window_height_for_tile_height(h),
                         ResolvedSize::Window(h) => h,
                     };
@@ -4946,7 +4988,7 @@ impl<W: LayoutElement> Column<W> {
             // The following logic will apply individual min/max height, etc.
         }
 
-        let gaps_left = self.options.layout.gaps * (self.tiles.len() + 1) as f64;
+        let gaps_left = outer_gap * 2. + inter_tile_gaps;
         let mut height_left = working_size.h - gaps_left;
         let mut auto_tiles_left = self.tiles.len();
 
@@ -4999,7 +5041,7 @@ impl<W: LayoutElement> Column<W> {
                 let weight = match *h {
                     WindowHeight::Auto { weight } => weight,
                     WindowHeight::Fixed(_) => continue,
-                    WindowHeight::Preset(_) => unreachable!(),
+                    WindowHeight::Preset { .. } => unreachable!(),
                 };
                 let factor = weight / total_weight_2;
 
@@ -5038,7 +5080,7 @@ impl<W: LayoutElement> Column<W> {
                 let weight = match *h {
                     WindowHeight::Auto { weight } => weight,
                     WindowHeight::Fixed(_) => continue,
-                    WindowHeight::Preset(_) => unreachable!(),
+                    WindowHeight::Preset { .. } => unreachable!(),
                 };
                 let factor = weight / total_weight;
 
@@ -5190,7 +5232,7 @@ impl<W: LayoutElement> Column<W> {
                 .layout
                 .preset_column_widths
                 .iter()
-                .map(|preset| self.resolve_preset_width(*preset));
+                .map(|preset| self.resolve_preset_width(preset.midpoint()));
 
             if forwards {
                 it.position(|resolved| {
@@ -5213,7 +5255,7 @@ impl<W: LayoutElement> Column<W> {
             }
         };
 
-        let preset = self.options.layout.preset_column_widths[preset_idx];
+        let preset = self.options.layout.preset_column_widths[preset_idx].resolve_random();
         self.set_column_width(SizeChange::from(preset), Some(tile_idx), true);
 
         self.preset_width_idx = Some(preset_idx);
@@ -5296,13 +5338,17 @@ impl<W: LayoutElement> Column<W> {
         let current = self.data[tile_idx].height;
         let tile = &self.tiles[tile_idx];
         let current_window_px = match current {
-            WindowHeight::Auto { .. } | WindowHeight::Preset(_) => tile.window_size().h,
+            WindowHeight::Auto { .. } | WindowHeight::Preset { .. } => tile.window_size().h,
             WindowHeight::Fixed(height) => height,
         };
         let current_tile_px = tile.tile_height_for_window_height(current_window_px);
 
         let working_size = self.working_area.size.h;
-        let gaps = self.options.layout.gaps;
+        let gaps = self.options.layout.gaps.nominal();
+        let inter_tile_gaps: f64 = self.data[..self.tiles.len().saturating_sub(1)]
+            .iter()
+            .map(|d| d.gap_after)
+            .sum();
         let extra_size = self.extra_size().h;
         let full = working_size - gaps;
         let current_prop = if full == 0. {
@@ -5336,8 +5382,9 @@ impl<W: LayoutElement> Column<W> {
                 .iter()
                 .enumerate()
                 .filter(|(idx, _)| *idx != tile_idx)
-                .map(|(_, tile)| f64::max(1., tile.min_size_nonfullscreen().h) + gaps)
+                .map(|(_, tile)| f64::max(1., tile.min_size_nonfullscreen().h))
                 .sum::<f64>()
+                + inter_tile_gaps
         };
         let height_left = working_size - extra_size - gaps - min_height_taken - gaps;
         let height_left = f64::max(1., tile.window_height_for_tile_height(height_left));
@@ -5389,7 +5436,7 @@ impl<W: LayoutElement> Column<W> {
 
         let len = self.options.layout.preset_window_heights.len();
         let preset_idx = match self.data[tile_idx].height {
-            WindowHeight::Preset(idx) if !self.is_pending_maximized => {
+            WindowHeight::Preset { idx, .. } if !self.is_pending_maximized => {
                 (idx + if forwards { 1 } else { len - 1 }) % len
             }
             _ => {
@@ -5403,7 +5450,7 @@ impl<W: LayoutElement> Column<W> {
                     .iter()
                     .copied()
                     .map(|preset| {
-                        let window_height = match self.resolve_preset_height(preset) {
+                        let window_height = match self.resolve_preset_height(preset.midpoint()) {
                             ResolvedSize::Tile(h) => tile.window_height_for_tile_height(h),
                             ResolvedSize::Window(h) => h,
                         };
@@ -5425,7 +5472,11 @@ impl<W: LayoutElement> Column<W> {
                 }
             }
         };
-        self.data[tile_idx].height = WindowHeight::Preset(preset_idx);
+        let resolved = self.options.layout.preset_window_heights[preset_idx].resolve_random();
+        self.data[tile_idx].height = WindowHeight::Preset {
+            idx: preset_idx,
+            resolved,
+        };
         self.is_pending_maximized = false;
         self.update_tile_sizes(true);
     }
@@ -5548,7 +5599,7 @@ impl<W: LayoutElement> Column<W> {
             SizingMode::Fullscreen => return origin,
         }
 
-        origin.y += self.working_area.loc.y + self.options.layout.gaps;
+        origin.y += self.working_area.loc.y + self.options.layout.gaps.nominal();
 
         if self.display_mode == ColumnDisplay::Tabbed {
             origin += self
@@ -5569,7 +5620,6 @@ impl<W: LayoutElement> Column<W> {
         // Column should somehow know when it is being centered due to being the single column on
         // the workspace or some other reason.
         let center = self.options.layout.center_focused_column == CenterFocusedColumn::Always;
-        let gaps = self.options.layout.gaps;
         let tabbed = self.display_mode == ColumnDisplay::Tabbed;
 
         // Does not include extra size from the tab indicator.
@@ -5587,6 +5637,7 @@ impl<W: LayoutElement> Column<W> {
         let dummy = TileData {
             height: WindowHeight::auto_1(),
             size: Size::default(),
+            gap_after: 0.,
             interactively_resizing_by_left_edge: false,
         };
         let data = data.chain(iter::once(dummy));
@@ -5601,7 +5652,7 @@ impl<W: LayoutElement> Column<W> {
             }
 
             if !tabbed {
-                origin.y += data.size.h + gaps;
+                origin.y += data.size.h + data.gap_after;
             }
 
             pos
@@ -5749,7 +5800,15 @@ impl<W: LayoutElement> Column<W> {
 
         let working_size = self.working_area.size;
         let extra_size = self.extra_size();
-        let gaps = self.options.layout.gaps;
+        let gaps = self.options.layout.gaps.nominal();
+        let inter_tile_gaps: f64 = self.data[..tile_count.saturating_sub(1)]
+            .iter()
+            .map(|d| d.gap_after)
+            .sum();
+        let all_gaps_round = gaps.round() == gaps
+            && self.data[..tile_count.saturating_sub(1)]
+                .iter()
+                .all(|d| d.gap_after.round() == d.gap_after);
 
         let mut found_fixed = false;
         let mut total_height = 0.;
@@ -5777,7 +5836,7 @@ impl<W: LayoutElement> Column<W> {
                 found_fixed = true;
             }
 
-            if let WindowHeight::Preset(idx) = data.height {
+            if let WindowHeight::Preset { idx, .. } = data.height {
                 assert!(self.options.layout.preset_window_heights.len() > idx);
             }
 
@@ -5810,10 +5869,10 @@ impl<W: LayoutElement> Column<W> {
             && tile_count > 1
             && self.scale.round() == self.scale
             && working_size.h.round() == working_size.h
-            && gaps.round() == gaps
+            && all_gaps_round
         {
-            total_height += gaps * (tile_count + 1) as f64 + extra_size.h;
-            total_min_height += gaps * (tile_count + 1) as f64 + extra_size.h;
+            total_height += gaps * 2. + inter_tile_gaps + extra_size.h;
+            total_min_height += gaps * 2. + inter_tile_gaps + extra_size.h;
             let max_height = f64::max(total_min_height, working_size.h);
             assert!(
                 total_height <= max_height,
@@ -5927,11 +5986,13 @@ fn resolve_preset_size(
     view_size: f64,
     extra_size: f64,
 ) -> ResolvedSize {
-    match preset {
-        PresetSize::Proportion(proportion) => ResolvedSize::Tile(
-            (view_size - options.layout.gaps) * proportion - options.layout.gaps - extra_size,
-        ),
+    let gaps = options.layout.gaps.nominal();
+    match preset.midpoint() {
+        PresetSize::Proportion(proportion) => {
+            ResolvedSize::Tile((view_size - gaps) * proportion - gaps - extra_size)
+        }
         PresetSize::Fixed(width) => ResolvedSize::Window(f64::from(width)),
+        PresetSize::ProportionRange(..) | PresetSize::FixedRange(..) => unreachable!(),
     }
 }
 

@@ -30,7 +30,7 @@ fn make_options() -> Options {
 
     let mut options = Options {
         layout: niri_config::Layout {
-            gaps: 0.0,
+            gaps: niri_config::Gaps::from(0.0),
             ..Default::default()
         },
         ..Options::default()

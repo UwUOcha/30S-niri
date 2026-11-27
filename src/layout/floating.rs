@@ -658,7 +658,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
                 .layout
                 .preset_column_widths
                 .iter()
-                .map(|preset| resolve_preset_size(*preset, available_size));
+                .map(|preset| resolve_preset_size(preset.midpoint(), available_size));
 
             if forwards {
                 it.position(|resolved| {
@@ -719,7 +719,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
                 .layout
                 .preset_window_heights
                 .iter()
-                .map(|preset| resolve_preset_size(*preset, available_size));
+                .map(|preset| resolve_preset_size(preset.midpoint(), available_size));
 
             if forwards {
                 it.position(|resolved| {
@@ -1424,8 +1424,9 @@ fn compute_toplevel_bounds(
 }
 
 fn resolve_preset_size(preset: PresetSize, view_size: f64) -> ResolvedSize {
-    match preset {
+    match preset.midpoint() {
         PresetSize::Proportion(proportion) => ResolvedSize::Tile(view_size * proportion),
         PresetSize::Fixed(width) => ResolvedSize::Window(f64::from(width)),
+        PresetSize::ProportionRange(..) | PresetSize::FixedRange(..) => unreachable!(),
     }
 }

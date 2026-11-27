@@ -1977,7 +1977,10 @@ mod tests {
                 empty_workspace_above_first: false,
                 view_lock: false,
                 default_column_display: Tabbed,
-                gaps: 8.0,
+                gaps: Gaps {
+                    min: 8.0,
+                    max: 8.0,
+                },
                 struts: Struts {
                     left: FloatOrInt(
                         1.0,
@@ -3109,6 +3112,60 @@ mod tests {
         -                0.6666666666666666,
         +                0.66667,
         "#,
+        );
+    }
+
+    #[test]
+    fn parse_randomized_gaps_and_presets() {
+        let config = do_parse(
+            r#"
+            layout {
+                gaps 12 20
+                preset-column-widths {
+                    proportion 0.23 0.27
+                    proportion 0.48 0.52
+                    fixed 940 980
+                }
+                default-column-width { proportion 0.48 0.52; }
+                preset-window-heights {
+                    proportion 0.3 0.4
+                    fixed 500 540
+                }
+            }
+            "#,
+        );
+        assert_eq!(config.layout.gaps, Gaps { min: 12., max: 20. });
+        assert_eq!(
+            config.layout.preset_column_widths,
+            vec![
+                PresetSize::ProportionRange(0.23, 0.27),
+                PresetSize::ProportionRange(0.48, 0.52),
+                PresetSize::FixedRange(940, 980),
+            ]
+        );
+        assert_eq!(
+            config.layout.default_column_width,
+            Some(PresetSize::ProportionRange(0.48, 0.52))
+        );
+        assert_eq!(
+            config.layout.preset_window_heights,
+            vec![
+                PresetSize::ProportionRange(0.3, 0.4),
+                PresetSize::FixedRange(500, 540),
+            ]
+        );
+
+        assert_parse_error(
+            "layout { gaps 20 12; }",
+            "max gap must be greater than or equal to min gap",
+        );
+        assert_parse_error(
+            "layout { preset-column-widths { proportion 0.6 0.4; }; }",
+            "max proportion must be greater than or equal to min proportion",
+        );
+        assert_parse_error(
+            "layout { preset-column-widths { fixed 1000 800; }; }",
+            "max fixed size must be greater than or equal to min fixed size",
         );
     }
 }

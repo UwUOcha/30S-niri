@@ -3014,7 +3014,7 @@ fn fixed_height_takes_max_non_auto_into_account() {
                 width: 4.,
                 ..Default::default()
             },
-            gaps: 0.,
+            gaps: niri_config::Gaps::from(0.),
             ..Default::default()
         },
         ..Default::default()
@@ -3942,7 +3942,7 @@ fn updating_config_doesnt_change_proportional_width() {
         Op::UpdateConfig {
             layout_config: Box::new(niri_config::LayoutPart {
                 // Bigger gaps and border make effective width smaller.
-                gaps: Some(FloatOrInt(100.)),
+                gaps: Some(niri_config::Gaps::from(100.)),
                 border: Some(niri_config::BorderRule {
                     on: true,
                     ..Default::default()
@@ -3996,7 +3996,7 @@ fn move_column_proportional_to_workspace_with_different_area() {
             output_names: Vec::new(),
             layout_config: Some(Box::new(niri_config::LayoutPart {
                 // Bigger gaps and border make effective width smaller.
-                gaps: Some(FloatOrInt(100.)),
+                gaps: Some(niri_config::Gaps::from(100.)),
                 border: Some(niri_config::BorderRule {
                     on: true,
                     ..Default::default()
@@ -4033,7 +4033,7 @@ fn move_window_proportional_to_workspace_with_different_area() {
             output_names: Vec::new(),
             layout_config: Some(Box::new(niri_config::LayoutPart {
                 // Bigger gaps and border make effective width smaller.
-                gaps: Some(FloatOrInt(100.)),
+                gaps: Some(niri_config::Gaps::from(100.)),
                 border: Some(niri_config::BorderRule {
                     on: true,
                     ..Default::default()
@@ -4070,7 +4070,7 @@ fn move_column_fixed_to_workspace_with_different_area() {
             output_names: Vec::new(),
             layout_config: Some(Box::new(niri_config::LayoutPart {
                 // Bigger gaps and border make effective width smaller.
-                gaps: Some(FloatOrInt(100.)),
+                gaps: Some(niri_config::Gaps::from(100.)),
                 border: Some(niri_config::BorderRule {
                     on: true,
                     ..Default::default()
@@ -4107,7 +4107,7 @@ fn move_window_fixed_to_workspace_with_different_area() {
             output_names: Vec::new(),
             layout_config: Some(Box::new(niri_config::LayoutPart {
                 // Bigger gaps and border make effective width smaller.
-                gaps: Some(FloatOrInt(100.)),
+                gaps: Some(niri_config::Gaps::from(100.)),
                 border: Some(niri_config::BorderRule {
                     on: true,
                     ..Default::default()
@@ -4893,7 +4893,7 @@ prop_compose! {
 
 prop_compose! {
     fn arbitrary_layout_part()(
-        gaps in prop::option::of(arbitrary_spacing().prop_map(FloatOrInt)),
+        gaps in prop::option::of(arbitrary_spacing().prop_map(niri_config::Gaps::from)),
         struts in prop::option::of(arbitrary_struts()),
         focus_ring in prop::option::of(arbitrary_focus_ring()),
         border in prop::option::of(arbitrary_border()),
@@ -5240,4 +5240,128 @@ fn view_lock_decouples_focus_and_allows_free_pan() {
     check_ops_on_layout(&mut layout, [Op::CenterColumn, Op::CompleteAnimations]);
     let ws = layout.active_workspace().unwrap();
     assert_ne!(ws.scrolling().view_pos(), panned_view_pos);
+}
+
+#[test]
+fn randomized_gaps_and_presets_stay_within_bounds() {
+    let mut options = Options::default();
+    options.layout.gaps = niri_config::Gaps { min: 10., max: 30. };
+    options.layout.default_column_width = Some(PresetSize::ProportionRange(0.45, 0.55));
+    options.layout.preset_column_widths = vec![
+        PresetSize::ProportionRange(0.23, 0.27),
+        PresetSize::ProportionRange(0.48, 0.52),
+        PresetSize::FixedRange(900, 1000),
+    ];
+    options.layout.preset_window_heights = vec![
+        PresetSize::FixedRange(300, 360),
+        PresetSize::ProportionRange(0.45, 0.55),
+    ];
+
+    let mut layout = check_ops_with_options(
+        options,
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(2),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(3),
+            },
+            Op::ConsumeOrExpelWindowLeft { id: None },
+            Op::Communicate(1),
+            Op::Communicate(2),
+            Op::Communicate(3),
+            Op::CompleteAnimations,
+        ],
+    );
+
+    // Check horizontal gap between column 0 and column 1 is in [10, 30].
+    let ws = layout.active_workspace().unwrap();
+    let cols: Vec<_> = ws.scrolling().columns().collect();
+    assert_eq!(cols.len(), 2);
+    let mut col_positions: Vec<_> = ws
+        .scrolling()
+        .columns_with_render_positions()
+        .map(|(col, pos)| (pos.x, col.tiles().next().unwrap().0.tile_size().w))
+        .collect();
+    col_positions.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let col0_w = col_positions[0].1;
+    let h_gap = col_positions[1].0 - (col_positions[0].0 + col0_w);
+    assert!(
+        (10. ..=30.).contains(&h_gap),
+        "horizontal gap {h_gap} outside [10, 30]"
+    );
+
+    // Check vertical gap between tile 0 and tile 1 in column 1 is in [10, 30].
+    let col1_tiles: Vec<_> = cols[1].tiles().collect();
+    assert_eq!(col1_tiles.len(), 2);
+    let t0_y = col1_tiles[0].1.y;
+    let t0_h = col1_tiles[0].0.tile_size().h;
+    let t1_y = col1_tiles[1].1.y;
+    let v_gap = t1_y - (t0_y + t0_h);
+    assert!(
+        (10. ..=30.).contains(&v_gap),
+        "vertical gap {v_gap} outside [10, 30]"
+    );
+
+    // Default column width proportion in [0.45, 0.55] (~550..720 px on 1280 output).
+    assert!(
+        (540. ..=740.).contains(&col0_w),
+        "default column width {col0_w} outside expected 45%-55% range"
+    );
+
+    // Cycle preset column widths and verify FixedRange(900, 1000) is reachable and within bounds.
+    let mut saw_fixed_in_range = false;
+    for _ in 0..4 {
+        check_ops_on_layout(
+            &mut layout,
+            [
+                Op::SwitchPresetColumnWidth,
+                Op::Communicate(3),
+                Op::CompleteAnimations,
+            ],
+        );
+        let w = layout
+            .active_workspace()
+            .unwrap()
+            .active_window()
+            .unwrap()
+            .size()
+            .w;
+        if (900..=1000).contains(&w) {
+            saw_fixed_in_range = true;
+        }
+    }
+    assert!(saw_fixed_in_range, "never hit FixedRange(900, 1000) preset");
+
+    // Preset window height FixedRange(300, 360) stays stable across commits.
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::SwitchPresetWindowHeight { id: None },
+            Op::Communicate(3),
+            Op::CompleteAnimations,
+        ],
+    );
+    let h1 = layout
+        .active_workspace()
+        .unwrap()
+        .active_window()
+        .unwrap()
+        .size()
+        .h;
+    assert!((300..=360).contains(&h1), "preset height {h1} outside [300, 360]");
+
+    check_ops_on_layout(&mut layout, [Op::Communicate(3), Op::CompleteAnimations]);
+    let h2 = layout
+        .active_workspace()
+        .unwrap()
+        .active_window()
+        .unwrap()
+        .size()
+        .h;
+    assert_eq!(h1, h2, "preset height changed across benign commit");
 }

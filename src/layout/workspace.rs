@@ -827,6 +827,7 @@ impl<W: LayoutElement> Workspace<W> {
             None if is_floating => None,
             None => self.options.layout.default_column_width,
         }
+        .map(PresetSize::resolve_random)
     }
 
     pub fn resolve_default_height(
@@ -841,6 +842,7 @@ impl<W: LayoutElement> Workspace<W> {
             // We don't have a global default at the moment.
             None => None,
         }
+        .map(PresetSize::resolve_random)
     }
 
     pub fn new_window_size(
@@ -927,7 +929,7 @@ impl<W: LayoutElement> Workspace<W> {
         width: Option<PresetSize>,
     ) -> ColumnWidth {
         let width = width.unwrap_or_else(|| PresetSize::Fixed(window.size().w));
-        match width {
+        match width.resolve_random() {
             PresetSize::Fixed(fixed) => {
                 let mut fixed = f64::from(fixed);
 
@@ -941,6 +943,7 @@ impl<W: LayoutElement> Workspace<W> {
                 ColumnWidth::Fixed(fixed)
             }
             PresetSize::Proportion(prop) => ColumnWidth::Proportion(prop),
+            PresetSize::ProportionRange(..) | PresetSize::FixedRange(..) => unreachable!(),
         }
     }
 
