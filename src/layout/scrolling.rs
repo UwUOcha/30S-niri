@@ -74,6 +74,9 @@ pub struct ScrollingSpace<W: LayoutElement> {
     /// View size for this space.
     view_size: Size<f64, Logical>,
 
+    /// Whether the camera view is locked (focus changes don't move the camera).
+    view_lock: bool,
+
     /// Working area for this space.
     ///
     /// Takes into account layer-shell exclusive zones and niri struts.
@@ -322,6 +325,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
     ) -> Self {
         let working_area = compute_working_area(parent_area, scale, options.layout.struts);
 
+        let view_lock = options.layout.view_lock;
+
         Self {
             columns: Vec::new(),
             data: Vec::new(),
@@ -332,6 +337,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             view_offset_to_restore: None,
             closing_windows: Vec::new(),
             view_size,
+            view_lock,
             working_area,
             parent_area,
             scale,
@@ -358,12 +364,16 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         self.working_area = working_area;
         self.parent_area = parent_area;
         self.scale = scale;
+        if self.options.layout.view_lock != options.layout.view_lock {
+            self.view_lock = options.layout.view_lock;
+        }
         self.options = options;
 
-        // Apply always-center and such right away, unless in free scroll mode.
+        // Apply always-center and such right away, unless in free scroll or view-locked mode.
         if !self.columns.is_empty()
             && !self.view_offset.is_gesture()
             && !self.options.gestures.free_view_scroll
+            && !self.view_lock
         {
             self.animate_view_offset_to_column(None, self.active_column_idx, None);
         }
@@ -433,6 +443,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let view_pos = Point::from((self.view_pos(), 0.));
         let view_size = self.view_size;
         let active_idx = self.active_column_idx;
+        let is_view_locked = self.view_lock;
         for (col_idx, (col, col_x)) in self.columns_mut().enumerate() {
             // Skip columns belonging to a different render layer.
             if layer.is_normal() == col.is_moving_between_workspaces() {
@@ -443,7 +454,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             let col_off = Point::from((col_x, 0.));
             let col_pos = view_pos - col_off - col.render_offset();
             let view_rect = Rectangle::new(col_pos, view_size);
-            col.update_render_elements(is_active, view_rect);
+            col.update_render_elements(is_active, is_view_locked, view_rect);
         }
     }
 
@@ -819,6 +830,11 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             return;
         }
 
+        if self.view_lock && !self.columns[idx].sizing_mode().is_fullscreen() {
+            self.activate_column_in_place(idx);
+            return;
+        }
+
         self.animate_view_offset_to_column_with_config(
             None,
             idx,
@@ -830,6 +846,18 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             self.active_column_idx = idx;
 
             // A different column was activated; reset the flag.
+            self.activate_prev_column_on_removal = None;
+            self.view_offset_to_restore = None;
+            self.interactive_resize = None;
+        }
+    }
+
+    fn activate_column_in_place(&mut self, idx: usize) {
+        if self.active_column_idx != idx {
+            let delta = self.column_x(self.active_column_idx) - self.column_x(idx);
+            self.view_offset.offset(delta);
+            self.active_column_idx = idx;
+
             self.activate_prev_column_on_removal = None;
             self.view_offset_to_restore = None;
             self.interactive_resize = None;
@@ -1043,7 +1071,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             }
         }
 
-        if activate {
+        if activate && (!self.view_lock || was_empty) {
             // If this is the first window on an empty workspace, remove the effect of whatever
             // view_offset was left over and skip the animation.
             if was_empty {
@@ -1210,6 +1238,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             }
         }
 
+        let old_active_col_x = self.column_x(self.active_column_idx);
+
         let column = self.columns.remove(column_idx);
         self.data.remove(column_idx);
 
@@ -1235,6 +1265,26 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         }
 
         if self.columns.is_empty() {
+            return column;
+        }
+
+        if self.view_lock {
+            if column_idx < self.active_column_idx {
+                self.active_column_idx -= 1;
+                self.activate_prev_column_on_removal = None;
+            } else if column_idx == self.active_column_idx {
+                let new_idx = if self.activate_prev_column_on_removal.is_some() && 0 < column_idx {
+                    self.active_column_idx - 1
+                } else {
+                    min(self.active_column_idx, self.columns.len() - 1)
+                };
+                let new_col_x = self.column_x(new_idx);
+                self.view_offset.offset(old_active_col_x - new_col_x);
+                self.active_column_idx = new_idx;
+                self.activate_prev_column_on_removal = None;
+                self.view_offset_to_restore = None;
+                self.interactive_resize = None;
+            }
             return column;
         }
 
@@ -1436,7 +1486,9 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
                 // FIXME: we will want to skip the animation in some cases here to make continuously
                 // resizing windows not look janky.
-                if !self.options.gestures.free_view_scroll || mode.is_fullscreen() {
+                if (!self.options.gestures.free_view_scroll && !self.view_lock)
+                    || mode.is_fullscreen()
+                {
                     self.animate_view_offset_to_column_with_config(None, col_idx, None, config);
                 }
             }
@@ -3637,6 +3689,12 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             }
         }
 
+        let new_col_idx = if self.view_lock {
+            self.active_column_idx
+        } else {
+            new_col_idx
+        };
+
         let new_col_x = self.column_x(new_col_idx);
         let delta = active_col_x - new_col_x;
 
@@ -3657,8 +3715,9 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         ));
 
         // HACK: deal with things like snapping to the right edge of a larger-than-view window.
-        if !self.options.gestures.free_view_scroll
-            || self.columns[new_col_idx].sizing_mode().is_fullscreen()
+        if !self.view_lock
+            && (!self.options.gestures.free_view_scroll
+                || self.columns[new_col_idx].sizing_mode().is_fullscreen())
         {
             self.animate_view_offset_to_column(None, new_col_idx, None);
         }
@@ -3891,6 +3950,32 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                 win.refresh();
             }
         }
+    }
+
+    pub fn toggle_view_lock(&mut self) {
+        self.view_lock = !self.view_lock;
+    }
+
+    pub fn lock_view_lock(&mut self) -> bool {
+        if self.view_lock {
+            return false;
+        }
+
+        self.view_lock = true;
+        true
+    }
+
+    pub fn unlock_view_lock(&mut self) -> bool {
+        if !self.view_lock {
+            return false;
+        }
+
+        self.view_lock = false;
+        true
+    }
+
+    pub fn view_lock(&self) -> bool {
+        self.view_lock
     }
 
     #[cfg(test)]
@@ -4317,14 +4402,19 @@ impl<W: LayoutElement> Column<W> {
                 .any(|tile| tile.is_moving_between_workspaces())
     }
 
-    pub fn update_render_elements(&mut self, is_active: bool, view_rect: Rectangle<f64, Logical>) {
+    pub fn update_render_elements(
+        &mut self,
+        is_active: bool,
+        is_view_locked: bool,
+        view_rect: Rectangle<f64, Logical>,
+    ) {
         let active_idx = self.active_tile_idx;
         for (tile_idx, (tile, tile_off)) in self.tiles_mut().enumerate() {
             let is_active = is_active && tile_idx == active_idx;
 
             let mut tile_view_rect = view_rect;
             tile_view_rect.loc -= tile_off + tile.render_offset();
-            tile.update_render_elements(is_active, tile_view_rect);
+            tile.update_render_elements(is_active, is_view_locked, tile_view_rect);
         }
 
         let config = self.tab_indicator.config();

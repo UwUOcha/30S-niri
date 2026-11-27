@@ -790,6 +790,9 @@ enum Op {
         window: usize,
     },
     ToggleOverview,
+    ToggleViewLock,
+    LockViewLock,
+    UnlockViewLock,
     UpdateConfig {
         #[proptest(strategy = "arbitrary_layout_part().prop_map(Box::new)")]
         layout_config: Box<niri_config::LayoutPart>,
@@ -1718,6 +1721,15 @@ impl Op {
             }
             Op::ToggleOverview => {
                 layout.toggle_overview();
+            }
+            Op::ToggleViewLock => {
+                layout.toggle_view_lock();
+            }
+            Op::LockViewLock => {
+                layout.lock_view_lock();
+            }
+            Op::UnlockViewLock => {
+                layout.unlock_view_lock();
             }
             Op::UpdateConfig { layout_config } => {
                 let options = Options {
@@ -5132,4 +5144,100 @@ fn free_view_scroll_still_snaps_fullscreen_and_pan_view_works() {
         ],
     );
     assert_eq!(layout.active_workspace().unwrap().scrolling().view_pos(), 0.);
+}
+
+#[test]
+fn view_lock_decouples_focus_and_allows_free_pan() {
+    let mut options = Options::default();
+    options.gestures.free_view_scroll = true;
+
+    let mut layout = check_ops_with_options(
+        options,
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+            Op::SetColumnWidth(SizeChange::SetFixed(800)),
+            Op::AddWindow {
+                params: TestWindowParams::new(2),
+            },
+            Op::SetColumnWidth(SizeChange::SetFixed(800)),
+            Op::AddWindow {
+                params: TestWindowParams::new(3),
+            },
+            Op::SetColumnWidth(SizeChange::SetFixed(800)),
+            Op::Communicate(1),
+            Op::Communicate(2),
+            Op::Communicate(3),
+            Op::FocusWindow(1),
+            Op::CompleteAnimations,
+        ],
+    );
+
+    let initial_view_pos = layout.active_workspace().unwrap().scrolling().view_pos();
+    assert_eq!(layout.active_workspace().unwrap().active_window().unwrap().id(), &1);
+
+    // Lock view: focusing window 3 must NOT move the camera.
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::LockViewLock,
+            Op::FocusWindow(3),
+            Op::CompleteAnimations,
+        ],
+    );
+    let ws = layout.active_workspace().unwrap();
+    assert!(ws.scrolling().view_lock());
+    assert_eq!(ws.active_window().unwrap().id(), &3);
+    assert_eq!(ws.scrolling().view_pos(), initial_view_pos);
+
+    // Adding a new window while view-locked must NOT steal focus or move the camera.
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::AddWindow {
+                params: TestWindowParams::new(4),
+            },
+            Op::Communicate(4),
+            Op::CompleteAnimations,
+        ],
+    );
+    let ws = layout.active_workspace().unwrap();
+    assert_eq!(ws.active_window().unwrap().id(), &3);
+    assert_eq!(ws.scrolling().view_pos(), initial_view_pos);
+
+    // Free panning gesture while view-locked DOES move camera and does NOT change focus.
+    let mut gesture_ops = vec![Op::ViewOffsetGestureBegin {
+        output_idx: 1,
+        workspace_idx: None,
+        is_touchpad: true,
+    }];
+    for i in 0..6 {
+        gesture_ops.push(Op::ViewOffsetGestureUpdate {
+            delta: 20.,
+            timestamp: Duration::from_millis(16 * i),
+            is_touchpad: true,
+        });
+    }
+    gesture_ops.push(Op::ViewOffsetGestureEnd {
+        is_touchpad: Some(true),
+    });
+    gesture_ops.push(Op::CompleteAnimations);
+    check_ops_on_layout(&mut layout, gesture_ops);
+
+    let ws = layout.active_workspace().unwrap();
+    assert_eq!(ws.active_window().unwrap().id(), &3);
+    let panned_view_pos = ws.scrolling().view_pos();
+    assert_ne!(panned_view_pos, initial_view_pos);
+
+    // Removing the active rightmost window while view-locked must NOT jump the camera.
+    check_ops_on_layout(&mut layout, [Op::CloseWindow(3), Op::CompleteAnimations]);
+    let ws = layout.active_workspace().unwrap();
+    assert_eq!(ws.scrolling().view_pos(), panned_view_pos);
+
+    // Explicit center_column still moves the camera when view-locked.
+    check_ops_on_layout(&mut layout, [Op::CenterColumn, Op::CompleteAnimations]);
+    let ws = layout.active_workspace().unwrap();
+    assert_ne!(ws.scrolling().view_pos(), panned_view_pos);
 }

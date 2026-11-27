@@ -1812,6 +1812,7 @@ mod tests {
                         b: 0.0,
                         a: 1.0,
                     },
+                    view_lock_color: None,
                     active_gradient: Some(
                         Gradient {
                             from: Color {
@@ -1836,6 +1837,7 @@ mod tests {
                     ),
                     inactive_gradient: None,
                     urgent_gradient: None,
+                    view_lock_gradient: None,
                 },
                 border: Border {
                     off: false,
@@ -1858,9 +1860,11 @@ mod tests {
                         b: 0.0,
                         a: 1.0,
                     },
+                    view_lock_color: None,
                     active_gradient: None,
                     inactive_gradient: None,
                     urgent_gradient: None,
+                    view_lock_gradient: None,
                 },
                 shadow: Shadow {
                     on: false,
@@ -1971,6 +1975,7 @@ mod tests {
                 center_focused_column: OnOverflow,
                 always_center_single_column: false,
                 empty_workspace_above_first: false,
+                view_lock: false,
                 default_column_display: Tabbed,
                 gaps: 8.0,
                 struts: Struts {
@@ -2337,9 +2342,11 @@ mod tests {
                         active_color: None,
                         inactive_color: None,
                         urgent_color: None,
+                        view_lock_color: None,
                         active_gradient: None,
                         inactive_gradient: None,
                         urgent_gradient: None,
+                        view_lock_gradient: None,
                     },
                     border: BorderRule {
                         off: false,
@@ -2352,9 +2359,11 @@ mod tests {
                         active_color: None,
                         inactive_color: None,
                         urgent_color: None,
+                        view_lock_color: None,
                         active_gradient: None,
                         inactive_gradient: None,
                         urgent_gradient: None,
+                        view_lock_gradient: None,
                     },
                     shadow: ShadowRule {
                         off: false,
