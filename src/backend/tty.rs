@@ -47,6 +47,7 @@ use smithay::reexports::drm::control::{
     self, connector, crtc, plane, property, AtomicCommitFlags, Device, Mode as DrmMode, ModeFlags,
     ModeTypeFlags, PlaneType, ResourceHandle,
 };
+use smithay::reexports::drm::Device as _;
 use smithay::reexports::gbm::Modifier;
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
@@ -142,6 +143,7 @@ pub struct OutputDevice {
     gbm: GbmDevice<DeviceFd>,
     // For display-only devices this will be the allocator from the primary device.
     allocator: GbmAllocator<DeviceFd>,
+    is_nvidia: bool,
 
     pub drm_lease_state: Option<DrmLeaseState>,
     non_desktop_connectors: HashSet<(connector::Handle, crtc::Handle)>,
@@ -364,6 +366,10 @@ impl OutputDevice {
 
         Ok(())
     }
+}
+
+fn should_keep_previous_frame_buffer(config: &niri_config::Debug, is_nvidia: bool) -> bool {
+    !config.disable_keep_previous_frame_buffer && (config.keep_previous_frame_buffer || is_nvidia)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -802,6 +808,20 @@ impl Tty {
             let _span = tracy_client::span!("DrmDevice::new");
             DrmDevice::new(device_fd.clone(), false)
         }?;
+        let is_nvidia = drm
+            .get_driver()
+            .map(|driver| {
+                driver.name().to_string_lossy() == "nvidia-drm"
+                    || driver
+                        .name()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains("nvidia")
+            })
+            .unwrap_or(false);
+        if is_nvidia {
+            info!("detected NVIDIA DRM device on {node}");
+        }
         let gbm = {
             let _span = tracy_client::span!("GbmDevice::new");
             GbmDevice::new(device_fd.device_fd())
@@ -946,6 +966,7 @@ impl Tty {
             drm,
             gbm,
             allocator,
+            is_nvidia,
             drm_scanner: DrmScanner::new(),
             surfaces: HashMap::new(),
             known_crtcs: HashMap::new(),
@@ -1523,6 +1544,10 @@ impl Tty {
         if self.debug_tint {
             compositor.set_debug_flags(DebugFlags::TINT);
         }
+        compositor.set_keep_previous_frame_buffer(should_keep_previous_frame_buffer(
+            &self.config.borrow().debug,
+            device.is_nvidia,
+        ));
 
         let mut dmabuf_feedback = None;
         if let Ok(primary_renderer) = self.gpu_manager.single_renderer(&self.primary_render_node) {
@@ -2427,7 +2452,12 @@ impl Tty {
         let mut to_connect = vec![];
 
         for (&node, device) in &mut self.devices {
+            let keep_prev_buf =
+                should_keep_previous_frame_buffer(&self.config.borrow().debug, device.is_nvidia);
             for (&crtc, surface) in device.surfaces.iter_mut() {
+                surface
+                    .compositor
+                    .set_keep_previous_frame_buffer(keep_prev_buf);
                 let config = self
                     .config
                     .borrow()

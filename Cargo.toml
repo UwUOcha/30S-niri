@@ -46,6 +46,10 @@ git = "https://github.com/Smithay/smithay.git"
 rev = "54cf9c10fe214066f2e69f43784aafde0d921682"
 # path = "../smithay/smithay-drm-extras"
 
+[patch."https://github.com/Smithay/smithay.git"]
+smithay = { path = "smithay" }
+smithay-drm-extras = { path = "smithay/smithay-drm-extras" }
+
 [package]
 name = "niri"
 version.workspace = true

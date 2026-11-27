@@ -1,0 +1,59 @@
+From f1c56e792680d80d510af0ce4ed02990bbb5bd0e Mon Sep 17 00:00:00 2001
+From: Mikhail <ochalitva@gmail.com>
+Date: Fri, 27 Nov 2026 18:35:54 +0300
+Subject: [PATCH 2/2] gles: skip per-texture read fences on unshared NVIDIA
+ contexts (PR #2287)
+
+---
+ src/backend/renderer/gles/mod.rs | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/src/backend/renderer/gles/mod.rs b/src/backend/renderer/gles/mod.rs
+index 913239b6..fbdf1ab2 100644
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -398,6 +398,7 @@ pub struct GlesRenderer {
+     gl_version: GlVersion,
+     pub(crate) extensions: Vec<String>,
+     is_software: bool,
++    is_nvidia: bool,
+     capabilities: Vec<Capability>,
+ 
+     // shaders
+@@ -728,6 +729,11 @@ impl GlesRenderer {
+         drop(_guard);
+ 
+         let profiler = profiler::GpuProfiler::new(&gl, &exts);
++        let vendor_ptr = gl.GetString(ffi::VENDOR) as *const c_char;
++        let is_nvidia = !vendor_ptr.is_null()
++            && CStr::from_ptr(vendor_ptr)
++                .to_bytes()
++                .starts_with(b"NVIDIA");
+ 
+         let renderer = GlesRenderer {
+             gl,
+@@ -737,6 +743,7 @@ impl GlesRenderer {
+ 
+             extensions: exts,
+             is_software,
++            is_nvidia,
+             gl_version,
+             capabilities,
+ 
+@@ -3095,7 +3102,12 @@ impl GlesFrame<'_, '_> {
+             drop(scope);
+ 
+             if self.renderer.capabilities.contains(&Capability::Fencing) {
+-                sync_lock.update_read(gl);
++                // An unshared EGL context already orders its own reads and writes; skipping
++                // per-texture read fences on NVIDIA avoids the driver host-memory leak in
++                // glFenceSync/glDeleteSync.
++                if !self.renderer.is_nvidia || self.renderer.egl.is_shared() {
++                    sync_lock.update_read(gl);
++                }
+             } else if self.renderer.egl.is_shared() {
+                 gl.Finish();
+             };
+-- 
+2.56.1
+

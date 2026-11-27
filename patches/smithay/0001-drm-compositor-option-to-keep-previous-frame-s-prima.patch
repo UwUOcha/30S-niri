@@ -1,0 +1,98 @@
+From fda2c7274eab9264bf2436f2e5be5ad892af8498 Mon Sep 17 00:00:00 2001
+From: Mikhail <ochalitva@gmail.com>
+Date: Fri, 27 Nov 2026 18:35:54 +0300
+Subject: [PATCH 1/2] drm/compositor: option to keep previous frame's primary
+ buffer alive (PR #2151)
+
+---
+ src/backend/drm/compositor/mod.rs | 32 +++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
+index 54498460..361ea60b 100644
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -1069,6 +1069,8 @@ where
+     framebuffer_exporter: F,
+ 
+     current_frame: CompositorFrameState<A, F>,
++    previous_primary_slot: Option<Arc<Slot<A::Buffer>>>,
++    keep_previous_frame_buffer: bool,
+     pending_frame: Option<PendingFrame<A, F, U>>,
+     queued_frame: Option<QueuedFrame<A, F, U>>,
+     next_frame: Option<PreparedFrame<A, F>>,
+@@ -1252,6 +1254,8 @@ where
+                         reset_pending: true,
+                         signaled_fence,
+                         current_frame,
++                        previous_primary_slot: None,
++                        keep_previous_frame_buffer: false,
+                         pending_frame: None,
+                         queued_frame: None,
+                         next_frame: None,
+@@ -1434,6 +1438,8 @@ where
+             reset_pending: true,
+             signaled_fence,
+             current_frame,
++            previous_primary_slot: None,
++            keep_previous_frame_buffer: false,
+             pending_frame: None,
+             queued_frame: None,
+             next_frame: None,
+@@ -2621,6 +2627,21 @@ where
+     #[profiling::function]
+     pub fn frame_submitted(&mut self) -> FrameResult<Option<U>, A, F> {
+         if let Some(PendingFrame { mut frame, user_data }) = self.pending_frame.take() {
++            // Optionally hold on to the primary plane buffer of the frame we are retiring for one
++            // more frame, so that the next render does not reuse the buffer that was scanned out
++            // until this very vblank (NVIDIA + DSC flicker mitigation).
++            self.previous_primary_slot = if self.keep_previous_frame_buffer {
++                self.current_frame
++                    .plane_state(self.surface.plane())
++                    .and_then(|state| state.buffer())
++                    .and_then(|buffer| match &buffer.buffer {
++                        ScanoutBuffer::Swapchain(slot) => Some(slot.clone()),
++                        _ => None,
++                    })
++            } else {
++                None
++            };
++
+             std::mem::swap(&mut frame, &mut self.current_frame);
+             if self.queued_frame.is_some() {
+                 self.submit()?;
+@@ -2633,6 +2654,7 @@ where
+ 
+     /// Reset the underlying buffers
+     pub fn reset_buffers(&mut self) {
++        self.previous_primary_slot = None;
+         self.swapchain.reset_buffers();
+     }
+ 
+@@ -2644,6 +2666,15 @@ where
+         self.swapchain.reset_buffer_ages();
+     }
+ 
++    /// When enabled, the compositor holds on to the retired primary plane buffer until the
++    /// following vblank, so the swapchain rotates through three buffers instead of two.
++    pub fn set_keep_previous_frame_buffer(&mut self, keep: bool) {
++        self.keep_previous_frame_buffer = keep;
++        if !keep {
++            self.previous_primary_slot = None;
++        }
++    }
++
+     /// Returns the underlying [`crtc`] of this surface
+     pub fn crtc(&self) -> crtc::Handle {
+         self.surface.crtc()
+@@ -4094,6 +4125,7 @@ where
+             .planes
+             .iter_mut()
+             .for_each(|(_, state)| *state = Default::default());
++        self.previous_primary_slot = None;
+         self.pending_frame = None;
+         self.queued_frame = None;
+         self.next_frame = None;
+-- 
+2.56.1
+
