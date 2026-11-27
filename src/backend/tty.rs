@@ -395,6 +395,9 @@ struct Surface {
     gamma_props: Option<GammaProps>,
     /// Gamma change to apply upon session resume.
     pending_gamma_change: Option<Option<Vec<u16>>>,
+    /// Timer to release a retired direct-scanout Wayland buffer after one refresh interval
+    /// so double-buffered or idle clients never stall when `keep_previous_frame_buffer` is active.
+    previous_wayland_buffer_timer: Option<RegistrationToken>,
     /// Tracy frame that goes from vblank to vblank.
     vblank_frame: Option<tracy_client::Frame>,
     /// Frame name for the VBlank frame.
@@ -1621,6 +1624,7 @@ impl Tty {
             dmabuf_feedback,
             gamma_props,
             pending_gamma_change: None,
+            previous_wayland_buffer_timer: None,
             vblank_frame: None,
             vblank_frame_name,
             time_since_presentation_plot_name,
@@ -1682,6 +1686,10 @@ impl Tty {
         };
 
         debug!("disconnecting connector: {:?}", surface.name.connector);
+
+        if let Some(token) = surface.previous_wayland_buffer_timer {
+            niri.event_loop.remove(token);
+        }
 
         let output = niri
             .global_space
@@ -1885,6 +1893,27 @@ impl Tty {
                 let err: SwapBuffersError = err.into();
                 warn!("error marking frame as submitted: {err:?}");
             }
+        }
+
+        if let Some(token) = surface.previous_wayland_buffer_timer.take() {
+            niri.event_loop.remove(token);
+        }
+        if surface.compositor.has_previous_wayland_buffer() {
+            let delay = refresh_interval.unwrap_or(Duration::from_millis(8));
+            let token = niri
+                .event_loop
+                .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                    let tty = state.backend.tty();
+                    if let Some(device) = tty.devices.get_mut(&node) {
+                        if let Some(surface) = device.surfaces.get_mut(&crtc) {
+                            surface.previous_wayland_buffer_timer = None;
+                            surface.compositor.release_previous_wayland_buffer();
+                        }
+                    }
+                    TimeoutAction::Drop
+                })
+                .unwrap();
+            surface.previous_wayland_buffer_timer = Some(token);
         }
 
         if let Some(last_sequence) = output_state.last_drm_sequence {
@@ -2514,6 +2543,11 @@ impl Tty {
                 surface
                     .compositor
                     .set_keep_previous_frame_buffer(keep_prev_buf);
+                if !keep_prev_buf {
+                    if let Some(token) = surface.previous_wayland_buffer_timer.take() {
+                        niri.event_loop.remove(token);
+                    }
+                }
                 let config = self
                     .config
                     .borrow()
