@@ -2433,6 +2433,13 @@ impl<W: LayoutElement> Layout<W> {
         workspace.center_visible_columns();
     }
 
+    pub fn pan_view(&mut self, delta: f64) {
+        let Some(workspace) = self.active_workspace_mut() else {
+            return;
+        };
+        workspace.pan_view(delta);
+    }
+
     pub fn focus(&self) -> Option<&W> {
         self.focus_with_output().map(|(win, _out)| win)
     }

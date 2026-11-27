@@ -1213,6 +1213,13 @@ impl<W: LayoutElement> Workspace<W> {
         self.scrolling.center_visible_columns();
     }
 
+    pub fn pan_view(&mut self, delta: f64) {
+        if self.floating_is_active.get() {
+            return;
+        }
+        self.scrolling.pan_view(delta);
+    }
+
     pub fn toggle_width(&mut self, forwards: bool) {
         if self.floating_is_active.get() {
             self.floating.toggle_window_width(None, forwards);

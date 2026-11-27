@@ -632,6 +632,12 @@ pub enum Action {
     },
     /// Center all fully visible columns on the screen.
     CenterVisibleColumns {},
+    /// Pan the view horizontally by the given amount in logical pixels.
+    PanView {
+        /// Horizontal delta in logical pixels (positive pans right, negative pans left).
+        #[cfg_attr(feature = "clap", arg(allow_hyphen_values = true))]
+        delta: f64,
+    },
     /// Focus the workspace below.
     FocusWorkspaceDown {},
     /// Focus the workspace above.

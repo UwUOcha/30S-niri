@@ -541,6 +541,7 @@ enum Op {
         id: Option<usize>,
     },
     CenterVisibleColumns,
+    PanView(#[proptest(strategy = "-500.0..=500.0f64")] f64),
     FocusWorkspaceDown,
     FocusWorkspaceUp,
     FocusWorkspace(#[proptest(strategy = "0..=4usize")] usize),
@@ -1257,6 +1258,7 @@ impl Op {
                 layout.center_window(id.as_ref());
             }
             Op::CenterVisibleColumns => layout.center_visible_columns(),
+            Op::PanView(delta) => layout.pan_view(delta),
             Op::FocusWorkspaceDown => layout.switch_workspace_down(),
             Op::FocusWorkspaceUp => layout.switch_workspace_up(),
             Op::FocusWorkspace(idx) => layout.switch_workspace(idx),
@@ -4928,4 +4930,206 @@ proptest! {
 
         check_ops_with_options(options, ops);
     }
+}
+
+#[test]
+fn free_view_scroll_does_not_snap_to_column() {
+    let setup_ops = [
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(4),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(5),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(6),
+        },
+    ];
+
+    let mut gesture_ops = vec![Op::ViewOffsetGestureBegin {
+        output_idx: 1,
+        workspace_idx: None,
+        is_touchpad: true,
+    }];
+    for i in 0..8 {
+        gesture_ops.push(Op::ViewOffsetGestureUpdate {
+            delta: -15.,
+            timestamp: Duration::from_millis(16 * i),
+            is_touchpad: true,
+        });
+    }
+    gesture_ops.push(Op::ViewOffsetGestureEnd {
+        is_touchpad: Some(true),
+    });
+
+    let target_of = |free_scroll: bool| {
+        let mut options = Options::default();
+        options.gestures.free_view_scroll = free_scroll;
+
+        let mut layout = check_ops_with_options(options, setup_ops.clone());
+        check_ops_on_layout(&mut layout, gesture_ops.clone());
+
+        let ws = layout.active_workspace().unwrap();
+        match ws.scrolling().view_offset() {
+            crate::layout::scrolling::ViewOffset::Animation(anim) => anim.to(),
+            other => panic!("unexpected view offset: {other:?}"),
+        }
+    };
+
+    let snapped = target_of(false);
+    let free = target_of(true);
+    assert_ne!(snapped, free);
+}
+
+#[test]
+fn free_view_scroll_does_not_snap_with_wide_column() {
+    let mut wide = TestWindowParams::new(1);
+    wide.bbox = Rectangle::from_size(Size::from((2000, 200)));
+
+    let setup_ops = [
+        Op::AddOutput(1),
+        Op::AddWindow { params: wide },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+        Op::FocusColumnLeft,
+        Op::FocusColumnLeft,
+    ];
+
+    let mut gesture_ops = vec![Op::ViewOffsetGestureBegin {
+        output_idx: 1,
+        workspace_idx: None,
+        is_touchpad: true,
+    }];
+    for i in 0..3 {
+        gesture_ops.push(Op::ViewOffsetGestureUpdate {
+            delta: 5.,
+            timestamp: Duration::from_millis(16 * i),
+            is_touchpad: true,
+        });
+    }
+    gesture_ops.push(Op::ViewOffsetGestureEnd {
+        is_touchpad: Some(true),
+    });
+
+    let target_of = |free_scroll: bool| {
+        let mut options = Options::default();
+        options.gestures.free_view_scroll = free_scroll;
+
+        let mut layout = check_ops_with_options(options, setup_ops.clone());
+        check_ops_on_layout(&mut layout, gesture_ops.clone());
+
+        let ws = layout.active_workspace().unwrap();
+        match ws.scrolling().view_offset() {
+            crate::layout::scrolling::ViewOffset::Animation(anim) => anim.to(),
+            other => panic!("unexpected view offset: {other:?}"),
+        }
+    };
+
+    assert_ne!(target_of(false), target_of(true));
+}
+
+#[test]
+fn free_view_scroll_survives_update_config_and_window_commit() {
+    let mut wide = TestWindowParams::new(1);
+    wide.bbox = Rectangle::from_size(Size::from((2000, 200)));
+
+    let setup_ops = [
+        Op::AddOutput(1),
+        Op::AddWindow { params: wide },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::FocusColumnLeft,
+    ];
+
+    let mut gesture_ops = vec![Op::ViewOffsetGestureBegin {
+        output_idx: 1,
+        workspace_idx: None,
+        is_touchpad: true,
+    }];
+    for i in 0..4 {
+        gesture_ops.push(Op::ViewOffsetGestureUpdate {
+            delta: 8.,
+            timestamp: Duration::from_millis(16 * i),
+            is_touchpad: true,
+        });
+    }
+    gesture_ops.push(Op::ViewOffsetGestureEnd {
+        is_touchpad: Some(true),
+    });
+
+    let mut options = Options::default();
+    options.gestures.free_view_scroll = true;
+
+    let mut layout = check_ops_with_options(options.clone(), setup_ops);
+    check_ops_on_layout(&mut layout, gesture_ops);
+
+    let target_before = match layout.active_workspace().unwrap().scrolling().view_offset() {
+        crate::layout::scrolling::ViewOffset::Animation(anim) => anim.to(),
+        other => panic!("unexpected view offset: {other:?}"),
+    };
+
+    layout.update_options(options);
+    let target_after_cfg = match layout.active_workspace().unwrap().scrolling().view_offset() {
+        crate::layout::scrolling::ViewOffset::Animation(anim) => anim.to(),
+        other => panic!("unexpected view offset: {other:?}"),
+    };
+    assert_eq!(target_before, target_after_cfg);
+
+    check_ops_on_layout(&mut layout, [Op::Communicate(1)]);
+    let target_after_commit = match layout.active_workspace().unwrap().scrolling().view_offset() {
+        crate::layout::scrolling::ViewOffset::Animation(anim) => anim.to(),
+        other => panic!("unexpected view offset: {other:?}"),
+    };
+    assert_eq!(target_before, target_after_commit);
+}
+
+#[test]
+fn free_view_scroll_still_snaps_fullscreen_and_pan_view_works() {
+    let mut options = Options::default();
+    options.gestures.free_view_scroll = true;
+    options.layout.always_center_single_column = true;
+
+    let mut layout = check_ops_with_options(
+        options,
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+            Op::SetColumnWidth(SizeChange::SetFixed(400)),
+            Op::Communicate(1),
+            Op::CompleteAnimations,
+        ],
+    );
+
+    let centered_pos = layout.active_workspace().unwrap().scrolling().view_pos();
+    check_ops_on_layout(&mut layout, [Op::PanView(-120.), Op::CompleteAnimations]);
+    let panned_pos = layout.active_workspace().unwrap().scrolling().view_pos();
+    assert!((panned_pos - (centered_pos - 120.)).abs() < 1e-6);
+
+    // Fullscreen still snaps to 0.
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::FullscreenWindow(1),
+            Op::Communicate(1),
+            Op::CompleteAnimations,
+        ],
+    );
+    assert_eq!(layout.active_workspace().unwrap().scrolling().view_pos(), 0.);
 }
