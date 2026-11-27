@@ -1,0 +1,1261 @@
+From 9c62ec326d6a823e64404276c668ec02f4fa463e Mon Sep 17 00:00:00 2001
+From: Mikhail <ochalitva@gmail.com>
+Date: Fri, 27 Nov 2026 20:46:26 +0300
+Subject: [PATCH] nvidia: optimize EGL/GLES hot paths, fix async flip
+ IN_FENCE_FD, and wire GPU/DRM release fences
+
+---
+ src/backend/drm/compositor/mod.rs       | 134 +++++++++++++++-----
+ src/backend/drm/surface/atomic.rs       | 101 +++++++++++++--
+ src/backend/drm/surface/mod.rs          |  34 +++++-
+ src/backend/egl/context.rs              |  22 ++++
+ src/backend/renderer/element/surface.rs |  23 ++--
+ src/backend/renderer/gles/mod.rs        | 138 ++++++++++++++-------
+ src/backend/renderer/gles/texture.rs    |  10 ++
+ src/backend/renderer/mod.rs             |   5 +
+ src/backend/renderer/multigpu/mod.rs    |   5 +
+ src/backend/renderer/utils/wayland.rs   | 156 +++++++++++++++++++++++-
+ 10 files changed, 526 insertions(+), 102 deletions(-)
+
+diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
+index fbe68baa..f0595ea4 100644
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -701,10 +701,11 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+         let backup = current_config.clone();
+         *current_config = state;
+ 
++        let is_async = presentation_mode == PresentationMode::Async;
+         let res = surface.test_state(
+-            self.build_planes(surface, supports_fencing, true),
++            self.build_planes(surface, supports_fencing, true, is_async),
+             allow_modeset,
+-            presentation_mode == PresentationMode::Async,
++            is_async,
+         );
+ 
+         if res.is_err() {
+@@ -740,10 +741,11 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+             return Ok(());
+         }
+ 
++        let is_async = presentation_mode == PresentationMode::Async;
+         let res = surface.test_state(
+-            self.build_planes(surface, supports_fencing, allow_partial_update),
++            self.build_planes(surface, supports_fencing, allow_partial_update, is_async),
+             allow_modeset,
+-            presentation_mode == PresentationMode::Async,
++            is_async,
+         );
+ 
+         if res.is_ok() {
+@@ -755,17 +757,46 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+         res
+     }
+ 
++    fn has_explicit_wayland_buffers(&self) -> bool {
++        self.planes.iter().any(|(_, state)| {
++            state.buffer().is_some_and(|buf| match &buf.buffer {
++                ScanoutBuffer::Wayland(buffer) => buffer.has_release_point(),
++                _ => false,
++            })
++        })
++    }
++
++    fn attach_release_sync_file(&self, out_fence: OwnedFd) {
++        let mut buffers = self.planes.iter().filter_map(|(_, state)| {
++            state.buffer().and_then(|buf| match &buf.buffer {
++                ScanoutBuffer::Wayland(buffer) if buffer.has_release_point() => Some(buffer),
++                _ => None,
++            })
++        });
++        let Some(first) = buffers.next() else {
++            return;
++        };
++        for buf in buffers {
++            if let Ok(dup) = out_fence.try_clone() {
++                buf.add_release_sync_file(dup);
++            }
++        }
++        first.add_release_sync_file(out_fence);
++    }
++
+     #[profiling::function]
+     fn commit(
+         &mut self,
+         surface: &DrmSurface,
+         supports_fencing: bool,
+         allow_partial_update: bool,
+-    ) -> Result<(), crate::backend::drm::error::Error> {
++        request_out_fence: bool,
++    ) -> Result<Option<OwnedFd>, crate::backend::drm::error::Error> {
+         debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
+-        surface.commit(
+-            self.build_planes(surface, supports_fencing, allow_partial_update),
++        surface.commit_with_out_fence(
++            self.build_planes(surface, supports_fencing, allow_partial_update, false),
+             PageFlipFlags::EVENT,
++            request_out_fence,
+         )
+     }
+ 
+@@ -776,11 +807,14 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+         supports_fencing: bool,
+         allow_partial_update: bool,
+         flip_flags: PageFlipFlags,
+-    ) -> Result<(), crate::backend::drm::error::Error> {
++        request_out_fence: bool,
++    ) -> Result<Option<OwnedFd>, crate::backend::drm::error::Error> {
+         debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
+-        surface.page_flip(
+-            self.build_planes(surface, supports_fencing, allow_partial_update),
++        let is_async = flip_flags.contains(PageFlipFlags::ASYNC);
++        surface.page_flip_with_out_fence(
++            self.build_planes(surface, supports_fencing, allow_partial_update, is_async),
+             flip_flags,
++            request_out_fence && !is_async,
+         )
+     }
+ 
+@@ -790,6 +824,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+         surface: &'a DrmSurface,
+         supports_fencing: bool,
+         allow_partial_update: bool,
++        is_async: bool,
+     ) -> impl IntoIterator<Item = super::PlaneState<'a>> {
+         for (_, state) in self.planes.iter_mut().filter(|(_, state)| !state.skip) {
+             if let Some(config) = state.config.as_mut() {
+@@ -797,7 +832,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+                 // If the sync point has no native fence or the surface does not support
+                 // fencing force a wait
+                 if let Some((sync, fence)) = config.sync.as_mut() {
+-                    if supports_fencing && fence.is_none() {
++                    if supports_fencing && fence.is_none() && (!is_async || sync.contains_fence()) {
+                         *fence = sync.export().map(Arc::new);
+                     }
+                 }
+@@ -841,10 +876,16 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+                     transform: config.properties.transform,
+                     damage_clips: config.damage_clips.as_ref().map(|d| d.blob()),
+                     fb: *config.buffer.as_ref(),
+-                    fence: config
+-                        .sync
+-                        .as_ref()
+-                        .and_then(|(_, fence)| fence.as_ref().map(|fence| fence.as_fd())),
++                    // For async page flips, omit already-signaled IN_FENCE_FD (e.g.
++                    // direct-scanout explicit sync whose acquire point already signaled)
++                    // because DRM/nvidia-drm can reject PAGE_FLIP_ASYNC when IN_FENCE_FD >= 0.
++                    fence: config.sync.as_ref().and_then(|(sync, fence)| {
++                        if is_async && !sync.contains_fence() {
++                            None
++                        } else {
++                            fence.as_ref().map(|fence| fence.as_fd())
++                        }
++                    }),
+                 }),
+             })
+     }
+@@ -2615,10 +2656,16 @@ where
+             }
+         }
+ 
++        let retired_has_explicit = self.current_frame.has_explicit_wayland_buffers();
+         let flip = prepared_frame
+             .frame
+-            .commit(&self.surface, self.supports_fencing, false)
+-            .map(|_| PresentationMode::VSync);
++            .commit(&self.surface, self.supports_fencing, false, retired_has_explicit)
++            .map(|out_fence| {
++                if let Some(out_fence) = out_fence {
++                    self.current_frame.attach_release_sync_file(out_fence);
++                }
++                PresentationMode::VSync
++            });
+ 
+         let res = self.handle_flip(&prepared_frame, flip);
+ 
+@@ -2653,12 +2700,18 @@ where
+             user_data,
+         } = self.queued_frame.take().unwrap();
+ 
++        let retired_has_explicit = self.current_frame.has_explicit_wayland_buffers();
+         let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
+         let flip = if self.surface.commit_pending() {
+             prepared_frame
+                 .frame
+-                .commit(&self.surface, self.supports_fencing, allow_partial_update)
+-                .map(|_| PresentationMode::VSync)
++                .commit(
++                    &self.surface,
++                    self.supports_fencing,
++                    allow_partial_update,
++                    retired_has_explicit,
++                )
++                .map(|out_fence| (PresentationMode::VSync, out_fence))
+         } else {
+             let previous_state = self
+                 .pending_frame
+@@ -2695,33 +2748,48 @@ where
+                     self.supports_fencing,
+                     allow_partial_update,
+                     flip_flags,
++                    retired_has_explicit,
+                 )
+-                .map(|_| {
+-                    if flip_flags.contains(PageFlipFlags::ASYNC) {
++                .map(|out_fence| {
++                    let mode = if flip_flags.contains(PageFlipFlags::ASYNC) {
+                         PresentationMode::Async
+                     } else {
+                         PresentationMode::VSync
+-                    }
++                    };
++                    (mode, out_fence)
+                 });
+ 
+             // If an async page flip fails we retry without async and note
+             // that it failed to not try again until the plane properties change.
+-            if flip.is_err() && flip_flags.contains(PageFlipFlags::ASYNC) {
+-                prepared_frame.frame.async_flip_failed = true;
+-                prepared_frame
+-                    .frame
+-                    .page_flip(
+-                        &self.surface,
+-                        self.supports_fencing,
+-                        allow_partial_update,
+-                        PageFlipFlags::EVENT,
+-                    )
+-                    .map(|_| PresentationMode::VSync)
++            if let Err(err) = &flip {
++                if flip_flags.contains(PageFlipFlags::ASYNC) {
++                    debug!(?err, "async page flip failed, falling back to vsync");
++                    prepared_frame.frame.async_flip_failed = true;
++                    prepared_frame
++                        .frame
++                        .page_flip(
++                            &self.surface,
++                            self.supports_fencing,
++                            allow_partial_update,
++                            PageFlipFlags::EVENT,
++                            retired_has_explicit,
++                        )
++                        .map(|out_fence| (PresentationMode::VSync, out_fence))
++                } else {
++                    flip
++                }
+             } else {
+                 flip
+             }
+         };
+ 
++        let flip = flip.map(|(presentation_mode, out_fence)| {
++            if let Some(out_fence) = out_fence {
++                self.current_frame.attach_release_sync_file(out_fence);
++            }
++            presentation_mode
++        });
++
+         let res = self.handle_flip(&prepared_frame, flip);
+ 
+         if let Ok(presentation_mode) = &res {
+diff --git a/src/backend/drm/surface/atomic.rs b/src/backend/drm/surface/atomic.rs
+index 577addca..3edad698 100644
+--- a/src/backend/drm/surface/atomic.rs
++++ b/src/backend/drm/surface/atomic.rs
+@@ -12,7 +12,7 @@ use std::collections::HashMap;
+ use std::collections::HashSet;
+ #[cfg(debug_assertions)]
+ use std::fmt;
+-use std::os::unix::io::AsRawFd;
++use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+ use std::sync::{
+     Arc, Mutex, RwLock,
+     atomic::{AtomicBool, Ordering},
+@@ -370,6 +370,7 @@ impl AtomicDrmSurface {
+                 &connectors,
+                 [],
+                 [&plane_state],
++                false,
+             )?;
+             self.fd
+                 .atomic_commit(
+@@ -429,6 +430,7 @@ impl AtomicDrmSurface {
+             &connectors,
+             [&conn],
+             [&plane_state],
++            false,
+         )?;
+         self.fd
+             .atomic_commit(
+@@ -486,6 +488,7 @@ impl AtomicDrmSurface {
+             &conns,
+             removed,
+             [&plane_state],
++            false,
+         )?;
+ 
+         self.fd
+@@ -540,6 +543,7 @@ impl AtomicDrmSurface {
+             pending.connectors.iter(),
+             [],
+             [&plane_state],
++            false,
+         )?;
+         if let Err(err) = self
+             .fd
+@@ -663,6 +667,7 @@ impl AtomicDrmSurface {
+             &pending.connectors,
+             &[],
+             [&plane_config],
++            false,
+         )?;
+ 
+         if *current == *pending {
+@@ -735,6 +740,7 @@ impl AtomicDrmSurface {
+             &pending_conns,
+             removed,
+             &*planes,
++            async_commit,
+         )?;
+ 
+         let mut flags = AtomicCommitFlags::TEST_ONLY;
+@@ -773,6 +779,17 @@ impl AtomicDrmSurface {
+         planes: impl IntoIterator<Item = PlaneState<'a>>,
+         flip_flags: super::PageFlipFlags,
+     ) -> Result<(), Error> {
++        self.commit_with_out_fence(planes, flip_flags, false).map(|_| ())
++    }
++
++    #[instrument(level = "trace", parent = &self.span, skip(self, planes))]
++    #[profiling::function]
++    pub(crate) fn commit_with_out_fence<'a>(
++        &self,
++        planes: impl IntoIterator<Item = PlaneState<'a>>,
++        flip_flags: super::PageFlipFlags,
++        request_out_fence: bool,
++    ) -> Result<Option<OwnedFd>, Error> {
+         let flip_flags = self.flip_flags(flip_flags);
+ 
+         if !self.active.load(Ordering::SeqCst) {
+@@ -815,7 +832,7 @@ impl AtomicDrmSurface {
+ 
+         // test the new config and return the request if it would be accepted by the driver.
+         let prop_mapping = self.prop_mapping.read().unwrap();
+-        let req = {
++        let mut req = {
+             let req = AtomicRequest::build_request(
+                 &prop_mapping,
+                 self.crtc,
+@@ -824,6 +841,7 @@ impl AtomicDrmSurface {
+                 &pending_conns,
+                 removed,
+                 &*planes,
++                false,
+             )?;
+ 
+             if let Err(err) = self.fd.atomic_commit(
+@@ -845,6 +863,11 @@ impl AtomicDrmSurface {
+             }
+         };
+ 
++        let mut out_fence_fd: i32 = -1;
++        if request_out_fence {
++            req.set_crtc_out_fence(self.crtc, &mut out_fence_fd);
++        }
++
+         debug!("Setting screen: {:?}", req);
+         let result = self
+             .fd
+@@ -882,9 +905,11 @@ impl AtomicDrmSurface {
+                     used_planes.remove(&plane.handle);
+                 }
+             }
++            let out_fence = (out_fence_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(out_fence_fd) });
++            Ok(out_fence)
++        } else {
++            Err(result.unwrap_err())
+         }
+-
+-        result
+     }
+ 
+     #[instrument(level = "trace", parent = &self.span, skip(self, planes))]
+@@ -894,18 +919,31 @@ impl AtomicDrmSurface {
+         planes: impl IntoIterator<Item = PlaneState<'a>>,
+         flip_flags: PageFlipFlags,
+     ) -> Result<(), Error> {
++        self.page_flip_with_out_fence(planes, flip_flags, false)
++            .map(|_| ())
++    }
++
++    #[instrument(level = "trace", parent = &self.span, skip(self, planes))]
++    #[profiling::function]
++    pub(crate) fn page_flip_with_out_fence<'a>(
++        &self,
++        planes: impl IntoIterator<Item = PlaneState<'a>>,
++        flip_flags: PageFlipFlags,
++        request_out_fence: bool,
++    ) -> Result<Option<OwnedFd>, Error> {
+         let flip_flags = self.flip_flags(flip_flags);
+ 
+         if !self.active.load(Ordering::SeqCst) {
+             return Err(Error::DeviceInactive);
+         }
+ 
++        let is_async = flip_flags.contains(AtomicCommitFlags::PAGE_FLIP_ASYNC);
+         let mut used_planes = self.used_planes.lock().unwrap();
+         let planes = planes.into_iter().collect::<Vec<_>>();
+ 
+         // page flips work just like commits with fewer parameters..
+         let prop_mapping = self.prop_mapping.read().unwrap();
+-        let req = AtomicRequest::build_request(
++        let mut req = AtomicRequest::build_request(
+             &prop_mapping,
+             self.crtc,
+             None,
+@@ -913,8 +951,14 @@ impl AtomicDrmSurface {
+             [],
+             [],
+             &*planes,
++            is_async,
+         )?;
+ 
++        let mut out_fence_fd: i32 = -1;
++        if request_out_fence && !is_async {
++            req.set_crtc_out_fence(self.crtc, &mut out_fence_fd);
++        }
++
+         // .. and without `AtomicCommitFlags::AllowModeset`.
+         // If we would set anything here, that would require a modeset, this would fail,
+         // indicating a problem in our assumptions.
+@@ -945,9 +989,11 @@ impl AtomicDrmSurface {
+                     used_planes.remove(&plane.handle);
+                 }
+             }
++            let out_fence = (out_fence_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(out_fence_fd) });
++            Ok(out_fence)
++        } else {
++            Err(res.unwrap_err())
+         }
+-
+-        res
+     }
+ 
+     // this helper function disconnects the plane.
+@@ -1202,6 +1248,16 @@ impl<'a> AtomicRequest<'a> {
+         Ok(())
+     }
+ 
++    fn set_crtc_out_fence(&mut self, crtc: crtc::Handle, out_fence_fd: &mut i32) {
++        if self.mapping.crtc_prop_handle(crtc, "OUT_FENCE_PTR").is_ok() {
++            let crtc_props = self.crtc_props.entry(crtc).or_default();
++            crtc_props.insert(
++                "OUT_FENCE_PTR",
++                property::Value::Unknown(out_fence_fd as *mut i32 as u64),
++            );
++        }
++    }
++
+     fn reset_crtc(&mut self, crtc: crtc::Handle) -> Result<(), Error> {
+         let crtc_props = self.crtc_props.entry(crtc).or_default();
+ 
+@@ -1213,7 +1269,12 @@ impl<'a> AtomicRequest<'a> {
+         Ok(())
+     }
+ 
+-    fn set_plane(&mut self, crtc: crtc::Handle, plane_state: &PlaneState<'a>) -> Result<(), Error> {
++    fn set_plane(
++        &mut self,
++        crtc: crtc::Handle,
++        plane_state: &PlaneState<'a>,
++        skip_empty_in_fence: bool,
++    ) -> Result<(), Error> {
+         let handle = plane_state.handle;
+         let plane_props = self.plane_props.entry(handle).or_default();
+ 
+@@ -1280,7 +1341,7 @@ impl<'a> AtomicRequest<'a> {
+             if self.mapping.plane_prop_handle(handle, "IN_FENCE_FD").is_ok() {
+                 if let Some(fence) = config.fence.as_ref().map(|f| f.as_raw_fd()) {
+                     plane_props.insert("IN_FENCE_FD", property::Value::SignedRange(fence as i64));
+-                } else {
++                } else if !skip_empty_in_fence {
+                     plane_props.insert("IN_FENCE_FD", property::Value::SignedRange(-1));
+                 }
+             } else if config.fence.is_some() {
+@@ -1410,6 +1471,16 @@ impl<'a> AtomicRequest<'a> {
+         Ok(())
+     }
+ 
++    fn set_crtc_out_fence(&mut self, crtc: crtc::Handle, out_fence_fd: &mut i32) {
++        if let Ok(prop) = self.mapping.crtc_prop_handle(crtc, "OUT_FENCE_PTR") {
++            self.request.add_property(
++                crtc,
++                prop,
++                property::Value::Unknown(out_fence_fd as *mut i32 as u64),
++            );
++        }
++    }
++
+     fn reset_crtc(&mut self, crtc: crtc::Handle) -> Result<(), Error> {
+         self.request.add_property(
+             crtc,
+@@ -1428,7 +1499,12 @@ impl<'a> AtomicRequest<'a> {
+         Ok(())
+     }
+ 
+-    fn set_plane(&mut self, crtc: crtc::Handle, plane_state: &PlaneState<'_>) -> Result<(), Error> {
++    fn set_plane(
++        &mut self,
++        crtc: crtc::Handle,
++        plane_state: &PlaneState<'_>,
++        skip_empty_in_fence: bool,
++    ) -> Result<(), Error> {
+         let handle = plane_state.handle;
+         if let Some(config) = plane_state.config.as_ref() {
+             // connect the plane to the CRTC
+@@ -1530,7 +1606,7 @@ impl<'a> AtomicRequest<'a> {
+                 if let Some(fence) = config.fence.as_ref().map(|f| f.as_raw_fd()) {
+                     self.request
+                         .add_property(handle, prop, property::Value::SignedRange(fence as i64));
+-                } else {
++                } else if !skip_empty_in_fence {
+                     self.request
+                         .add_property(handle, prop, property::Value::SignedRange(-1));
+                 }
+@@ -1641,6 +1717,7 @@ impl<'a> AtomicRequest<'a> {
+         connectors: impl IntoIterator<Item = &'a connector::Handle>,
+         removed_connectors: impl IntoIterator<Item = &'a connector::Handle>,
+         planes: impl IntoIterator<Item = &'a PlaneState<'a>>,
++        skip_empty_in_fence: bool,
+     ) -> Result<AtomicRequest<'a>, Error> {
+         let mut req = AtomicRequest::new(mapping);
+ 
+@@ -1664,7 +1741,7 @@ impl<'a> AtomicRequest<'a> {
+         req.set_crtc(crtc, blob, vrr)?;
+ 
+         for plane_state in planes.into_iter() {
+-            req.set_plane(crtc, plane_state)?;
++            req.set_plane(crtc, plane_state, skip_empty_in_fence)?;
+         }
+ 
+         Ok(req)
+diff --git a/src/backend/drm/surface/mod.rs b/src/backend/drm/surface/mod.rs
+index 52d64de1..b2258542 100644
+--- a/src/backend/drm/surface/mod.rs
++++ b/src/backend/drm/surface/mod.rs
+@@ -419,11 +419,23 @@ impl DrmSurface {
+         planes: impl IntoIterator<Item = PlaneState<'a>>,
+         flip_flags: PageFlipFlags,
+     ) -> Result<(), Error> {
++        self.commit_with_out_fence(planes, flip_flags, false)
++            .map(|_| ())
++    }
++
++    #[profiling::function]
++    pub(crate) fn commit_with_out_fence<'a>(
++        &self,
++        planes: impl IntoIterator<Item = PlaneState<'a>>,
++        flip_flags: PageFlipFlags,
++        request_out_fence: bool,
++    ) -> Result<Option<std::os::unix::io::OwnedFd>, Error> {
+         match &*self.internal {
+-            DrmSurfaceInternal::Atomic(surf) => surf.commit(planes, flip_flags),
++            DrmSurfaceInternal::Atomic(surf) => surf.commit_with_out_fence(planes, flip_flags, request_out_fence),
+             DrmSurfaceInternal::Legacy(surf) => {
+                 let fb = ensure_legacy_planes(self, planes)?;
+-                surf.commit(fb, flip_flags)
++                surf.commit(fb, flip_flags)?;
++                Ok(None)
+             }
+         }
+     }
+@@ -441,11 +453,25 @@ impl DrmSurface {
+         planes: impl IntoIterator<Item = PlaneState<'a>>,
+         flip_flags: PageFlipFlags,
+     ) -> Result<(), Error> {
++        self.page_flip_with_out_fence(planes, flip_flags, false)
++            .map(|_| ())
++    }
++
++    #[profiling::function]
++    pub(crate) fn page_flip_with_out_fence<'a>(
++        &self,
++        planes: impl IntoIterator<Item = PlaneState<'a>>,
++        flip_flags: PageFlipFlags,
++        request_out_fence: bool,
++    ) -> Result<Option<std::os::unix::io::OwnedFd>, Error> {
+         match &*self.internal {
+-            DrmSurfaceInternal::Atomic(surf) => surf.page_flip(planes, flip_flags),
++            DrmSurfaceInternal::Atomic(surf) => {
++                surf.page_flip_with_out_fence(planes, flip_flags, request_out_fence)
++            }
+             DrmSurfaceInternal::Legacy(surf) => {
+                 let fb = ensure_legacy_planes(self, planes)?;
+-                surf.page_flip(fb, flip_flags)
++                surf.page_flip(fb, flip_flags)?;
++                Ok(None)
+             }
+         }
+     }
+diff --git a/src/backend/egl/context.rs b/src/backend/egl/context.rs
+index 248ec393..25d20130 100644
+--- a/src/backend/egl/context.rs
++++ b/src/backend/egl/context.rs
+@@ -371,6 +371,20 @@ impl EGLContext {
+     #[instrument(level = "trace", skip_all, parent = &self.span, err)]
+     #[profiling::function]
+     pub unsafe fn make_current(&self) -> Result<(), MakeCurrentError> {
++        if unsafe {
++            std::ptr::eq(ffi::egl::GetCurrentContext(), self.context as *const _)
++                && std::ptr::eq(
++                    ffi::egl::GetCurrentSurface(ffi::egl::DRAW as _),
++                    ffi::egl::NO_SURFACE,
++                )
++                && std::ptr::eq(
++                    ffi::egl::GetCurrentSurface(ffi::egl::READ as _),
++                    ffi::egl::NO_SURFACE,
++                )
++        } {
++            return Ok(());
++        }
++
+         wrap_egl_call_bool(|| unsafe {
+             ffi::egl::MakeCurrent(
+                 **self.display.get_display_handle(),
+@@ -411,6 +425,14 @@ impl EGLContext {
+     ) -> Result<(), MakeCurrentError> {
+         let draw_surface_ptr = draw_surface.surface.load(Ordering::SeqCst);
+         let read_surface_ptr = read_surface.surface.load(Ordering::SeqCst);
++        if unsafe {
++            std::ptr::eq(ffi::egl::GetCurrentContext(), self.context as *const _)
++                && std::ptr::eq(ffi::egl::GetCurrentSurface(ffi::egl::DRAW as _), draw_surface_ptr)
++                && std::ptr::eq(ffi::egl::GetCurrentSurface(ffi::egl::READ as _), read_surface_ptr)
++        } {
++            return Ok(());
++        }
++
+         wrap_egl_call_bool(|| unsafe {
+             ffi::egl::MakeCurrent(
+                 **self.display.get_display_handle(),
+diff --git a/src/backend/renderer/element/surface.rs b/src/backend/renderer/element/surface.rs
+index 45e3cebf..d19ee64d 100644
+--- a/src/backend/renderer/element/surface.rs
++++ b/src/backend/renderer/element/surface.rs
+@@ -465,15 +465,20 @@ where
+         _cache: Option<&UserDataMap>,
+     ) -> Result<(), R::Error> {
+         match self.texture {
+-            WaylandSurfaceTexture::Texture(ref texture) => frame.render_texture_from_to(
+-                texture,
+-                src,
+-                dst,
+-                damage,
+-                opaque_regions,
+-                self.buffer_transform,
+-                self.alpha,
+-            ),
++            WaylandSurfaceTexture::Texture(ref texture) => {
++                frame.render_texture_from_to(
++                    texture,
++                    src,
++                    dst,
++                    damage,
++                    opaque_regions,
++                    self.buffer_transform,
++                    self.alpha,
++                )?;
++                #[cfg(feature = "backend_drm")]
++                frame.track_wayland_buffer(&self.buffer);
++                Ok(())
++            }
+             WaylandSurfaceTexture::SolidColor(color) => frame.draw_solid(dst, damage, color * self.alpha),
+         }
+     }
+diff --git a/src/backend/renderer/gles/mod.rs b/src/backend/renderer/gles/mod.rs
+index fbdf1ab2..38072f39 100644
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -16,7 +16,7 @@ use std::{
+     rc::Rc,
+     sync::{
+         Arc, Mutex, RwLock, RwLockWriteGuard, TryLockError,
+-        atomic::{AtomicBool, AtomicPtr, Ordering},
++        atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering},
+         mpsc::{self, Sender},
+     },
+ };
+@@ -177,6 +177,7 @@ enum GlesTargetInternal<'a> {
+         texture: GlesTexture,
+         sync_lock: RwLockWriteGuard<'a, TextureSync>,
+         fbo: ffi::types::GLuint,
++        owned_fbo: bool,
+         destruction_callback_sender: Sender<CleanupResource>,
+     },
+     Renderbuffer {
+@@ -266,10 +267,13 @@ impl Drop for GlesTargetInternal<'_> {
+         match self {
+             GlesTargetInternal::Texture {
+                 fbo,
++                owned_fbo,
+                 destruction_callback_sender,
+                 ..
+             } => {
+-                let _ = destruction_callback_sender.send(CleanupResource::FramebufferObject(*fbo));
++                if *owned_fbo {
++                    let _ = destruction_callback_sender.send(CleanupResource::FramebufferObject(*fbo));
++                }
+             }
+             GlesTargetInternal::Renderbuffer { buf, fbo, .. } => {
+                 let _ = buf
+@@ -439,6 +443,8 @@ pub struct GlesFrame<'frame, 'buffer> {
+     size: Size<i32, Physical>,
+     tex_program_override: Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
+     finished: AtomicBool,
++    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
++    tracked_buffers: Vec<crate::backend::renderer::utils::Buffer>,
+ 
+     span: EnteredSpan,
+ 
+@@ -770,6 +776,14 @@ impl GlesRenderer {
+         Ok(renderer)
+     }
+ 
++    /// An unshared EGL context already orders its own reads and writes; skipping
++    /// per-texture GL fences on NVIDIA avoids the driver host-memory leak and CPU
++    /// overhead in glFenceSync/glDeleteSync.
++    #[inline]
++    fn needs_texture_sync(&self) -> bool {
++        self.capabilities.contains(&Capability::Fencing) && (!self.is_nvidia || self.egl.is_shared())
++    }
++
+     fn bind_texture<'a>(&mut self, texture: &'a GlesTexture) -> Result<GlesTarget<'a>, GlesError> {
+         unsafe {
+             self.egl.make_current()?;
+@@ -777,48 +791,68 @@ impl GlesRenderer {
+ 
+         let bind = || {
+             let mut sync_lock = texture.0.sync.write().unwrap();
+-            let mut fbo = 0;
+-            unsafe {
+-                sync_lock.wait_for_all(&self.gl);
+-                self.gl.GenFramebuffers(1, &mut fbo as *mut _);
+-                self.gl.BindFramebuffer(ffi::FRAMEBUFFER, fbo);
+-
+-                // glFramebufferTexture2D only accepts FRAMEBUFFER on GLES 2.0,
+-                // READ_FRAMEBUFFER and DRAW_FRAMEBUFFER need GLES 3.0 and higher.
+-                // FRAMEBUFFER equals DRAW_FRAMEBUFFER on GLES 3.0, so the extra
+-                // READ attach below keeps the blit read path covered.
+-                self.gl.FramebufferTexture2D(
+-                    ffi::FRAMEBUFFER,
+-                    ffi::COLOR_ATTACHMENT0,
+-                    ffi::TEXTURE_2D,
+-                    texture.0.texture,
+-                    0,
+-                );
++            let cacheable = !self.egl.is_shared();
++            let cached_fbo = if cacheable {
++                texture.0.fbo.load(Ordering::Relaxed)
++            } else {
++                0
++            };
+ 
+-                if self.gl_version >= version::GLES_3_0 {
++            let (fbo, owned_fbo) = if cached_fbo != 0 {
++                sync_lock.wait_for_all(&self.gl);
++                (cached_fbo, false)
++            } else {
++                let mut fbo = 0;
++                unsafe {
++                    sync_lock.wait_for_all(&self.gl);
++                    self.gl.GenFramebuffers(1, &mut fbo as *mut _);
++                    self.gl.BindFramebuffer(ffi::FRAMEBUFFER, fbo);
++
++                    // glFramebufferTexture2D only accepts FRAMEBUFFER on GLES 2.0,
++                    // READ_FRAMEBUFFER and DRAW_FRAMEBUFFER need GLES 3.0 and higher.
++                    // FRAMEBUFFER equals DRAW_FRAMEBUFFER on GLES 3.0, so the extra
++                    // READ attach below keeps the blit read path covered.
+                     self.gl.FramebufferTexture2D(
+-                        ffi::READ_FRAMEBUFFER,
++                        ffi::FRAMEBUFFER,
+                         ffi::COLOR_ATTACHMENT0,
+                         ffi::TEXTURE_2D,
+                         texture.0.texture,
+                         0,
+                     );
+-                }
+ 
+-                let status = self.gl.CheckFramebufferStatus(ffi::FRAMEBUFFER);
+-                self.gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
++                    if self.gl_version >= version::GLES_3_0 {
++                        self.gl.FramebufferTexture2D(
++                            ffi::READ_FRAMEBUFFER,
++                            ffi::COLOR_ATTACHMENT0,
++                            ffi::TEXTURE_2D,
++                            texture.0.texture,
++                            0,
++                        );
++                    }
+ 
+-                if status != ffi::FRAMEBUFFER_COMPLETE {
+-                    self.gl.DeleteFramebuffers(1, &mut fbo as *mut _);
+-                    return Err(GlesError::FramebufferBindingError);
++                    let status = self.gl.CheckFramebufferStatus(ffi::FRAMEBUFFER);
++                    self.gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
++
++                    if status != ffi::FRAMEBUFFER_COMPLETE {
++                        self.gl.DeleteFramebuffers(1, &mut fbo as *mut _);
++                        return Err(GlesError::FramebufferBindingError);
++                    }
+                 }
+-            }
++
++                if cacheable {
++                    texture.0.fbo.store(fbo, Ordering::Relaxed);
++                    (fbo, false)
++                } else {
++                    (fbo, true)
++                }
++            };
+ 
+             Ok(GlesTarget(GlesTargetInternal::Texture {
+                 texture: texture.clone(),
+                 sync_lock,
+                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
+                 fbo,
++                owned_fbo,
+             }))
+         };
+ 
+@@ -952,6 +986,7 @@ impl ImportMemWl for GlesRenderer {
+                         upload_full = true;
+                         let new = Arc::new(GlesTextureInternal {
+                             texture: tex,
++                            fbo: AtomicU32::new(0),
+                             sync: RwLock::default(),
+                             format: Some(internal_format),
+                             has_alpha,
+@@ -1017,9 +1052,9 @@ impl ImportMemWl for GlesRenderer {
+                 self.gl.PixelStorei(ffi::UNPACK_ROW_LENGTH, 0);
+                 self.gl.BindTexture(ffi::TEXTURE_2D, 0);
+ 
+-                if self.capabilities.contains(&Capability::Fencing) {
++                if self.needs_texture_sync() {
+                     sync_lock.update_write(&self.gl);
+-                } else if self.egl.is_shared() {
++                } else if !self.capabilities.contains(&Capability::Fencing) && self.egl.is_shared() {
+                     self.gl.Finish();
+                 }
+             }
+@@ -1111,9 +1146,9 @@ impl ImportMem for GlesRenderer {
+             }
+ 
+             let mut sync = RwLock::<TextureSync>::default();
+-            if self.capabilities.contains(&Capability::Fencing) {
++            if self.needs_texture_sync() {
+                 sync.get_mut().unwrap().update_write(&self.gl);
+-            } else if self.egl.is_shared() {
++            } else if !self.capabilities.contains(&Capability::Fencing) && self.egl.is_shared() {
+                 unsafe {
+                     self.gl.Finish();
+                 }
+@@ -1122,6 +1157,7 @@ impl ImportMem for GlesRenderer {
+             // new texture, upload in full
+             GlesTextureInternal {
+                 texture: tex,
++                fbo: AtomicU32::new(0),
+                 sync,
+                 format: Some(internal),
+                 has_alpha,
+@@ -1188,9 +1224,9 @@ impl ImportMem for GlesRenderer {
+             self.gl.PixelStorei(ffi::UNPACK_SKIP_ROWS, 0);
+             self.gl.BindTexture(ffi::TEXTURE_2D, 0);
+ 
+-            if self.capabilities.contains(&Capability::Fencing) {
++            if self.needs_texture_sync() {
+                 sync_lock.update_write(&self.gl);
+-            } else if self.egl.is_shared() {
++            } else if !self.capabilities.contains(&Capability::Fencing) && self.egl.is_shared() {
+                 self.gl.Finish();
+             }
+         }
+@@ -1263,6 +1299,7 @@ impl ImportEgl for GlesRenderer {
+ 
+         let texture = GlesTexture(Arc::new(GlesTextureInternal {
+             texture: tex,
++            fbo: AtomicU32::new(0),
+             sync: RwLock::default(),
+             format: match egl.format {
+                 EGLFormat::RGB | EGLFormat::RGBA => Some(ffi::RGBA8),
+@@ -1317,6 +1354,7 @@ impl ImportDma for GlesRenderer {
+             let has_alpha = has_alpha(buffer.format().code);
+             let texture = GlesTexture(Arc::new(GlesTextureInternal {
+                 texture: tex,
++                fbo: AtomicU32::new(0),
+                 sync: RwLock::default(),
+                 format: Some(format),
+                 has_alpha,
+@@ -2329,6 +2367,8 @@ impl Renderer for GlesRenderer {
+             size: output_size,
+             tex_program_override: None,
+             finished: AtomicBool::new(false),
++            #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
++            tracked_buffers: Vec::new(),
+ 
+             span,
+ 
+@@ -2548,6 +2588,13 @@ impl Frame for GlesFrame<'_, '_> {
+         self.renderer.wait(sync)
+     }
+ 
++    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
++    fn track_wayland_buffer(&mut self, buffer: &crate::backend::renderer::utils::Buffer) {
++        if buffer.has_release_point() {
++            self.tracked_buffers.push(buffer.clone());
++        }
++    }
++
+     #[profiling::function]
+     fn finish(mut self) -> Result<SyncPoint, Self::Error> {
+         self.finish_internal()
+@@ -2573,7 +2620,9 @@ impl GlesFrame<'_, '_> {
+         }
+ 
+         if let GlesTargetInternal::Texture { sync_lock, .. } = &mut self.target.0 {
+-            sync_lock.update_write(&self.renderer.gl);
++            if self.renderer.needs_texture_sync() {
++                sync_lock.update_write(&self.renderer.gl);
++            }
+         }
+ 
+         // delayed destruction until the next frame rendering.
+@@ -2593,6 +2642,10 @@ impl GlesFrame<'_, '_> {
+ 
+         // if we support egl fences we should use it
+         if let Some(sync_point) = self.renderer.export_sync_point() {
++            #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
++            for buffer in self.tracked_buffers.drain(..) {
++                buffer.add_release_sync(sync_point.clone());
++            }
+             // Sync after glFlush in export_sync_point() and right before returning.
+             self.renderer.profiler.sync_gpu(&self.renderer.gl);
+             return Ok(sync_point);
+@@ -2604,6 +2657,8 @@ impl GlesFrame<'_, '_> {
+         unsafe {
+             self.renderer.gl.Finish();
+         }
++        #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
++        self.tracked_buffers.clear();
+         Ok(SyncPoint::signaled())
+     }
+ 
+@@ -3101,14 +3156,11 @@ impl GlesFrame<'_, '_> {
+             gl.DisableVertexAttribArray(program.attrib_vert_position as u32);
+             drop(scope);
+ 
+-            if self.renderer.capabilities.contains(&Capability::Fencing) {
+-                // An unshared EGL context already orders its own reads and writes; skipping
+-                // per-texture read fences on NVIDIA avoids the driver host-memory leak in
+-                // glFenceSync/glDeleteSync.
+-                if !self.renderer.is_nvidia || self.renderer.egl.is_shared() {
+-                    sync_lock.update_read(gl);
+-                }
+-            } else if self.renderer.egl.is_shared() {
++            if self.renderer.needs_texture_sync() {
++                sync_lock.update_read(gl);
++            } else if !self.renderer.capabilities.contains(&Capability::Fencing)
++                && self.renderer.egl.is_shared()
++            {
+                 gl.Finish();
+             };
+         }
+diff --git a/src/backend/renderer/gles/texture.rs b/src/backend/renderer/gles/texture.rs
+index a97a94fc..b7c6919c 100644
+--- a/src/backend/renderer/gles/texture.rs
++++ b/src/backend/renderer/gles/texture.rs
+@@ -2,6 +2,7 @@ use ffi::Gles2;
+ 
+ use super::*;
+ use std::sync::Arc;
++use std::sync::atomic::AtomicU32;
+ 
+ /// A handle to a GLES texture
+ ///
+@@ -29,6 +30,7 @@ impl GlesTexture {
+     ) -> GlesTexture {
+         GlesTexture(Arc::new(GlesTextureInternal {
+             texture: tex,
++            fbo: AtomicU32::new(0),
+             sync: RwLock::default(),
+             format: internal_format,
+             has_alpha: !opaque,
+@@ -123,6 +125,8 @@ impl TextureSync {
+ #[derive(Debug)]
+ pub(super) struct GlesTextureInternal {
+     pub(super) texture: ffi::types::GLuint,
++    /// Cached FBO for unshared contexts (0 means none allocated yet).
++    pub(super) fbo: AtomicU32,
+     pub(super) sync: RwLock<TextureSync>,
+     pub(super) format: Option<ffi::types::GLenum>,
+     pub(super) has_alpha: bool,
+@@ -137,6 +141,12 @@ unsafe impl Sync for GlesTextureInternal {}
+ 
+ impl Drop for GlesTextureInternal {
+     fn drop(&mut self) {
++        let cached_fbo = *self.fbo.get_mut();
++        if cached_fbo != 0 {
++            let _ = self
++                .destruction_callback_sender
++                .send(CleanupResource::FramebufferObject(cached_fbo));
++        }
+         let _ = self
+             .destruction_callback_sender
+             .send(CleanupResource::Texture(self.texture));
+diff --git a/src/backend/renderer/mod.rs b/src/backend/renderer/mod.rs
+index eebfff13..0b7d2e2a 100644
+--- a/src/backend/renderer/mod.rs
++++ b/src/backend/renderer/mod.rs
+@@ -358,6 +358,11 @@ pub trait Frame {
+     /// Wait for a [`SyncPoint`] to be signaled
+     fn wait(&mut self, sync: &sync::SyncPoint) -> Result<(), Self::Error>;
+ 
++    /// Track a Wayland [`Buffer`](utils::Buffer) read during this frame so that its explicit
++    /// sync release point can be tied to this frame's GPU completion fence on [`Frame::finish`].
++    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
++    fn track_wayland_buffer(&mut self, _buffer: &utils::Buffer) {}
++
+     /// Finish this [`Frame`] returning any error that may happen during any cleanup.
+     ///
+     /// Dropping the frame instead may result in any of the following and is implementation dependent:
+diff --git a/src/backend/renderer/multigpu/mod.rs b/src/backend/renderer/multigpu/mod.rs
+index 8395437e..d35c3cd7 100644
+--- a/src/backend/renderer/multigpu/mod.rs
++++ b/src/backend/renderer/multigpu/mod.rs
+@@ -2127,6 +2127,11 @@ where
+         self.frame.as_mut().unwrap().wait(sync).map_err(Error::Render)
+     }
+ 
++    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
++    fn track_wayland_buffer(&mut self, buffer: &crate::backend::renderer::utils::Buffer) {
++        self.frame.as_mut().unwrap().track_wayland_buffer(buffer);
++    }
++
+     #[profiling::function]
+     fn finish(mut self) -> Result<sync::SyncPoint, Self::Error> {
+         self.finish_internal()
+diff --git a/src/backend/renderer/utils/wayland.rs b/src/backend/renderer/utils/wayland.rs
+index ef9f5ed6..8210bccd 100644
+--- a/src/backend/renderer/utils/wayland.rs
++++ b/src/backend/renderer/utils/wayland.rs
+@@ -1,4 +1,9 @@
+ #[cfg(feature = "backend_drm")]
++use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
++
++#[cfg(feature = "backend_drm")]
++use crate::backend::renderer::sync::SyncPoint;
++#[cfg(feature = "backend_drm")]
+ use crate::wayland::drm_syncobj::{DrmSyncPoint, DrmSyncobjCachedState};
+ use crate::{
+     backend::renderer::{
+@@ -56,6 +61,83 @@ pub struct RendererSurfaceState {
+ unsafe impl Send for RendererSurfaceState {}
+ unsafe impl Sync for RendererSurfaceState {}
+ 
++#[cfg(feature = "backend_drm")]
++#[derive(Debug)]
++enum ReleaseFence {
++    SyncPoint(SyncPoint),
++    SyncFile(OwnedFd),
++}
++
++#[cfg(feature = "backend_drm")]
++impl ReleaseFence {
++    fn is_signaled(&self) -> bool {
++        match self {
++            ReleaseFence::SyncPoint(sync) => sync.is_reached(),
++            ReleaseFence::SyncFile(fd) => poll_sync_file(fd.as_fd(), 0),
++        }
++    }
++}
++
++#[cfg(feature = "backend_drm")]
++fn poll_sync_file(fd: std::os::fd::BorrowedFd<'_>, timeout_ms: i32) -> bool {
++    let mut pfd = libc::pollfd {
++        fd: fd.as_raw_fd(),
++        events: libc::POLLIN,
++        revents: 0,
++    };
++    loop {
++        let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
++        if ret < 0 {
++            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
++                continue;
++            }
++            return false;
++        }
++        return ret > 0;
++    }
++}
++
++#[cfg(feature = "backend_drm")]
++fn merge_sync_files(acc: Option<OwnedFd>, next: OwnedFd) -> Option<OwnedFd> {
++    let Some(first) = acc else {
++        return Some(next);
++    };
++
++    #[repr(C)]
++    struct SyncMergeData {
++        name: [u8; 32],
++        fd2: i32,
++        fence: i32,
++        flags: u32,
++        pad: u32,
++    }
++
++    const SYNC_IOC_MERGE: rustix::ioctl::Opcode =
++        rustix::ioctl::opcode::read_write::<SyncMergeData>(b'>', 3);
++
++    let mut data = SyncMergeData {
++        name: *b"smithay-release\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
++        fd2: next.as_raw_fd(),
++        fence: -1,
++        flags: 0,
++        pad: 0,
++    };
++
++    let res = unsafe {
++        rustix::ioctl::ioctl(
++            first.as_fd(),
++            rustix::ioctl::Updater::<SYNC_IOC_MERGE, _>::new(&mut data),
++        )
++    };
++    if res.is_ok() && data.fence >= 0 {
++        Some(unsafe { OwnedFd::from_raw_fd(data.fence) })
++    } else {
++        // Fallback: wait on the first fence before dropping it so synchronization is preserved.
++        let _ = poll_sync_file(first.as_fd(), -1);
++        Some(next)
++    }
++}
++
+ #[derive(Debug)]
+ struct InnerBuffer {
+     buffer: WlBuffer,
+@@ -63,6 +145,8 @@ struct InnerBuffer {
+     acquire_point: Option<DrmSyncPoint>,
+     #[cfg(feature = "backend_drm")]
+     release_point: Option<DrmSyncPoint>,
++    #[cfg(feature = "backend_drm")]
++    release_fences: Mutex<Vec<ReleaseFence>>,
+ }
+ 
+ impl Drop for InnerBuffer {
+@@ -71,7 +155,41 @@ impl Drop for InnerBuffer {
+         self.buffer.release();
+         #[cfg(feature = "backend_drm")]
+         if let Some(release_point) = &self.release_point {
+-            if let Err(err) = release_point.signal() {
++            let fences = self.release_fences.get_mut().unwrap();
++            let mut merged_fd: Option<OwnedFd> = None;
++
++            for fence in fences.drain(..) {
++                match fence {
++                    ReleaseFence::SyncFile(fd) => {
++                        if !poll_sync_file(fd.as_fd(), 0) {
++                            merged_fd = merge_sync_files(merged_fd, fd);
++                        }
++                    }
++                    ReleaseFence::SyncPoint(sync) => {
++                        if sync.is_reached() {
++                            continue;
++                        }
++                        if let Some(fd) = sync.export() {
++                            merged_fd = merge_sync_files(merged_fd, fd);
++                        } else {
++                            let _ = sync.wait();
++                        }
++                    }
++                }
++            }
++
++            if let Some(fd) = merged_fd {
++                if let Err(err) = release_point.import_sync_file(fd.as_fd()) {
++                    tracing::warn!(
++                        "Failed to import sync file into release point, waiting on CPU: {}",
++                        err
++                    );
++                    let _ = poll_sync_file(fd.as_fd(), -1);
++                    if let Err(err) = release_point.signal() {
++                        tracing::error!("Failed to signal syncobj release point: {}", err);
++                    }
++                }
++            } else if let Err(err) = release_point.signal() {
+                 tracing::error!("Failed to signal syncobj release point: {}", err);
+             }
+         }
+@@ -94,6 +212,8 @@ impl Buffer {
+                 acquire_point: None,
+                 #[cfg(feature = "backend_drm")]
+                 release_point: None,
++                #[cfg(feature = "backend_drm")]
++                release_fences: Mutex::new(Vec::new()),
+             }),
+         }
+     }
+@@ -106,6 +226,7 @@ impl Buffer {
+                 buffer,
+                 acquire_point: Some(acquire_point),
+                 release_point: Some(release_point),
++                release_fences: Mutex::new(Vec::new()),
+             }),
+         }
+     }
+@@ -115,6 +236,37 @@ impl Buffer {
+     pub(crate) fn acquire_point(&self) -> Option<&DrmSyncPoint> {
+         self.inner.acquire_point.as_ref()
+     }
++
++    #[cfg(feature = "backend_drm")]
++    pub(crate) fn has_release_point(&self) -> bool {
++        self.inner.release_point.is_some()
++    }
++
++    /// Attach a renderer [`SyncPoint`] that must complete before this buffer's explicit
++    /// sync release point is signaled.
++    #[cfg(feature = "backend_drm")]
++    pub fn add_release_sync(&self, sync: SyncPoint) {
++        if self.inner.release_point.is_some() && sync.contains_fence() {
++            let mut fences = self.inner.release_fences.lock().unwrap();
++            if fences.len() >= 4 {
++                fences.retain(|f| !f.is_signaled());
++            }
++            fences.push(ReleaseFence::SyncPoint(sync));
++        }
++    }
++
++    /// Attach a native DRM sync file fd (e.g. CRTC `OUT_FENCE_PTR`) that must complete
++    /// before this buffer's explicit sync release point is signaled.
++    #[cfg(feature = "backend_drm")]
++    pub fn add_release_sync_file(&self, fd: OwnedFd) {
++        if self.inner.release_point.is_some() {
++            let mut fences = self.inner.release_fences.lock().unwrap();
++            if fences.len() >= 4 {
++                fences.retain(|f| !f.is_signaled());
++            }
++            fences.push(ReleaseFence::SyncFile(fd));
++        }
++    }
+ }
+ 
+ impl std::ops::Deref for Buffer {
+@@ -173,6 +325,8 @@ impl RendererSurfaceState {
+                             acquire_point: syncobj_state.acquire_point.take(),
+                             #[cfg(feature = "backend_drm")]
+                             release_point: syncobj_state.release_point.take(),
++                            #[cfg(feature = "backend_drm")]
++                            release_fences: Mutex::new(Vec::new()),
+                         }),
+                     });
+                 }
+-- 
+2.56.1
+

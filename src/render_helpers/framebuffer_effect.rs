@@ -18,6 +18,7 @@ use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 use crate::render_helpers::background_effect::RenderParams;
 use crate::render_helpers::blur::{Blur, BlurOptions};
 use crate::render_helpers::renderer::AsGlesFrame as _;
+use crate::render_helpers::resources::Resources;
 use crate::render_helpers::shaders::{mat3_uniform, Shaders};
 use crate::utils::region::TransformedRegion;
 
@@ -259,8 +260,11 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             // want to blit from.
             drop(guard);
 
+            let cached_fbo = Resources::get(frame).map(|r| r.borrow().blit_fbo).unwrap_or(0);
+
             // Blit the framebuffer contents.
             frame.with_context(|gl| unsafe {
+                #[cfg(debug_assertions)]
                 while gl.GetError() != ffi::NO_ERROR {}
 
                 let mut current_fbo = 0i32;
@@ -269,8 +273,13 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                 // BlitFramebuffer is affected by the scissor test, we don't want that.
                 gl.Disable(ffi::SCISSOR_TEST);
 
-                let mut fbo = 0;
-                gl.GenFramebuffers(1, &mut fbo as *mut _);
+                let (fbo, temp_fbo) = if cached_fbo != 0 {
+                    (cached_fbo, false)
+                } else {
+                    let mut fbo = 0;
+                    gl.GenFramebuffers(1, &mut fbo as *mut _);
+                    (fbo, true)
+                };
                 gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, fbo);
 
                 gl.FramebufferTexture2D(
@@ -298,13 +307,16 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                 gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, current_fbo as u32);
                 gl.Enable(ffi::SCISSOR_TEST);
 
-                gl.DeleteFramebuffers(1, &mut fbo as *mut _);
-
-                if gl.GetError() != ffi::NO_ERROR {
-                    Err(GlesError::BlitError)
-                } else {
-                    Ok(())
+                if temp_fbo {
+                    gl.DeleteFramebuffers(1, &fbo as *const _);
                 }
+
+                #[cfg(debug_assertions)]
+                if gl.GetError() != ffi::NO_ERROR {
+                    return Err(GlesError::BlitError);
+                }
+
+                Ok::<(), GlesError>(())
             })??;
 
             // If blur is off, use the unblurred texture.

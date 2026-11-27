@@ -6,6 +6,7 @@ use smithay::backend::renderer::gles::{ffi, Capability, GlesError, GlesFrame, Gl
 pub struct Resources {
     pub vertices: Vec<f32>,
     pub vbos: [ffi::types::GLuint; 2],
+    pub blit_fbo: ffi::types::GLuint,
 }
 
 static INSTANCED_VERTS: [ffi::types::GLfloat; 8] = [
@@ -78,9 +79,13 @@ impl Resources {
 
             gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
 
+            let mut blit_fbo = 0;
+            gl.GenFramebuffers(1, &mut blit_fbo);
+
             Self {
                 vertices: vec![],
                 vbos,
+                blit_fbo,
             }
         })
     }

@@ -29,9 +29,11 @@ use smithay::backend::drm::{
     DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType, VrrSupport,
 };
 use smithay::backend::egl::context::ContextPriority;
-use smithay::backend::egl::{EGLDevice, EGLDisplay};
+use smithay::backend::egl::{EGLContext, EGLDevice, EGLDisplay};
 use smithay::backend::input::InputTime;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
+#[cfg(not(debug_assertions))]
+use smithay::backend::renderer::gles::Capability;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::{GpuManager, MultiFrame, MultiRenderer};
@@ -499,7 +501,15 @@ impl Tty {
             })
             .unwrap();
 
-        let api = GbmGlesBackend::with_context_priority(ContextPriority::High);
+        let api = GbmGlesBackend::with_factory(|display| {
+            let context = EGLContext::new_with_priority(display, ContextPriority::High)?;
+            #[allow(unused_mut)]
+            let mut capabilities = unsafe { GlesRenderer::supported_capabilities(&context)? };
+            // GL_DEBUG_OUTPUT_SYNCHRONOUS serializes GL calls on NVIDIA; skip it in release builds.
+            #[cfg(not(debug_assertions))]
+            capabilities.retain(|&cap| cap != Capability::Debug);
+            unsafe { GlesRenderer::with_capabilities(context, capabilities).map_err(Into::into) }
+        });
         let gpu_manager = GpuManager::new(api).context("error creating the GPU manager")?;
 
         let (primary_node, primary_render_node) = primary_node_from_config(&config.borrow())

@@ -44,6 +44,7 @@ pub struct BlurProgram(Rc<BlurProgramInner>);
 struct BlurProgramInner {
     down: BlurProgramInternal,
     up: BlurProgramInternal,
+    fbo: ffi::types::GLuint,
 }
 
 #[derive(Debug)]
@@ -80,13 +81,16 @@ impl BlurProgram {
                     .context("error compiling blur_down shader")?;
                 let up = compile_program(gl, include_str!("shaders/blur_up.frag"))
                     .context("error compiling blur_up shader")?;
-                Ok(Self(Rc::new(BlurProgramInner { down, up })))
+                let mut fbo = 0;
+                gl.GenFramebuffers(1, &mut fbo);
+                Ok(Self(Rc::new(BlurProgramInner { down, up, fbo })))
             })
             .context("error making GL context current")?
     }
 
     pub fn destroy(self, renderer: &mut GlesRenderer) -> Result<(), GlesError> {
         renderer.with_context(move |gl| unsafe {
+            gl.DeleteFramebuffers(1, &self.0.fbo);
             gl.DeleteProgram(self.0.down.program);
             gl.DeleteProgram(self.0.up.program);
         })
@@ -200,16 +204,12 @@ impl Blur {
         );
 
         renderer.with_profiled_context(gpu_span_location!("Blur::render"), |gl| unsafe {
-            while gl.GetError() != ffi::NO_ERROR {}
-
             gl.Disable(ffi::BLEND);
             gl.Disable(ffi::SCISSOR_TEST);
 
             gl.ActiveTexture(ffi::TEXTURE0);
 
-            let mut fbos = [0; 2];
-            gl.GenFramebuffers(fbos.len() as _, fbos.as_mut_ptr());
-            gl.BindFramebuffer(ffi::FRAMEBUFFER, fbos[0]);
+            gl.BindFramebuffer(ffi::FRAMEBUFFER, self.program.0.fbo);
 
             let program = &self.program.0.down;
             gl.UseProgram(program.program);
@@ -334,7 +334,6 @@ impl Blur {
             gl.DisableVertexAttribArray(program.attrib_vert as u32);
 
             gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
-            gl.DeleteFramebuffers(fbos.len() as _, fbos.as_ptr());
         })?;
 
         Ok(self.textures[0].clone())
