@@ -430,6 +430,26 @@ impl ColorRepresentation {
             && self.coefficients == ColorCoefficients::Identity
             && self.range == ColorRange::Full
     }
+
+    /// Whether the color shader has decoding work for this encoding.
+    ///
+    /// A YCbCr buffer arrives already converted to full-range RGB by the import (EGL YUV
+    /// hints), so only its alpha mode is left to the shader.
+    pub fn needs_shader(&self, yuv_buffer: bool) -> bool {
+        self.alpha_mode != AlphaMode::PremultipliedElectrical
+            || (!yuv_buffer && self.range == ColorRange::Limited)
+    }
+
+    /// Whether a KMS plane shows a buffer with this encoding as composition would.
+    ///
+    /// Planes blend premultiplied alpha. They apply the YCbCr matrix and range of a YCbCr
+    /// buffer themselves (`COLOR_ENCODING` / `COLOR_RANGE`), but have no range control for RGB.
+    pub fn scanout_compatible(&self, yuv_buffer: bool) -> bool {
+        self.alpha_mode == AlphaMode::PremultipliedElectrical
+            && (yuv_buffer
+                || (self.coefficients == ColorCoefficients::Identity
+                    && self.range == ColorRange::Full))
+    }
 }
 
 /// Combined committed color state attached to a `wl_surface`.
@@ -438,6 +458,8 @@ pub struct SurfaceColorState {
     pub image_description: Option<Arc<ImageDescription>>,
     pub render_intent: RenderIntent,
     pub representation: ColorRepresentation,
+    /// The current buffer is a YCbCr dmabuf (converted to RGB on import or by the plane).
+    pub yuv_buffer: bool,
 }
 
 impl SurfaceColorState {
@@ -448,7 +470,7 @@ impl SurfaceColorState {
     }
 
     pub fn needs_color_pipeline(&self) -> bool {
-        self.image_description.is_some() || !self.representation.is_default()
+        self.image_description.is_some() || self.representation.needs_shader(self.yuv_buffer)
     }
 }
 
@@ -804,7 +826,7 @@ impl OutputColorState {
         if !self.hdr_active && self.adjusts_sdr_saturation() {
             return false;
         }
-        if surface_color.is_some_and(|s| !s.representation.is_default()) {
+        if surface_color.is_some_and(|s| !s.representation.scanout_compatible(s.yuv_buffer)) {
             return false;
         }
         let Some(desc) = surface_color.and_then(|s| s.image_description.as_deref()) else {
@@ -884,6 +906,7 @@ impl SurfaceShaderColorParams {
         };
 
         let rep = surface.map(|s| s.representation).unwrap_or_default();
+        let yuv_buffer = surface.is_some_and(|s| s.yuv_buffer);
         let intent = surface.map(|s| s.render_intent).unwrap_or_default();
         let adapt_white = intent != RenderIntent::AbsoluteNoAdaptation;
 
@@ -974,7 +997,8 @@ impl SurfaceShaderColorParams {
             src_tf: src_tf.shader_id(),
             src_tf_power: src_tf.power_exponent(),
             alpha_mode: rep.alpha_mode.shader_id(),
-            limited_range: i32::from(rep.range == ColorRange::Limited),
+            // A YCbCr buffer was range-expanded by the import already.
+            limited_range: i32::from(rep.range == ColorRange::Limited && !yuv_buffer),
             gamut_matrix: gamut_mat.to_cols_array(),
             target_to_lms: target_to_lms.to_cols_array(),
             lms_to_target: lms_to_target.to_cols_array(),
@@ -1082,6 +1106,7 @@ mod tests {
             image_description: Some(mpv_desc),
             render_intent: RenderIntent::Perceptual,
             representation: ColorRepresentation::default(),
+            yuv_buffer: false,
         };
 
         let params = SurfaceShaderColorParams::compute(Some(&surface), &output);
@@ -1119,6 +1144,7 @@ mod tests {
             image_description: Some(movie_desc),
             render_intent: RenderIntent::Perceptual,
             representation: ColorRepresentation::default(),
+            yuv_buffer: false,
         };
 
         let params = SurfaceShaderColorParams::compute(Some(&surface), &output);
@@ -1165,6 +1191,7 @@ mod tests {
             image_description: Some(movie_desc),
             render_intent: RenderIntent::Perceptual,
             representation: ColorRepresentation::default(),
+            yuv_buffer: false,
         };
         let params = SurfaceShaderColorParams::compute(Some(&surface), &output);
         let flags = params.dst_params[3] as u32;
@@ -1192,6 +1219,7 @@ mod tests {
             image_description: Some(hdr_desc),
             render_intent: RenderIntent::Perceptual,
             representation: ColorRepresentation::default(),
+            yuv_buffer: false,
         };
 
         let params = SurfaceShaderColorParams::compute(Some(&surface), &output);
@@ -1239,6 +1267,7 @@ mod tests {
             image_description: Some(srgb_desc),
             render_intent: RenderIntent::Perceptual,
             representation: ColorRepresentation::default(),
+            yuv_buffer: false,
         };
 
         let params = SurfaceShaderColorParams::compute(Some(&surface), &output);
@@ -1305,5 +1334,56 @@ mod tests {
             let caps = caps.unwrap();
             eprintln!("EDID {name}: {caps:?}");
         }
+    }
+
+    #[test]
+    fn ycbcr_range_is_left_to_the_import_and_the_plane() {
+        let rep = ColorRepresentation {
+            coefficients: ColorCoefficients::Bt709,
+            range: ColorRange::Limited,
+            ..Default::default()
+        };
+
+        // RGB with limited range: the shader expands it, a plane cannot.
+        assert!(rep.needs_shader(false));
+        assert!(!rep.scanout_compatible(false));
+        // YCbCr: EGL import and the plane's COLOR_RANGE expand it.
+        assert!(!rep.needs_shader(true));
+        assert!(rep.scanout_compatible(true));
+
+        let output = OutputColorState::new_sdr(SdrEotf::Gamma22, 8);
+        let yuv = SurfaceColorState {
+            representation: rep,
+            yuv_buffer: true,
+            ..Default::default()
+        };
+        assert!(!yuv.needs_color_pipeline());
+        assert!(output.surface_allows_direct_scanout(Some(&yuv)));
+        assert_eq!(
+            SurfaceShaderColorParams::compute(Some(&yuv), &output).limited_range,
+            0
+        );
+
+        let rgb = SurfaceColorState {
+            yuv_buffer: false,
+            ..yuv.clone()
+        };
+        assert!(rgb.needs_color_pipeline());
+        assert!(!output.surface_allows_direct_scanout(Some(&rgb)));
+        assert_eq!(
+            SurfaceShaderColorParams::compute(Some(&rgb), &output).limited_range,
+            1
+        );
+
+        // Straight alpha needs the shader and cannot be blended by a plane, YCbCr or not.
+        let straight = SurfaceColorState {
+            representation: ColorRepresentation {
+                alpha_mode: AlphaMode::Straight,
+                ..rep
+            },
+            ..yuv
+        };
+        assert!(straight.needs_color_pipeline());
+        assert!(!output.surface_allows_direct_scanout(Some(&straight)));
     }
 }

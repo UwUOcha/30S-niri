@@ -2940,6 +2940,7 @@ mod tests {
                 dbus_interfaces_in_non_session_instances: false,
                 wait_for_frame_completion_before_queueing: false,
                 enable_overlay_planes: false,
+                disable_overlay_planes: false,
                 disable_cursor_plane: false,
                 disable_direct_scanout: false,
                 restrict_primary_scanout_to_matching_format: false,

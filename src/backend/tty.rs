@@ -81,7 +81,8 @@ use crate::color::{
 use crate::frame_clock::FrameClock;
 use crate::niri::{Niri, RedrawState, State};
 use crate::render_helpers::color_pipeline::{
-    activate_linear_color_pipeline, set_scanout_color_policy, LinearSceneBuffer,
+    activate_linear_color_pipeline, set_overlay_plane_policy, set_scanout_color_policy,
+    LinearSceneBuffer, OverlayPlanePolicy,
 };
 use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::renderer::AsGlesRenderer;
@@ -2079,7 +2080,21 @@ impl Tty {
         // gets accurate zero-copy direct-scanout eligibility for this output's wire color space.
         // Also activate the linear color pipeline while collecting elements so EffectBuffer (xray),
         // OffscreenBuffer, and resize snapshots render directly in linear FP16 matching the scene.
+        // Overlay planes take media surfaces by default (see OverlayPlanePolicy); the debug
+        // options switch to every surface or turn overlays off.
+        let overlay_policy = {
+            let debug = &self.config.borrow().debug;
+            if debug.disable_overlay_planes || debug.disable_direct_scanout {
+                None
+            } else if debug.enable_overlay_planes {
+                Some(OverlayPlanePolicy::AllSurfaces)
+            } else {
+                Some(OverlayPlanePolicy::Media)
+            }
+        };
+
         set_scanout_color_policy(renderer.as_gles_renderer(), Some(output_color.clone()));
+        set_overlay_plane_policy(renderer.as_gles_renderer(), overlay_policy);
         if use_linear_pipeline {
             activate_linear_color_pipeline(
                 renderer.as_gles_renderer(),
@@ -2098,6 +2113,7 @@ impl Tty {
             renderer.as_gles_renderer().clear_color_pipeline();
         }
         set_scanout_color_policy(renderer.as_gles_renderer(), None);
+        set_overlay_plane_policy(renderer.as_gles_renderer(), None);
 
         // Visualize the damage, if enabled.
         if niri.debug_draw_damage {
@@ -2105,8 +2121,6 @@ impl Tty {
             draw_damage(&mut output_state.debug_damage_tracker, &mut elements);
         }
 
-        // Overlay planes are disabled by default as they cause weird performance issues on my
-        // system.
         let (flags, presentation_mode) = {
             let debug = &self.config.borrow().debug;
 
@@ -2123,7 +2137,7 @@ impl Tty {
                 PresentationMode::VSync
             };
 
-            if debug.enable_overlay_planes {
+            if overlay_policy.is_some() {
                 flags.insert(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
             }
             if debug.disable_direct_scanout {
@@ -3606,8 +3620,8 @@ fn surface_dmabuf_feedback(
     );
 
     // Prefer the primary-plane-only formats, then primary-or-overlay-plane formats. This will
-    // increase the chance of scanning out a client even with our disabled-by-default overlay
-    // planes.
+    // increase the chance of scanning out a client even when its surface is not offered to overlay
+    // planes (only media surfaces are by default).
     let scanout = builder
         .clone()
         .add_preference_tranche(

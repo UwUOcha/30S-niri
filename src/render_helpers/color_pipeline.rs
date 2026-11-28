@@ -15,7 +15,10 @@ use smithay::backend::renderer::gles::{
 };
 use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::{Bind as _, Color32F, ContextId, Frame as _, Offscreen as _, Renderer as _};
+use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as ContentType;
 use smithay::utils::{Buffer, Physical, Rectangle, Size, Transform};
+use smithay::wayland::compositor::SurfaceData;
+use smithay::wayland::content_type::ContentTypeSurfaceCachedState;
 
 use super::renderer::{AsGlesFrame as _, NiriRenderer};
 use super::shaders::{mat3_uniform, Shaders};
@@ -47,6 +50,61 @@ pub fn with_scanout_color_policy<R>(
     let res = f(renderer);
     set_scanout_color_policy(renderer, None);
     res
+}
+
+/// Which surfaces the DRM compositor may move onto overlay planes.
+///
+/// Every overlay candidate costs atomic test commits each frame, which are slow on some drivers
+/// (notably NVIDIA), and moving ordinary windows on and off planes saves little. So by default
+/// only media surfaces are offered, like Windows' MPO does: those are the ones that update every
+/// frame and save a full-screen-sized composition pass, and YCbCr video is converted by the
+/// plane itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayPlanePolicy {
+    /// Video (YCbCr buffers, `wp_content_type` video) and games (`wp_content_type` game).
+    Media,
+    /// Any surface smithay can put on a plane.
+    AllSurfaces,
+}
+
+#[derive(Default)]
+struct OverlayPlanePolicySlot(RefCell<Option<OverlayPlanePolicy>>);
+
+/// Sets the overlay plane policy for the elements collected next on this renderer (`None` while
+/// not rendering for a DRM output: element kinds are then left alone).
+pub fn set_overlay_plane_policy(renderer: &mut GlesRenderer, policy: Option<OverlayPlanePolicy>) {
+    let slot = renderer
+        .egl_context()
+        .user_data()
+        .get_or_insert(OverlayPlanePolicySlot::default);
+    *slot.0.borrow_mut() = policy;
+}
+
+/// Whether a surface may be offered for overlay planes under the active policy.
+pub fn surface_allows_overlay_scanout(
+    renderer: &GlesRenderer,
+    states: &SurfaceData,
+    surface_color: &SurfaceColorState,
+) -> bool {
+    let policy = renderer
+        .egl_context()
+        .user_data()
+        .get::<OverlayPlanePolicySlot>()
+        .and_then(|slot| *slot.0.borrow());
+    match policy {
+        None | Some(OverlayPlanePolicy::AllSurfaces) => true,
+        Some(OverlayPlanePolicy::Media) => {
+            if surface_color.yuv_buffer {
+                return true;
+            }
+            let content_type = *states
+                .cached_state
+                .get::<ContentTypeSurfaceCachedState>()
+                .current()
+                .content_type();
+            matches!(content_type, ContentType::Video | ContentType::Game)
+        }
+    }
 }
 
 pub fn surface_allows_direct_scanout(

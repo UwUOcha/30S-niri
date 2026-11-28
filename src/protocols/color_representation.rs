@@ -1,4 +1,11 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+
+use smithay::backend::allocator::dmabuf::{
+    is_yuv_format, ChromaSiting, YuvColorSpace, YuvConversionHints, YuvRange,
+};
+use smithay::backend::allocator::Buffer as _;
+use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 
 use smithay::reexports::wayland_protocols::wp::color_representation::v1::server::{
     wp_color_representation_manager_v1::{self, WpColorRepresentationManagerV1},
@@ -10,6 +17,7 @@ use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum, Weak,
 };
 use smithay::wayland::compositor::{with_states, Cacheable, SurfaceData};
+use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::{Dispatch2, GlobalDispatch2};
 
 use crate::color::{
@@ -84,6 +92,93 @@ pub fn get_surface_color_state(states: &SurfaceData) -> SurfaceColorState {
         image_description: cm.image_description,
         render_intent: cm.render_intent,
         representation,
+        yuv_buffer: surface_has_yuv_buffer(states),
+    }
+}
+
+/// Whether the surface's current buffer is a YCbCr dmabuf, updated on every applied commit.
+#[derive(Default)]
+struct YuvBufferMarker(AtomicBool);
+
+fn surface_has_yuv_buffer(states: &SurfaceData) -> bool {
+    states
+        .data_map
+        .get::<YuvBufferMarker>()
+        .is_some_and(|marker| marker.0.load(Ordering::Relaxed))
+}
+
+/// EGL import hints realizing `rep` for a YCbCr buffer.
+///
+/// With identity coefficients (no color-representation, or a client that left them unset)
+/// nothing is hinted and the driver default applies, as it did before this protocol.
+pub fn yuv_conversion_hints(rep: &ColorRepresentation) -> YuvConversionHints {
+    let color_space = match rep.coefficients {
+        ColorCoefficients::Bt601 => YuvColorSpace::Bt601,
+        ColorCoefficients::Bt709 => YuvColorSpace::Bt709,
+        ColorCoefficients::Bt2020 => YuvColorSpace::Bt2020,
+        // Not advertised, so a client cannot set them; Identity means "no YCbCr matrix given".
+        _ => return YuvConversionHints::default(),
+    };
+
+    let range = match rep.range {
+        ColorRange::Full => YuvRange::Full,
+        ColorRange::Limited => YuvRange::Limited,
+    };
+
+    // ITU-T H.273 chroma sample location types. EGL only knows co-sited and midpoint, so the
+    // bottom-sited types 4 and 5 use the nearest of the two vertically.
+    use ChromaSiting::{Cosited, Midpoint};
+    let (horizontal, vertical) = match rep.chroma_location {
+        ChromaLocation::None => (None, None),
+        ChromaLocation::Type0 => (Some(Cosited), Some(Midpoint)),
+        ChromaLocation::Type1 => (Some(Midpoint), Some(Midpoint)),
+        ChromaLocation::Type2 => (Some(Cosited), Some(Cosited)),
+        ChromaLocation::Type3 => (Some(Midpoint), Some(Cosited)),
+        ChromaLocation::Type4 => (Some(Cosited), Some(Midpoint)),
+        ChromaLocation::Type5 => (Some(Midpoint), Some(Midpoint)),
+    };
+
+    YuvConversionHints {
+        color_space: Some(color_space),
+        range: Some(range),
+        chroma_siting_horizontal: horizontal,
+        chroma_siting_vertical: vertical,
+    }
+}
+
+/// Tags the surface's newly applied buffer with how to convert it from YCbCr.
+///
+/// Must run on every applied commit after the buffer moved into the renderer surface state,
+/// and before the buffer is imported.
+pub fn update_surface_yuv_state(states: &SurfaceData) {
+    let yuv_dmabuf = states
+        .data_map
+        .get::<RendererSurfaceStateUserData>()
+        .and_then(|data| {
+            let data = data.lock().unwrap();
+            let dmabuf = get_dmabuf(data.buffer()?).ok()?.clone();
+            is_yuv_format(dmabuf.format().code).then_some(dmabuf)
+        });
+
+    let marker = states
+        .data_map
+        .get_or_insert_threadsafe(YuvBufferMarker::default);
+    marker.0.store(yuv_dmabuf.is_some(), Ordering::Relaxed);
+
+    if let Some(dmabuf) = yuv_dmabuf {
+        let representation = if states
+            .cached_state
+            .has::<ColorRepresentationSurfaceCachedState>()
+        {
+            states
+                .cached_state
+                .get::<ColorRepresentationSurfaceCachedState>()
+                .current()
+                .representation
+        } else {
+            ColorRepresentation::default()
+        };
+        dmabuf.set_yuv_conversion_hints(yuv_conversion_hints(&representation));
     }
 }
 
@@ -104,14 +199,21 @@ where
         mgr.supported_alpha_mode(wp_color_representation_surface_v1::AlphaMode::PremultipliedOptical);
         mgr.supported_alpha_mode(wp_color_representation_surface_v1::AlphaMode::Straight);
 
-        mgr.supported_coefficients_and_ranges(
+        // Identity is the RGB case and is applied in the color shader. The YCbCr matrices are
+        // applied by the driver when a YCbCr dmabuf is imported (EGL YUV hints).
+        for coefficients in [
             wp_color_representation_surface_v1::Coefficients::Identity,
-            wp_color_representation_surface_v1::Range::Full,
-        );
-        mgr.supported_coefficients_and_ranges(
-            wp_color_representation_surface_v1::Coefficients::Identity,
-            wp_color_representation_surface_v1::Range::Limited,
-        );
+            wp_color_representation_surface_v1::Coefficients::Bt601,
+            wp_color_representation_surface_v1::Coefficients::Bt709,
+            wp_color_representation_surface_v1::Coefficients::Bt2020,
+        ] {
+            for range in [
+                wp_color_representation_surface_v1::Range::Full,
+                wp_color_representation_surface_v1::Range::Limited,
+            ] {
+                mgr.supported_coefficients_and_ranges(coefficients, range);
+            }
+        }
 
         mgr.done();
     }
@@ -250,6 +352,15 @@ where
                     WEnum::Value(wp_color_representation_surface_v1::Coefficients::Identity) => {
                         ColorCoefficients::Identity
                     }
+                    WEnum::Value(wp_color_representation_surface_v1::Coefficients::Bt601) => {
+                        ColorCoefficients::Bt601
+                    }
+                    WEnum::Value(wp_color_representation_surface_v1::Coefficients::Bt709) => {
+                        ColorCoefficients::Bt709
+                    }
+                    WEnum::Value(wp_color_representation_surface_v1::Coefficients::Bt2020) => {
+                        ColorCoefficients::Bt2020
+                    }
                     _ => {
                         resource.post_error(
                             wp_color_representation_surface_v1::Error::Coefficients,
@@ -351,5 +462,42 @@ where
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ycbcr_hints_follow_the_representation() {
+        assert_eq!(
+            yuv_conversion_hints(&ColorRepresentation::default()),
+            YuvConversionHints::default(),
+            "no representation keeps the driver default"
+        );
+
+        let hints = yuv_conversion_hints(&ColorRepresentation {
+            coefficients: ColorCoefficients::Bt2020,
+            range: ColorRange::Full,
+            chroma_location: ChromaLocation::Type2,
+            ..Default::default()
+        });
+        assert_eq!(hints.color_space, Some(YuvColorSpace::Bt2020));
+        assert_eq!(hints.range, Some(YuvRange::Full));
+        assert_eq!(hints.chroma_siting_horizontal, Some(ChromaSiting::Cosited));
+        assert_eq!(hints.chroma_siting_vertical, Some(ChromaSiting::Cosited));
+
+        // H.273 type 0 (MPEG-2/H.264 default): left co-sited, vertically centered.
+        let hints = yuv_conversion_hints(&ColorRepresentation {
+            coefficients: ColorCoefficients::Bt709,
+            range: ColorRange::Limited,
+            chroma_location: ChromaLocation::Type0,
+            ..Default::default()
+        });
+        assert_eq!(hints.color_space, Some(YuvColorSpace::Bt709));
+        assert_eq!(hints.range, Some(YuvRange::Limited));
+        assert_eq!(hints.chroma_siting_horizontal, Some(ChromaSiting::Cosited));
+        assert_eq!(hints.chroma_siting_vertical, Some(ChromaSiting::Midpoint));
     }
 }

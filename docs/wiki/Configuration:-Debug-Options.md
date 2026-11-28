@@ -14,6 +14,7 @@ debug {
     preview-render "screencast"
     // preview-render "screen-capture"
     enable-overlay-planes
+    disable-overlay-planes
     disable-cursor-plane
     disable-direct-scanout
     restrict-primary-scanout-to-matching-format
@@ -60,14 +61,26 @@ debug {
 
 ### `enable-overlay-planes`
 
-Enable direct scanout into overlay planes.
-May cause frame drops during some animations on some hardware (which is why it is not the default).
+Offer every surface for direct scanout into overlay planes, not only media surfaces.
+
+By default, overlay planes are used for video (YCbCr buffers, and surfaces marked as video through `wp-content-type-v1`) and games (marked through `wp-content-type-v1`), the content that updates every frame and gains the most from skipping composition.
+Offering every surface makes the compositor test more plane configurations each frame, which may cause frame drops during some animations on some hardware.
 
 Direct scanout into the primary plane is always enabled.
 
 ```kdl
 debug {
     enable-overlay-planes
+}
+```
+
+### `disable-overlay-planes`
+
+Never use overlay planes, composite media surfaces instead.
+
+```kdl
+debug {
+    disable-overlay-planes
 }
 ```
 

@@ -9,7 +9,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Physical, Point, Scale};
 use smithay::wayland::compositor::{with_surface_tree_downward, TraversalAction};
 
-use super::color_pipeline::surface_allows_direct_scanout;
+use super::color_pipeline::{surface_allows_direct_scanout, surface_allows_overlay_scanout};
 use super::renderer::AsGlesRenderer;
 use super::texture::TextureBuffer;
 use super::BakedBuffer;
@@ -136,11 +136,25 @@ pub fn push_elements_from_surface_tree<R>(
                 };
 
                 if has_view {
+                    let color_state = get_surface_color_state(states);
+
+                    // Smithay offers only scanout candidates to overlay planes; the primary plane
+                    // ignores the kind, so demoting keeps fullscreen direct scanout working.
+                    let mut kind = kind;
+                    if kind == Kind::ScanoutCandidate
+                        && !surface_allows_overlay_scanout(
+                            renderer.as_gles_renderer(),
+                            states,
+                            &color_state,
+                        )
+                    {
+                        kind = Kind::Unspecified;
+                    }
+
                     match WaylandSurfaceRenderElement::from_surface(
                         renderer, surface, states, location, alpha, kind,
                     ) {
                         Ok(Some(mut elem)) => {
-                            let color_state = get_surface_color_state(states);
                             let allow_scanout = surface_allows_direct_scanout(
                                 renderer.as_gles_renderer(),
                                 Some(&color_state),

@@ -1,0 +1,622 @@
+From 7f3e53a3076fe8152fcaa19b3d3f768c7670913c Mon Sep 17 00:00:00 2001
+From: Mikhail <ochalitva@gmail.com>
+Date: Sat, 28 Nov 2026 18:44:55 +0300
+Subject: [PATCH] yuv & mpo: YCbCr conversion hints for dmabuf import and KMS
+ planes, no underlays on 2-bit alpha
+
+- dmabuf: YuvConversionHints (matrix, range, chroma siting) settable on a
+  Dmabuf by the compositor, and is_yuv_format().
+- egl: pass the hints to EGL_EXT_image_dma_buf_import (YUV_COLOR_SPACE,
+  SAMPLE_RANGE, chroma siting); retry without them if the driver rejects them.
+- gles: key the dmabuf texture cache by the hints, so changed hints re-import.
+- drm: look up the planes' COLOR_ENCODING / COLOR_RANGE enum values and
+  program both for every YCbCr framebuffer (they persist on the plane); a plane
+  lacking the needed value fails the test commit so the buffer is composited.
+- drm compositor: treat 10-bit primary formats (2-bit alpha) as alpha-less for
+  underlays, so translucent content above an underlay does not band.
+
+---
+ src/backend/allocator/dmabuf.rs   | 112 ++++++++++++++++++++++++++++++
+ src/backend/drm/compositor/mod.rs |  30 +++++++-
+ src/backend/drm/device/atomic.rs  |  56 +++++++++++++++
+ src/backend/drm/surface/atomic.rs |  57 +++++++++++++++
+ src/backend/drm/surface/gbm.rs    |   2 +
+ src/backend/drm/surface/mod.rs    |   4 ++
+ src/backend/egl/display.rs        |  57 ++++++++++++++-
+ src/backend/renderer/gles/mod.rs  |  15 ++--
+ 8 files changed, 326 insertions(+), 7 deletions(-)
+
+diff --git a/src/backend/allocator/dmabuf.rs b/src/backend/allocator/dmabuf.rs
+index 541bb5d7..a032ad19 100644
+--- a/src/backend/allocator/dmabuf.rs
++++ b/src/backend/allocator/dmabuf.rs
+@@ -50,6 +50,101 @@ pub(crate) struct DmabufInternal {
+     /// This is inferred from client apis, however there is no kernel api or guarantee this is correct
+     #[cfg(feature = "backend_drm")]
+     node: Mutex<Option<DrmNode>>,
++    /// How a YCbCr buffer is to be converted to RGB on import
++    yuv_hints: std::sync::Mutex<YuvConversionHints>,
++}
++
++/// YCbCr matrix coefficients of a buffer (ITU-T H.273 `MatrixCoefficients`)
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub enum YuvColorSpace {
++    /// ITU-R BT.601
++    Bt601,
++    /// ITU-R BT.709
++    Bt709,
++    /// ITU-R BT.2020 non-constant luminance
++    Bt2020,
++}
++
++/// Quantization range of a YCbCr buffer
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub enum YuvRange {
++    /// Full range: Y and CbCr span the whole code range
++    Full,
++    /// Limited ("narrow", "TV") range: Y in 16..=235, CbCr in 16..=240 (8 bit)
++    Limited,
++}
++
++/// Position of subsampled chroma samples relative to luma samples along one axis
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub enum ChromaSiting {
++    /// Co-sited with the first luma sample
++    Cosited,
++    /// Midway between two luma samples
++    Midpoint,
++}
++
++/// Whether `format` stores YCbCr rather than RGB samples
++pub const fn is_yuv_format(format: Fourcc) -> bool {
++    use Fourcc::*;
++    matches!(
++        format,
++        Ayuv | Nv12
++            | Nv15
++            | Nv16
++            | Nv21
++            | Nv24
++            | Nv42
++            | Nv61
++            | P010
++            | P012
++            | P016
++            | P210
++            | Q410
++            | Uyvy
++            | Vuy101010
++            | Vuy888
++            | Vyuy
++            | Xvyu12_16161616
++            | Xvyu16161616
++            | Xvyu2101010
++            | Xyuv8888
++            | Y210
++            | Y212
++            | Y216
++            | Y410
++            | Y412
++            | Y416
++            | Yuv410
++            | Yuv411
++            | Yuv420
++            | Yuv420_10bit
++            | Yuv420_8bit
++            | Yuv422
++            | Yuv444
++            | Yuyv
++            | Yvu410
++            | Yvu411
++            | Yvu420
++            | Yvu422
++            | Yvu444
++            | Yvyu
++    )
++}
++
++/// Parameters for converting a YCbCr dmabuf to RGB when it is imported.
++///
++/// Every `None` field leaves the importer's default in place (for EGL usually BT.601, limited
++/// range). The hints have no effect on RGB formats.
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
++pub struct YuvConversionHints {
++    /// Matrix coefficients
++    pub color_space: Option<YuvColorSpace>,
++    /// Quantization range
++    pub range: Option<YuvRange>,
++    /// Horizontal chroma siting
++    pub chroma_siting_horizontal: Option<ChromaSiting>,
++    /// Vertical chroma siting
++    pub chroma_siting_vertical: Option<ChromaSiting>,
+ }
+ 
+ #[derive(Debug)]
+@@ -201,10 +296,27 @@ impl Dmabuf {
+                 flags,
+                 #[cfg(feature = "backend_drm")]
+                 node: Mutex::new(None),
++                yuv_hints: std::sync::Mutex::new(YuvConversionHints::default()),
+             },
+         }
+     }
+ 
++    /// Sets how this buffer is converted from YCbCr to RGB on import.
++    ///
++    /// Renderers that already imported the buffer with different hints import it again.
++    /// Returns whether the hints changed.
++    pub fn set_yuv_conversion_hints(&self, hints: YuvConversionHints) -> bool {
++        let mut current = self.0.yuv_hints.lock().unwrap();
++        let changed = *current != hints;
++        *current = hints;
++        changed
++    }
++
++    /// How this buffer is converted from YCbCr to RGB on import
++    pub fn yuv_conversion_hints(&self) -> YuvConversionHints {
++        *self.0.yuv_hints.lock().unwrap()
++    }
++
+     /// The amount of planes this Dmabuf has
+     pub fn num_planes(&self) -> usize {
+         self.0.planes.len()
+diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
+index 4fb7eb18..e9b03f85 100644
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -154,7 +154,7 @@ use crate::{
+         SwapBuffersError,
+         allocator::{
+             Allocator, Buffer, Slot, Swapchain,
+-            dmabuf::{AsDmabuf, Dmabuf},
++            dmabuf::{AsDmabuf, Dmabuf, YuvConversionHints, is_yuv_format},
+             format::{get_opaque, has_alpha},
+             gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice},
+         },
+@@ -234,6 +234,16 @@ impl<B: Buffer> Clone for ScanoutBuffer<B> {
+ }
+ 
+ impl<B: Buffer> ScanoutBuffer<B> {
++    /// YCbCr conversion hints of a client dmabuf; swapchain and cursor buffers are RGB.
++    fn yuv_conversion_hints(&self) -> YuvConversionHints {
++        match self {
++            Self::Wayland(buffer) => crate::wayland::dmabuf::get_dmabuf(buffer)
++                .map(|dmabuf| dmabuf.yuv_conversion_hints())
++                .unwrap_or_default(),
++            Self::Swapchain(_) | Self::Cursor(_) => YuvConversionHints::default(),
++        }
++    }
++
+     fn acquire_point(
+         &self,
+         signaled_fence: Option<&Arc<OwnedFd>>,
+@@ -876,6 +886,8 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+                     transform: config.properties.transform,
+                     damage_clips: config.damage_clips.as_ref().map(|d| d.blob()),
+                     fb: *config.buffer.as_ref(),
++                    yuv: is_yuv_format(config.properties.format.code)
++                        .then(|| config.buffer.buffer.yuv_conversion_hints()),
+                     // For async page flips, omit already-signaled IN_FENCE_FD (e.g.
+                     // direct-scanout explicit sync whose acquire point already signaled)
+                     // because DRM/nvidia-drm can reject PAGE_FLIP_ASYNC when IN_FENCE_FD >= 0.
+@@ -4186,9 +4198,23 @@ where
+             other_geometry.overlaps(element_config.geometry)
+         });
+ 
++        // Underlays show through holes punched into the primary plane, and everything drawn
++        // above them blends through the primary plane's alpha. A 2-bit alpha channel (10-bit
++        // formats) would turn anti-aliased edges, shadows and translucent UI over an underlay
++        // into four visible steps, so such a primary plane is treated as having no alpha.
+         let primary_plane_has_alpha = frame_state
+             .plane_buffer(self.surface.plane())
+-            .map(|state| has_alpha(state.format().code))
++            .map(|state| {
++                let code = state.format().code;
++                has_alpha(code)
++                    && !matches!(
++                        code,
++                        crate::backend::allocator::Fourcc::Argb2101010
++                            | crate::backend::allocator::Fourcc::Abgr2101010
++                            | crate::backend::allocator::Fourcc::Rgba1010102
++                            | crate::backend::allocator::Fourcc::Bgra1010102
++                    )
++            })
+             .unwrap_or(false);
+ 
+         let previous_frame_state = self
+diff --git a/src/backend/drm/device/atomic.rs b/src/backend/drm/device/atomic.rs
+index b0ddf1d4..f127f67a 100644
+--- a/src/backend/drm/device/atomic.rs
++++ b/src/backend/drm/device/atomic.rs
+@@ -28,6 +28,23 @@ pub struct PropMapping {
+     pub connectors: HashMap<connector::Handle, HashMap<String, property::Handle>>,
+     pub crtcs: HashMap<crtc::Handle, HashMap<String, property::Handle>>,
+     pub planes: HashMap<plane::Handle, HashMap<String, property::Handle>>,
++    /// Raw values of the planes' `COLOR_ENCODING` / `COLOR_RANGE` enums, for planes having them
++    pub plane_yuv: HashMap<plane::Handle, PlaneYuvEnums>,
++}
++
++/// Raw enum values a plane accepts for its YCbCr `COLOR_ENCODING` and `COLOR_RANGE` properties
++#[derive(Clone, Debug, Default)]
++pub struct PlaneYuvEnums {
++    /// `COLOR_ENCODING` = "ITU-R BT.601 YCbCr"
++    pub bt601: Option<u64>,
++    /// `COLOR_ENCODING` = "ITU-R BT.709 YCbCr"
++    pub bt709: Option<u64>,
++    /// `COLOR_ENCODING` = "ITU-R BT.2020 YCbCr"
++    pub bt2020: Option<u64>,
++    /// `COLOR_RANGE` = "YCbCr limited range"
++    pub limited: Option<u64>,
++    /// `COLOR_RANGE` = "YCbCr full range"
++    pub full: Option<u64>,
+ }
+ 
+ impl PropMapping {
+@@ -134,6 +151,8 @@ impl AtomicDrmDevice {
+         map_props(&dev.fd, res_handles.connectors(), &mut mapping.connectors)?;
+         map_props(&dev.fd, res_handles.crtcs(), &mut mapping.crtcs)?;
+         map_props(&dev.fd, &planes, &mut mapping.planes)?;
++        let plane_yuv = map_plane_yuv_enums(&dev.fd, &mapping.planes);
++        mapping.plane_yuv = plane_yuv;
+ 
+         dev.old_state = old_state;
+         trace!("Mapping: {:#?}", mapping);
+@@ -305,6 +324,43 @@ where
+         })
+ }
+ 
++/// Looks up the raw values of the YCbCr `COLOR_ENCODING` / `COLOR_RANGE` plane enums.
++fn map_plane_yuv_enums<D: ControlDevice>(
++    fd: &D,
++    planes: &HashMap<plane::Handle, HashMap<String, property::Handle>>,
++) -> HashMap<plane::Handle, PlaneYuvEnums> {
++    let enum_value = |prop: Option<&property::Handle>, name: &str| -> Option<u64> {
++        let info = fd.get_property(*prop?).ok()?;
++        let property::ValueType::Enum(values) = info.value_type() else {
++            return None;
++        };
++        let (_, values) = values.values();
++        values
++            .iter()
++            .find(|value| value.name().to_bytes() == name.as_bytes())
++            .map(|value| value.value())
++    };
++
++    planes
++        .iter()
++        .filter_map(|(plane, props)| {
++            let encoding = props.get("COLOR_ENCODING");
++            let range = props.get("COLOR_RANGE");
++            if encoding.is_none() && range.is_none() {
++                return None;
++            }
++            let enums = PlaneYuvEnums {
++                bt601: enum_value(encoding, "ITU-R BT.601 YCbCr"),
++                bt709: enum_value(encoding, "ITU-R BT.709 YCbCr"),
++                bt2020: enum_value(encoding, "ITU-R BT.2020 YCbCr"),
++                limited: enum_value(range, "YCbCr limited range"),
++                full: enum_value(range, "YCbCr full range"),
++            };
++            Some((*plane, enums))
++        })
++        .collect()
++}
++
+ /// Create a mapping of property names and handles for given handles of a given drm resource type.
+ /// You may use this to easily lookup properties by name instead of going through this procedure manually.
+ pub(in crate::backend::drm) fn map_props<D, T>(
+diff --git a/src/backend/drm/surface/atomic.rs b/src/backend/drm/surface/atomic.rs
+index be43b3ab..c541913e 100644
+--- a/src/backend/drm/surface/atomic.rs
++++ b/src/backend/drm/surface/atomic.rs
+@@ -20,6 +20,7 @@ use crate::backend::drm::error::AccessError;
+ use crate::utils::{Coordinate, Rectangle, Transform};
+ use crate::{
+     backend::{
++        allocator::dmabuf::{YuvColorSpace, YuvConversionHints, YuvRange},
+         allocator::format::{get_bpp, get_depth},
+         drm::{
+             DrmDeviceFd,
+@@ -385,6 +386,7 @@ impl AtomicDrmSurface {
+                     damage_clips: None,
+                     fb: test_buffer.fb,
+                     fence: None,
++                    yuv: None,
+                 }),
+             };
+ 
+@@ -446,6 +448,7 @@ impl AtomicDrmSurface {
+                 damage_clips: None,
+                 fb: test_buffer.fb,
+                 fence: None,
++                yuv: None,
+             }),
+         };
+ 
+@@ -508,6 +511,7 @@ impl AtomicDrmSurface {
+                 damage_clips: None,
+                 fb: test_buffer.fb,
+                 fence: None,
++                yuv: None,
+             }),
+         };
+         let req = AtomicRequest::build_request(
+@@ -564,6 +568,7 @@ impl AtomicDrmSurface {
+                 damage_clips: None,
+                 fb: test_buffer.fb,
+                 fence: None,
++                yuv: None,
+             }),
+         };
+         let req = AtomicRequest::build_request(
+@@ -688,6 +693,7 @@ impl AtomicDrmSurface {
+                 damage_clips: None,
+                 fb: test_buffer.fb,
+                 fence: None,
++                yuv: None,
+             }),
+         };
+ 
+@@ -783,6 +789,7 @@ impl AtomicDrmSurface {
+                 damage_clips: None,
+                 fb: test_buffer.fb,
+                 fence: None,
++                yuv: None,
+             }),
+         };
+ 
+@@ -1336,6 +1343,38 @@ impl From<Transform> for DrmRotation {
+     }
+ }
+ 
++/// Raw `COLOR_ENCODING` and `COLOR_RANGE` values realizing `hints` on `plane`.
++///
++/// Both are always programmed for a YCbCr framebuffer: they persist on the plane, so leaving one
++/// out would inherit whatever the previous buffer used. Unset hints mean BT.601 limited range,
++/// the same default EGL import uses. A plane lacking the property or the value cannot show the
++/// buffer correctly, so the error rejects the plane and the buffer gets composited instead.
++fn plane_yuv_values(
++    mapping: &PropMapping,
++    plane: plane::Handle,
++    hints: YuvConversionHints,
++) -> Result<(u64, u64), Error> {
++    let enums = mapping.plane_yuv.get(&plane);
++    let encoding = match hints.color_space.unwrap_or(YuvColorSpace::Bt601) {
++        YuvColorSpace::Bt601 => enums.and_then(|e| e.bt601),
++        YuvColorSpace::Bt709 => enums.and_then(|e| e.bt709),
++        YuvColorSpace::Bt2020 => enums.and_then(|e| e.bt2020),
++    };
++    let range = match hints.range.unwrap_or(YuvRange::Limited) {
++        YuvRange::Limited => enums.and_then(|e| e.limited),
++        YuvRange::Full => enums.and_then(|e| e.full),
++    };
++    let encoding = encoding.ok_or(Error::UnknownProperty {
++        handle: plane.into(),
++        name: "COLOR_ENCODING",
++    })?;
++    let range = range.ok_or(Error::UnknownProperty {
++        handle: plane.into(),
++        name: "COLOR_RANGE",
++    })?;
++    Ok((encoding, range))
++}
++
+ #[cfg(debug_assertions)]
+ struct AtomicRequest<'a> {
+     mapping: &'a PropMapping,
+@@ -1525,6 +1564,11 @@ impl<'a> AtomicRequest<'a> {
+                     name: "alpha",
+                 });
+             }
++            if let Some(hints) = config.yuv {
++                let (encoding, range) = plane_yuv_values(self.mapping, handle, hints)?;
++                plane_props.insert("COLOR_ENCODING", property::Value::Unknown(encoding));
++                plane_props.insert("COLOR_RANGE", property::Value::Unknown(range));
++            }
+             if self.mapping.plane_prop_handle(handle, "FB_DAMAGE_CLIPS").is_ok() {
+                 if let Some(damage) = config.damage_clips.as_ref() {
+                     plane_props.insert("FB_DAMAGE_CLIPS", *damage);
+@@ -1804,6 +1848,19 @@ impl<'a> AtomicRequest<'a> {
+                     name: "rotation",
+                 });
+             }
++            if let Some(hints) = config.yuv {
++                let (encoding, range) = plane_yuv_values(self.mapping, handle, hints)?;
++                self.request.add_property(
++                    handle,
++                    self.mapping.plane_prop_handle(handle, "COLOR_ENCODING")?,
++                    property::Value::Unknown(encoding),
++                );
++                self.request.add_property(
++                    handle,
++                    self.mapping.plane_prop_handle(handle, "COLOR_RANGE")?,
++                    property::Value::Unknown(range),
++                );
++            }
+             if let Ok(prop) = self.mapping.plane_prop_handle(handle, "alpha") {
+                 self.request.add_property(
+                     handle,
+diff --git a/src/backend/drm/surface/gbm.rs b/src/backend/drm/surface/gbm.rs
+index bdc29634..b9716e1e 100644
+--- a/src/backend/drm/surface/gbm.rs
++++ b/src/backend/drm/surface/gbm.rs
+@@ -227,6 +227,7 @@ where
+                 damage_clips: None,
+                 fb: *handle.as_ref(),
+                 fence: None,
++                yuv: None,
+             }),
+         };
+ 
+@@ -396,6 +397,7 @@ where
+                 damage_clips: damage_clips.as_ref().map(|d| d.blob()),
+                 fb: *handle.as_ref(),
+                 fence: fence.as_ref().map(|fence| fence.as_fd()),
++                yuv: None,
+             }),
+         };
+ 
+diff --git a/src/backend/drm/surface/mod.rs b/src/backend/drm/surface/mod.rs
+index 8c71ed53..1658ee8f 100644
+--- a/src/backend/drm/surface/mod.rs
++++ b/src/backend/drm/surface/mod.rs
+@@ -16,6 +16,7 @@ use super::{
+     DrmDeviceFd, PlaneClaim, PlaneInfo, PlaneType, Planes, device::PlaneClaimStorage, error::Error,
+     plane_type,
+ };
++use crate::backend::allocator::dmabuf::YuvConversionHints;
+ use crate::utils::DevPath;
+ use crate::utils::{Buffer, Physical, Point, Rectangle, Transform};
+ #[allow(unused_imports)]
+@@ -159,6 +160,9 @@ pub struct PlaneConfig<'a> {
+     pub fb: framebuffer::Handle,
+     /// Optional fence
+     pub fence: Option<BorrowedFd<'a>>,
++    /// YCbCr→RGB conversion for a YCbCr framebuffer (`None` for RGB framebuffers),
++    /// programmed through the plane's `COLOR_ENCODING` / `COLOR_RANGE` properties
++    pub yuv: Option<YuvConversionHints>,
+ }
+ 
+ /// VRR support state
+diff --git a/src/backend/egl/display.rs b/src/backend/egl/display.rs
+index 0b0ce91f..a1f8ef1d 100644
+--- a/src/backend/egl/display.rs
++++ b/src/backend/egl/display.rs
+@@ -24,7 +24,10 @@ use crate::backend::egl::EGLDevice;
+ use crate::backend::egl::{BufferAccessError, EGLBuffer, Format};
+ use crate::{
+     backend::{
+-        allocator::{Buffer as _, Format as DrmFormat, Fourcc, Modifier, dmabuf::Dmabuf},
++        allocator::{
++            Buffer as _, Format as DrmFormat, Fourcc, Modifier,
++            dmabuf::{ChromaSiting, Dmabuf, YuvColorSpace, YuvRange},
++        },
+         egl::{
+             EGLError, Error,
+             context::{GlAttributes, PixelFormatRequirements},
+@@ -744,6 +747,19 @@ impl EGLDisplay {
+     #[instrument(level = "trace", skip(self), parent = &self.span, err)]
+     #[profiling::function]
+     pub fn create_image_from_dmabuf(&self, dmabuf: &Dmabuf) -> Result<EGLImage, Error> {
++        let hinted = dmabuf.yuv_conversion_hints() != Default::default();
++        match self.create_image_from_dmabuf_inner(dmabuf, hinted) {
++            // The YCbCr hints are part of EGL_EXT_image_dma_buf_import, but an image with the
++            // driver's default conversion is still better than no image at all.
++            Err(Error::EGLImageCreationFailed) if hinted => {
++                warn!("EGL rejected the YCbCr conversion hints of {dmabuf:?}, importing without them");
++                self.create_image_from_dmabuf_inner(dmabuf, false)
++            }
++            res => res,
++        }
++    }
++
++    fn create_image_from_dmabuf_inner(&self, dmabuf: &Dmabuf, with_hints: bool) -> Result<EGLImage, Error> {
+         if !self.extensions.has_image_base && !self.extensions.has_import_dmabuf {
+             return Err(Error::EglExtensionNotSupported(&[
+                 "EGL_KHR_image_base",
+@@ -824,6 +840,45 @@ impl EGLDisplay {
+             }
+         }
+ 
++        // YCbCr conversion hints from EGL_EXT_image_dma_buf_import. They are ignored for RGB
++        // formats, so they are only passed when the compositor set them.
++        let hints = if with_hints {
++            dmabuf.yuv_conversion_hints()
++        } else {
++            Default::default()
++        };
++        if let Some(color_space) = hints.color_space {
++            let value = match color_space {
++                YuvColorSpace::Bt601 => ffi::egl::ITU_REC601_EXT,
++                YuvColorSpace::Bt709 => ffi::egl::ITU_REC709_EXT,
++                YuvColorSpace::Bt2020 => ffi::egl::ITU_REC2020_EXT,
++            };
++            out.extend([ffi::egl::YUV_COLOR_SPACE_HINT_EXT as i32, value as i32]);
++        }
++        if let Some(range) = hints.range {
++            let value = match range {
++                YuvRange::Full => ffi::egl::YUV_FULL_RANGE_EXT,
++                YuvRange::Limited => ffi::egl::YUV_NARROW_RANGE_EXT,
++            };
++            out.extend([ffi::egl::SAMPLE_RANGE_HINT_EXT as i32, value as i32]);
++        }
++        let siting = |siting: ChromaSiting| match siting {
++            ChromaSiting::Cosited => ffi::egl::YUV_CHROMA_SITING_0_EXT,
++            ChromaSiting::Midpoint => ffi::egl::YUV_CHROMA_SITING_0_5_EXT,
++        };
++        if let Some(h) = hints.chroma_siting_horizontal {
++            out.extend([
++                ffi::egl::YUV_CHROMA_HORIZONTAL_SITING_HINT_EXT as i32,
++                siting(h) as i32,
++            ]);
++        }
++        if let Some(v) = hints.chroma_siting_vertical {
++            out.extend([
++                ffi::egl::YUV_CHROMA_VERTICAL_SITING_HINT_EXT as i32,
++                siting(v) as i32,
++            ]);
++        }
++
+         out.push(ffi::egl::NONE as i32);
+ 
+         unsafe {
+diff --git a/src/backend/renderer/gles/mod.rs b/src/backend/renderer/gles/mod.rs
+index 3a1290fb..24892a87 100644
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -50,7 +50,7 @@ use crate::{
+     backend::{
+         allocator::{
+             Buffer, Format, Fourcc,
+-            dmabuf::{Dmabuf, WeakDmabuf},
++            dmabuf::{Dmabuf, WeakDmabuf, YuvConversionHints},
+             format::{FormatSet, get_bpp, get_opaque, has_alpha},
+         },
+         egl::{
+@@ -423,7 +423,8 @@ pub struct GlesRenderer {
+ 
+     // caches
+     buffers: Vec<GlesBuffer>,
+-    dmabuf_cache: HashMap<WeakDmabuf, GlesTexture>,
++    /// Imported dmabufs, with the YCbCr conversion hints their EGL image was created with
++    dmabuf_cache: HashMap<WeakDmabuf, (GlesTexture, YuvConversionHints)>,
+     vbos: [ffi::types::GLuint; 2],
+     vertices: Vec<f32>,
+     non_opaque_damage: Vec<Rectangle<i32, Physical>>,
+@@ -1392,6 +1393,7 @@ impl ImportDma for GlesRenderer {
+             return Err(GlesError::GLExtensionNotSupported(&["GL_OES_EGL_image"]));
+         }
+ 
++        let hints = buffer.yuv_conversion_hints();
+         self.existing_dmabuf_texture(buffer)?.map(Ok).unwrap_or_else(|| {
+             let is_external = !self.egl.dmabuf_render_formats().contains(&buffer.format());
+             let image = self
+@@ -1425,7 +1427,7 @@ impl ImportDma for GlesRenderer {
+                 egl_images: Some(vec![image]),
+                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
+             }));
+-            self.dmabuf_cache.insert(buffer.weak(), texture.clone());
++            self.dmabuf_cache.insert(buffer.weak(), (texture.clone(), hints));
+             Ok(texture)
+         })
+     }
+@@ -1445,10 +1447,15 @@ impl ImportDmaWl for GlesRenderer {}
+ impl GlesRenderer {
+     #[profiling::function]
+     fn existing_dmabuf_texture(&self, buffer: &Dmabuf) -> Result<Option<GlesTexture>, GlesError> {
+-        let Some(texture) = self.dmabuf_cache.get(&buffer.weak()) else {
++        let Some((texture, hints)) = self.dmabuf_cache.get(&buffer.weak()) else {
+             return Ok(None);
+         };
+ 
++        // The YCbCr conversion is baked into the EGL image, so new hints need a new image.
++        if *hints != buffer.yuv_conversion_hints() {
++            return Ok(None);
++        }
++
+         trace!("Re-using texture {:?} for {:?}", texture.0.texture, buffer);
+         if let Some(egl_images) = texture.0.egl_images.as_ref() {
+             if egl_images[0] == ffi_egl::NO_IMAGE_KHR {
+-- 
+2.56.1
+

@@ -8,6 +8,7 @@ mod test_input_backend;
 mod animations;
 mod binds;
 mod color_management;
+mod commit_timing;
 mod floating;
 mod fullscreen;
 mod layer_shell;

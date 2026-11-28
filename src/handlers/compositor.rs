@@ -7,9 +7,11 @@ use smithay::reexports::wayland_server::protocol::wl_buffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::wayland::buffer::BufferHandler;
+use smithay::wayland::commit_timing::{CommitTimerBarrierStateUserData, CommitTimerStateUserData};
 use smithay::wayland::compositor::{
-    add_pre_commit_hook, get_parent, is_sync_subsurface, remove_pre_commit_hook, with_states,
-    BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
+    add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface, remove_pre_commit_hook,
+    with_states, BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
+    SurfaceAttributes,
 };
 use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::shell::xdg::ToplevelCachedState;
@@ -20,9 +22,50 @@ use super::xdg_shell::add_mapped_toplevel_pre_commit_hook;
 use crate::handlers::XDG_ACTIVATION_TOKEN_TIMEOUT;
 use crate::layout::{ActivateWindow, AddWindowTarget, LayoutElement as _};
 use crate::niri::{CastTarget, ClientState, LockState, State};
+use crate::protocols::color_representation::update_surface_yuv_state;
 use crate::utils::transaction::Transaction;
 use crate::utils::{is_mapped, send_scale_transform};
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped};
+
+/// Holds back commits carrying a `wp_commit_timer_v1` timestamp until their target frame.
+///
+/// The commit timing global runs unmanaged, so this hook does what smithay's managed one would
+/// (take the timestamp, block the commit on a barrier) and additionally flags the timers for a
+/// re-scan, which arms the wake-up that later releases the barrier.
+///
+/// Holding a commit back also holds the frame callbacks and presentation feedback requested
+/// with it, so a client pacing itself on them stays in step with its timestamps.
+fn add_commit_timing_pre_commit_hook(surface: &WlSurface) {
+    add_pre_commit_hook::<State, _>(surface, |state, _dh, surface| {
+        let barrier = with_states(surface, |states| {
+            let timestamp = states
+                .data_map
+                .get::<CommitTimerStateUserData>()?
+                .borrow_mut()
+                .timestamp
+                .take()?;
+            let timers = states
+                .data_map
+                .get_or_insert(CommitTimerBarrierStateUserData::default);
+            let barrier = timers.lock().unwrap().register(timestamp);
+            Some(barrier)
+        });
+
+        if let Some(barrier) = barrier {
+            add_blocker(surface, barrier);
+
+            let niri = &mut state.niri;
+            niri.commit_timers_dirty = true;
+            if !niri
+                .commit_timer_surfaces
+                .iter()
+                .any(|s| s.id() == surface.id())
+            {
+                niri.commit_timer_surfaces.push(surface.downgrade());
+            }
+        }
+    });
+}
 
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -50,6 +93,7 @@ impl CompositorHandler for State {
 
     fn new_surface(&mut self, surface: &WlSurface) {
         self.add_default_dmabuf_pre_commit_hook(surface);
+        add_commit_timing_pre_commit_hook(surface);
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -58,6 +102,8 @@ impl CompositorHandler for State {
         trace!("commit");
 
         on_commit_buffer_handler::<Self>(surface);
+        // Before the import below: a YCbCr buffer's matrix and range are baked in on import.
+        with_states(surface, update_surface_yuv_state);
         self.backend.early_import(surface);
 
         let mut root_surface = surface.clone();

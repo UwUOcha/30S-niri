@@ -71,16 +71,18 @@ use smithay::reexports::wayland_server::backend::{
 };
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, Resource};
+use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, Resource, Weak};
 use smithay::utils::{
     Buffer as BufferCoords, ClockSource, IsAlive as _, Logical, Monotonic, Physical, Point,
-    Rectangle, Scale, Size, Transform, SERIAL_COUNTER,
+    Rectangle, Scale, Size, Time, Transform, SERIAL_COUNTER,
 };
 use smithay::wayland::background_effect::BackgroundEffectState;
+use smithay::wayland::commit_timing::{CommitTimerBarrierStateUserData, CommitTimingManagerState};
 use smithay::wayland::compositor::{
-    with_states, with_surface_tree_downward, Barrier, CompositorClientState, CompositorHandler,
-    CompositorState, HookId, SurfaceData, TraversalAction,
+    get_parent, with_states, with_surface_tree_downward, Barrier, CompositorClientState,
+    CompositorHandler, CompositorState, HookId, SurfaceData, TraversalAction,
 };
+use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::DmabufState;
 use smithay::wayland::drm_syncobj::{supports_syncobj_eventfd, DrmSyncobjState};
@@ -368,6 +370,16 @@ pub struct Niri {
     pub activation_state: XdgActivationState,
     pub mutter_x11_interop_state: MutterX11InteropManagerState,
     pub fifo_manager_state: FifoManagerState,
+    pub commit_timing_manager_state: CommitTimingManagerState,
+    /// wp-content-type-v1: video and game surfaces are preferred for overlay planes.
+    pub content_type_state: ContentTypeState,
+    /// Set when a surface committed with a `wp_commit_timer_v1` timestamp, or when the commit
+    /// timer wake-up fired; the pending timers are re-scanned at the end of the iteration.
+    pub commit_timers_dirty: bool,
+    /// Next time a pending commit timer needs re-checking, with the timer armed for it.
+    pub commit_timer_wakeup: Option<(Duration, RegistrationToken)>,
+    /// Surfaces with commits held back by a commit timer.
+    pub commit_timer_surfaces: Vec<Weak<WlSurface>>,
 
     // This will not work as is outside of tests, so it is gated with #[cfg(test)] for now. In
     // particular, shaders will need to learn about the single pixel buffer. Also, it must be
@@ -851,6 +863,12 @@ impl State {
 
     pub fn refresh_and_flush_clients(&mut self) {
         let _span = tracy_client::span!("State::refresh_and_flush_clients");
+
+        // Release due commit timers first, so that refresh() applies those commits and the
+        // redraws they queue render in this same iteration.
+        if self.niri.commit_timers_dirty {
+            self.niri.signal_commit_timers();
+        }
 
         self.refresh();
 
@@ -2821,6 +2839,11 @@ impl Niri {
         let mutter_x11_interop_state =
             MutterX11InteropManagerState::new::<State, _>(&display_handle, move |_| true);
         let fifo_manager_state = FifoManagerState::new::<State>(&display_handle);
+        // Unmanaged: niri places the blockers itself so that it can wake an idle output up in
+        // time for the frame the client targets (see Niri::signal_commit_timers()).
+        let commit_timing_manager_state =
+            CommitTimingManagerState::unmanaged::<State>(&display_handle);
+        let content_type_state = ContentTypeState::new::<State>(&display_handle);
 
         #[cfg(test)]
         let single_pixel_buffer_state = SinglePixelBufferState::new::<State>(&display_handle);
@@ -3055,6 +3078,11 @@ impl Niri {
             activation_state,
             mutter_x11_interop_state,
             fifo_manager_state,
+            commit_timing_manager_state,
+            content_type_state,
+            commit_timers_dirty: false,
+            commit_timer_wakeup: None,
+            commit_timer_surfaces: Vec::new(),
             #[cfg(test)]
             single_pixel_buffer_state,
 
@@ -4400,6 +4428,95 @@ impl Niri {
             if let Some(client) = surface.client() {
                 let _ = tx.send(client);
             }
+        }
+    }
+
+    /// Releases `wp_commit_timer_v1` commits whose timestamp is due, and arms a wake-up for the
+    /// earliest one still pending.
+    ///
+    /// A timed commit is due once the frame it would land in is presented at or after its
+    /// timestamp: for a surface on an output that is the output's next presentation time,
+    /// otherwise (unmapped, popup, cursor) simply now. The wake-up fires one refresh interval
+    /// ahead of the timestamp, so that an idle output starts the target frame in time instead of
+    /// a frame late.
+    pub fn signal_commit_timers(&mut self) {
+        let _span = tracy_client::span!("Niri::signal_commit_timers");
+
+        self.commit_timers_dirty = false;
+
+        let now = get_monotonic_time();
+        let mut next_wake: Option<Duration> = None;
+
+        let surfaces = mem::take(&mut self.commit_timer_surfaces);
+        for weak in surfaces {
+            let Ok(surface) = weak.upgrade() else {
+                continue;
+            };
+
+            let mut root = surface.clone();
+            while let Some(parent) = get_parent(&root) {
+                root = parent;
+            }
+            let (due, lead) = match self
+                .output_for_root(&root)
+                .and_then(|output| self.output_state.get(output))
+            {
+                Some(state) => (
+                    state.frame_clock.next_presentation_time(),
+                    state.frame_clock.refresh_interval().unwrap_or_default(),
+                ),
+                None => (now, Duration::ZERO),
+            };
+
+            let (signaled, remaining) = with_states(&surface, |states| {
+                let Some(timers) = states.data_map.get::<CommitTimerBarrierStateUserData>() else {
+                    return (false, None);
+                };
+                let mut timers = timers.lock().unwrap();
+                let signaled = timers.signal_until(Time::<Monotonic>::from(due));
+                let remaining = timers
+                    .next_deadline()
+                    .map(|timestamp| Duration::from(Time::<Monotonic>::from(timestamp)));
+                (signaled, remaining)
+            });
+
+            if signaled {
+                if let Some(client) = surface.client() {
+                    let _ = self.blocker_cleared_tx.send(client);
+                }
+            }
+
+            if let Some(timestamp) = remaining {
+                // Never wake up at or before now: with VRR an idle output presents "now", so
+                // waking ahead of the timestamp would release nothing and spin.
+                let mut wake = timestamp.saturating_sub(lead);
+                if wake <= now {
+                    wake = timestamp;
+                }
+                next_wake = Some(next_wake.map_or(wake, |w| w.min(wake)));
+                self.commit_timer_surfaces.push(weak);
+            }
+        }
+
+        if self.commit_timer_wakeup.as_ref().map(|(wake, _)| *wake) == next_wake {
+            return;
+        }
+
+        if let Some((_, token)) = self.commit_timer_wakeup.take() {
+            self.event_loop.remove(token);
+        }
+
+        if let Some(wake) = next_wake {
+            let timer = Timer::from_duration(wake.saturating_sub(now));
+            let token = self
+                .event_loop
+                .insert_source(timer, |_, _, state| {
+                    state.niri.commit_timer_wakeup = None;
+                    state.niri.commit_timers_dirty = true;
+                    TimeoutAction::Drop
+                })
+                .unwrap();
+            self.commit_timer_wakeup = Some((wake, token));
         }
     }
 
