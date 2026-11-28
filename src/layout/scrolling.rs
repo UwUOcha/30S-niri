@@ -74,7 +74,7 @@ pub struct ScrollingSpace<W: LayoutElement> {
     /// View size for this space.
     view_size: Size<f64, Logical>,
 
-    /// Whether the camera view is locked (focus changes don't move the camera).
+    /// Whether ordinary focus changes preserve the camera position.
     view_lock: bool,
 
     /// Working area for this space.
@@ -2845,6 +2845,16 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
         let view = Rectangle::from_size(self.view_size);
         view.intersection(window_rect)
+    }
+
+    /// Explicit focus navigation may reveal a window that view lock left off-screen.
+    pub fn reveal_locked_focus(&mut self) {
+        if self.view_lock
+            && !self.columns.is_empty()
+            && self.active_window_visual_rectangle().is_none()
+        {
+            self.animate_view_offset_to_column(None, self.active_column_idx, None);
+        }
     }
 
     pub fn popup_target_rect(&self, id: &W::Id, overflow: bool) -> Option<Rectangle<f64, Logical>> {

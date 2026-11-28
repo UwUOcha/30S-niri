@@ -1243,10 +1243,7 @@ impl State {
             }
             Action::FocusWindowInColumn(index) => {
                 self.niri.layout.focus_window_in_column(index);
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusWindowPrevious(scope, filter) => {
                 let layout = &self.niri.layout;
@@ -1445,10 +1442,7 @@ impl State {
             }
             Action::FocusColumnLeft => {
                 self.niri.layout.focus_left();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusColumnLeftUnderMouse => {
                 if let Some((output, ws)) = self.niri.workspace_under_cursor(true) {
@@ -1465,10 +1459,7 @@ impl State {
             }
             Action::FocusColumnRight => {
                 self.niri.layout.focus_right();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusColumnRightUnderMouse => {
                 if let Some((output, ws)) = self.niri.workspace_under_cursor(true) {
@@ -1485,194 +1476,107 @@ impl State {
             }
             Action::FocusColumnFirst => {
                 self.niri.layout.focus_column_first();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusColumnLast => {
                 self.niri.layout.focus_column_last();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusColumnRightOrFirst => {
                 self.niri.layout.focus_column_right_or_first();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusColumnLeftOrLast => {
                 self.niri.layout.focus_column_left_or_last();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusColumn(index) => {
                 self.niri.layout.focus_column(index);
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusWindowOrMonitorUp => {
-                if let Some(output) = self.niri.output_up() {
-                    if self.niri.layout.focus_window_up_or_output(&output)
-                        && !self.maybe_warp_cursor_to_focus_centered()
-                    {
-                        self.move_cursor_to_output(&output);
-                    } else {
-                        self.maybe_warp_cursor_to_focus();
-                    }
+                let output_changed = if let Some(output) = self.niri.output_up() {
+                    self.niri.layout.focus_window_up_or_output(&output)
                 } else {
                     self.niri.layout.focus_up();
-                    self.maybe_warp_cursor_to_focus();
-                }
-                self.niri.layer_shell_on_demand_focus = None;
-
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                    false
+                };
+                self.finish_explicit_window_focus(output_changed);
             }
             Action::FocusWindowOrMonitorDown => {
-                if let Some(output) = self.niri.output_down() {
-                    if self.niri.layout.focus_window_down_or_output(&output)
-                        && !self.maybe_warp_cursor_to_focus_centered()
-                    {
-                        self.move_cursor_to_output(&output);
-                    } else {
-                        self.maybe_warp_cursor_to_focus();
-                    }
+                let output_changed = if let Some(output) = self.niri.output_down() {
+                    self.niri.layout.focus_window_down_or_output(&output)
                 } else {
                     self.niri.layout.focus_down();
-                    self.maybe_warp_cursor_to_focus();
-                }
-                self.niri.layer_shell_on_demand_focus = None;
-
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                    false
+                };
+                self.finish_explicit_window_focus(output_changed);
             }
             Action::FocusColumnOrMonitorLeft => {
-                if let Some(output) = self.niri.output_left() {
-                    if self.niri.layout.focus_column_left_or_output(&output)
-                        && !self.maybe_warp_cursor_to_focus_centered()
-                    {
-                        self.move_cursor_to_output(&output);
-                    } else {
-                        self.maybe_warp_cursor_to_focus();
-                    }
+                let output_changed = if let Some(output) = self.niri.output_left() {
+                    self.niri.layout.focus_column_left_or_output(&output)
                 } else {
                     self.niri.layout.focus_left();
-                    self.maybe_warp_cursor_to_focus();
-                }
-                self.niri.layer_shell_on_demand_focus = None;
-
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                    false
+                };
+                self.finish_explicit_window_focus(output_changed);
             }
             Action::FocusColumnOrMonitorRight => {
-                if let Some(output) = self.niri.output_right() {
-                    if self.niri.layout.focus_column_right_or_output(&output)
-                        && !self.maybe_warp_cursor_to_focus_centered()
-                    {
-                        self.move_cursor_to_output(&output);
-                    } else {
-                        self.maybe_warp_cursor_to_focus();
-                    }
+                let output_changed = if let Some(output) = self.niri.output_right() {
+                    self.niri.layout.focus_column_right_or_output(&output)
                 } else {
                     self.niri.layout.focus_right();
-                    self.maybe_warp_cursor_to_focus();
-                }
-                self.niri.layer_shell_on_demand_focus = None;
-
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                    false
+                };
+                self.finish_explicit_window_focus(output_changed);
             }
             Action::FocusWindowDown => {
                 self.niri.layout.focus_down();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusWindowUp => {
                 self.niri.layout.focus_up();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusWindowDownOrColumnLeft => {
                 self.niri.layout.focus_down_or_left();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusWindowDownOrColumnRight => {
                 self.niri.layout.focus_down_or_right();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusWindowUpOrColumnLeft => {
                 self.niri.layout.focus_up_or_left();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusWindowUpOrColumnRight => {
                 self.niri.layout.focus_up_or_right();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusWindowOrWorkspaceDown => {
                 self.niri.layout.focus_window_or_workspace_down();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusWindowOrWorkspaceUp => {
                 self.niri.layout.focus_window_or_workspace_up();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusWindowTop => {
                 self.niri.layout.focus_window_top();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusWindowBottom => {
                 self.niri.layout.focus_window_bottom();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusWindowDownOrTop => {
                 self.niri.layout.focus_window_down_or_top();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusWindowUpOrBottom => {
                 self.niri.layout.focus_window_up_or_bottom();
-                self.maybe_warp_cursor_to_focus();
-                self.niri.layer_shell_on_demand_focus = None;
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::MoveWindowToWorkspaceDown(focus) => {
                 self.niri.layout.move_to_workspace_down(focus);
@@ -2539,21 +2443,15 @@ impl State {
             }
             Action::FocusFloating => {
                 self.niri.layout.focus_floating();
-                self.maybe_warp_cursor_to_focus();
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::FocusTiling => {
                 self.niri.layout.focus_tiling();
-                self.maybe_warp_cursor_to_focus();
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::SwitchFocusBetweenFloatingAndTiling => {
                 self.niri.layout.switch_focus_floating_tiling();
-                self.maybe_warp_cursor_to_focus();
-                // FIXME: granular
-                self.niri.queue_redraw_all();
+                self.finish_explicit_window_focus(false);
             }
             Action::MoveFloatingWindowById { id, x, y } => {
                 let window = if let Some(id) = id {

@@ -1,11 +1,14 @@
 use client::ClientId;
 use insta::assert_snapshot;
 use niri_config::Config;
+use smithay::backend::input::{InputEvent, InputTime, KeyState};
 use smithay::utils::Point;
+use wayland_client::protocol::wl_pointer;
 use wayland_client::protocol::wl_surface::WlSurface;
 
 use super::*;
 use crate::layout::LayoutElement as _;
+use crate::tests::test_input_backend::{TestInputBackend, TestKeyboardKeyEvent};
 
 // Sets up a fixture with two outputs and 100×100 window.
 fn set_up() -> (Fixture, ClientId, WlSurface) {
@@ -30,6 +33,112 @@ fn set_up_with_config(config: Config) -> (Fixture, ClientId, WlSurface) {
     f.double_roundtrip(id);
 
     (f, id, surface)
+}
+
+#[test]
+fn horizontal_wheel_focus_leaves_fullscreen_with_view_lock() {
+    let config = Config::parse_mem(
+        r#"
+        layout { view-lock; }
+        gestures { free-view-scroll; }
+        input {
+            focus-follows-mouse max-scroll-amount="10%"
+            warp-mouse-to-focus mode="center-xy-always"
+        }
+        binds {
+            Mod+WheelScrollLeft  { focus-column-left; }
+            Mod+WheelScrollRight { focus-column-right; }
+        }
+        "#,
+    )
+    .unwrap();
+    let (mut f, id, left_surface) = set_up_with_config(config);
+    let left_id = f.niri().layout.focus().unwrap().id();
+
+    let right = f.client(id).create_window();
+    let right_surface = right.surface.clone();
+    right.xdg_toplevel.set_fullscreen(None);
+    right.commit();
+    f.roundtrip(id);
+
+    let right = f.client(id).window(&right_surface);
+    right.attach_new_buffer();
+    right.set_size(1920, 1080);
+    right.ack_last_and_commit();
+    f.double_roundtrip(id);
+    let right_window = f
+        .niri()
+        .layout
+        .windows()
+        .find(|(_, window)| window.id() != left_id)
+        .unwrap()
+        .1
+        .window
+        .clone();
+    f.niri().layout.activate_window(&right_window);
+    f.double_roundtrip(id);
+    f.niri_complete_animations();
+
+    let fullscreen = f.niri().layout.focus().unwrap();
+    let right_id = fullscreen.id();
+    assert_ne!(right_id, left_id);
+    assert!(fullscreen.sizing_mode().is_fullscreen());
+
+    let start = Point::from((1800., 900.));
+    let state = f.niri_state();
+    state.move_cursor(start);
+    let keyboard = state.niri.seat.get_keyboard().unwrap();
+    let super_key = keyboard.with_xkb_state(state, |xkb| {
+        let xkb = xkb.xkb().lock().unwrap();
+        let keymap = unsafe { xkb.keymap() };
+        keymap.key_by_name("LWIN").unwrap()
+    });
+    state.process_input_event(InputEvent::<TestInputBackend>::Keyboard {
+        event: TestKeyboardKeyEvent {
+            time: InputTime::from_micros(0),
+            code: super_key,
+            state: KeyState::Pressed,
+            count: 1,
+        },
+    });
+
+    let scroll = |f: &mut Fixture, ticks: i32| {
+        let pointer = f.client(id).state.virtual_pointer();
+        pointer.axis_discrete(
+            0,
+            wl_pointer::Axis::HorizontalScroll,
+            f64::from(ticks) * 15.,
+            ticks,
+        );
+        pointer.frame();
+        f.double_roundtrip(id);
+        f.niri_complete_animations();
+    };
+    scroll(&mut f, -1);
+
+    let niri = f.niri();
+    assert_eq!(niri.layout.focus().unwrap().id(), left_id);
+    let pointer = niri.seat.get_pointer().unwrap();
+    assert_ne!(pointer.current_location(), start, "cursor did not warp");
+    let workspace = niri.layout.active_workspace().unwrap();
+    assert!(workspace.scrolling().view_lock());
+    let rect = workspace
+        .active_window_visual_rectangle()
+        .expect("focused window stayed off-screen");
+    assert!(rect.contains(pointer.current_location()));
+
+    assert!(f
+        .client(id)
+        .state
+        .seats
+        .values()
+        .filter_map(|seat| seat.keyboard.as_ref())
+        .any(|keyboard| keyboard.surface.as_ref() == Some(&left_surface)));
+
+    scroll(&mut f, 1);
+    let fullscreen = f.niri().layout.focus().unwrap();
+    assert_eq!(fullscreen.id(), right_id);
+    assert!(fullscreen.sizing_mode().is_fullscreen());
 }
 
 #[test]

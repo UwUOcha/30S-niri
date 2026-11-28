@@ -1218,10 +1218,26 @@ impl State {
 
         self.niri.layout.activate_window(window);
 
-        let new_active = self.niri.layout.active_output().cloned();
-        if new_active != active_output {
+        let output_changed = self.niri.layout.active_output() != active_output.as_ref();
+        self.finish_explicit_window_focus(output_changed);
+    }
+
+    pub fn finish_explicit_window_focus(&mut self, output_changed: bool) {
+        if let Some(ws) = self.niri.layout.active_workspace_mut() {
+            if !ws.floating_is_active() {
+                ws.scrolling_mut().reveal_locked_focus();
+            }
+        }
+
+        if self.niri.layer_shell_on_demand_focus.take().is_some() {
+            self.update_keyboard_focus();
+        }
+
+        if output_changed {
             if !self.maybe_warp_cursor_to_focus_centered() {
-                self.move_cursor_to_output(&new_active.unwrap());
+                if let Some(output) = self.niri.layout.active_output().cloned() {
+                    self.move_cursor_to_output(&output);
+                }
             }
         } else {
             self.maybe_warp_cursor_to_focus();
