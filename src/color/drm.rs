@@ -76,11 +76,17 @@ impl HdrStaticMetadataInfo {
         }
     }
 
+    /// Brightest luminance (cd/m²) the content declares: MaxCLL, or the mastering
+    /// display peak when that is higher.
+    pub fn peak_nits(&self) -> f32 {
+        f32::from(self.max_cll.max(self.max_display_mastering_luminance))
+    }
+
     /// Converts into the kernel UAPI `struct hdr_output_metadata` ready for
     /// `drm::control::Device::create_property_blob`.
     pub fn to_drm_blob_struct(&self) -> hdr_output_metadata {
-        // Kernel UAPI expects display_primaries in [R, G, B] order and handles
-        // HDMI CTA-861 GBR reordering internally in drm_hdmi_infoframe_set_hdr_metadata.
+        // The kernel copies display_primaries into the InfoFrame as-is (no reordering in
+        // drm_hdmi_infoframe_set_hdr_metadata). [R, G, B] matches KWin and gamescope.
         let infoframe = hdr_metadata_infoframe {
             eotf: self.eotf,
             metadata_type: 0, // HDMI_STATIC_METADATA_TYPE1

@@ -641,9 +641,17 @@ impl OutputColorState {
     }
 
     /// Effective destination peak luminance in cd/m² for tone mapping.
+    ///
+    /// While a fullscreen surface's mastering metadata is passed through to the display, the
+    /// display tone-maps the signal against that metadata itself. The wire then has to carry the
+    /// content up to its declared peak: compressing it here as well would tone-map it twice.
     pub fn target_max_nits(&self) -> f32 {
         if self.hdr_active {
-            self.max_luminance.max(self.scene_white_nits())
+            let panel = self.max_luminance.max(self.scene_white_nits());
+            match self.passthrough_hdr_metadata {
+                Some(meta) => panel.max(meta.peak_nits()),
+                None => panel,
+            }
         } else {
             // For HDR→SDR tone-mapping on an SDR display, target 203 nits (or explicit SDR max).
             BT2408_REFERENCE_WHITE_NITS
@@ -743,7 +751,9 @@ impl OutputColorState {
             .mastering
             .max_cll
             .filter(|&v| v > 0.0 && v <= 10000.0)
-            .unwrap_or(max_lum.min(self.max_luminance));
+            // The content reaches the wire untouched up to its mastering peak (see
+            // `target_max_nits`), so without MaxCLL that peak is the best content bound.
+            .unwrap_or(max_lum);
         let max_fall = desc
             .mastering
             .max_fall
@@ -1117,6 +1127,61 @@ mod tests {
         assert_eq!(flags & 2, 2, "4000-nit mastering on 1000-nit display must enable BT.2390");
         assert_eq!(params.src_luminance[1], 4000.0);
         assert!(!output.surface_allows_direct_scanout(Some(&surface)));
+    }
+
+    #[test]
+    fn passthrough_metadata_leaves_tone_mapping_to_the_display() {
+        let mut output = OutputColorState::new_sdr(SdrEotf::Gamma22, 10);
+        output.hdr_supported = true;
+        output.hdr_active = true;
+        output.target_primaries = Primaries::BT2020;
+        output.max_luminance = 1000.0;
+        output.min_luminance = 0.0;
+        output.sdr_max_luminance = 100.0;
+
+        let movie_desc = Arc::new(ImageDescription {
+            id: ImageDescriptionId::next(),
+            primaries: Primaries::BT2020,
+            named_primaries: Some(NamedPrimaries::Bt2020),
+            tf: TransferFunction::St2084Pq,
+            luminances: TransferFunction::St2084Pq.default_luminances(),
+            luminances_explicit: false,
+            mastering: MasteringMetadata {
+                max_luminance: Some(4000.0),
+                min_luminance: Some(0.005),
+                ..Default::default()
+            },
+            windows_encoding: WindowsEncoding::None,
+        });
+
+        let meta = output.metadata_from_surface(&movie_desc).unwrap();
+        assert_eq!(meta.max_display_mastering_luminance, 4000);
+        // MaxCLL must not claim the panel peak for 4000-nit content.
+        assert_eq!(meta.max_cll, 4000);
+        output.passthrough_hdr_metadata = Some(meta);
+        assert_eq!(output.drm_hdr_metadata(), Some(meta));
+
+        let surface = SurfaceColorState {
+            image_description: Some(movie_desc),
+            render_intent: RenderIntent::Perceptual,
+            representation: ColorRepresentation::default(),
+        };
+        let params = SurfaceShaderColorParams::compute(Some(&surface), &output);
+        let flags = params.dst_params[3] as u32;
+        // The display tone-maps against passed-through metadata.
+        assert_eq!(flags & 2, 0);
+        assert!(output.surface_allows_direct_scanout(Some(&surface)));
+
+        // Finalize must not clip below the declared peak.
+        let fin = FinalizeShaderColorParams::from_output(&output, 0);
+        assert_eq!(fin.dst_max_nits, 4000.0);
+
+        // Without passthrough the compositor tone-maps to the panel as before.
+        output.passthrough_hdr_metadata = None;
+        let params = SurfaceShaderColorParams::compute(Some(&surface), &output);
+        assert_eq!(params.dst_params[3] as u32 & 2, 2);
+        let fin = FinalizeShaderColorParams::from_output(&output, 0);
+        assert_eq!(fin.dst_max_nits, 1000.0);
     }
 
     #[test]

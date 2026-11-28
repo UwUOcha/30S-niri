@@ -6049,29 +6049,38 @@ impl Niri {
         }
     }
 
+    /// Async page flips tear the whole output, so they are only allowed while one window
+    /// covers it: the fullscreen window drawn above the top layer, outside workspace-switch
+    /// and overview animations. A windowed game or a stray async hint never tears the desktop.
     pub fn output_allows_tearing(&self, output: &Output) -> bool {
-        self.layout.windows_for_output(output).any(|mapped| {
-            let mut visible = false;
-            let mut hint = false;
+        let Some(mapped) = self
+            .layout
+            .monitor_for_output(output)
+            .and_then(|mon| mon.fullscreen_window_above_top_layer())
+        else {
+            return false;
+        };
 
-            mapped.window.with_surfaces(|surface, states| {
-                if surface_primary_scanout_output(surface, states).as_ref() != Some(output) {
-                    return;
-                }
+        let mut visible = false;
+        let mut hint = false;
 
-                visible = true;
-                let mut state = states
-                    .cached_state
-                    .get::<TearingControlSurfaceCachedState>();
-                hint |= *state.current().presentation_hint() == PresentationHint::Async;
-            });
-
-            match mapped.rules().allow_tearing {
-                Some(true) => visible,
-                Some(false) => false,
-                None => hint,
+        mapped.window.with_surfaces(|surface, states| {
+            if surface_primary_scanout_output(surface, states).as_ref() != Some(output) {
+                return;
             }
-        })
+
+            visible = true;
+            let mut state = states
+                .cached_state
+                .get::<TearingControlSurfaceCachedState>();
+            hint |= *state.current().presentation_hint() == PresentationHint::Async;
+        });
+
+        match mapped.rules().allow_tearing {
+            Some(true) => visible,
+            Some(false) => false,
+            None => hint,
+        }
     }
 
     pub fn update_primary_scanout_output(
