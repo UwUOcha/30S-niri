@@ -72,6 +72,8 @@ pub struct WindowRule {
     pub allow_tearing: Option<bool>,
     #[knuffel(child, unwrap(argument))]
     pub variable_refresh_rate: Option<VrrRule>,
+    #[knuffel(child, unwrap(argument))]
+    pub hdr: Option<HdrRule>,
     #[knuffel(child, unwrap(argument, str))]
     pub default_column_display: Option<ColumnDisplay>,
     #[knuffel(child)]
@@ -97,6 +99,19 @@ pub enum VrrRule {
     /// Enable VRR when the window is visible.
     On,
     /// Enable VRR when the window is the current fullscreen window.
+    FullscreenOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HdrRule {
+    /// Let Auto-HDR decide based on the window's Wayland color-management metadata.
+    Auto,
+    /// Never trigger Auto-HDR for this window.
+    Off,
+    /// Proactively enable HDR when this window is visible on an `hdr "auto"` output.
+    On,
+    /// Proactively enable HDR when this window is fullscreen on an `hdr "auto"` output
+    /// (useful for games that hide their in-game HDR toggle until the display is in HDR).
     FullscreenOnly,
 }
 
@@ -217,6 +232,40 @@ impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for VrrRule {
                 found: Some((**typ).clone()),
                 expected: knuffel::errors::ExpectedType::no_type(),
                 rust_type: stringify!(VrrRule),
+            });
+        }
+    }
+}
+
+impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for HdrRule {
+    fn raw_decode(
+        val: &knuffel::span::Spanned<knuffel::ast::Literal, S>,
+        _ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<HdrRule, DecodeError<S>> {
+        const ERROR: &str = "expected `true`, `false`, `\"auto\"`, `\"on\"`, `\"off\"`, or `\"fullscreen-only\"`";
+        match &**val {
+            knuffel::ast::Literal::Bool(b) => Ok(if *b { HdrRule::On } else { HdrRule::Off }),
+            knuffel::ast::Literal::String(s) => match &s[..] {
+                "auto" => Ok(HdrRule::Auto),
+                "true" | "on" => Ok(HdrRule::On),
+                "false" | "off" => Ok(HdrRule::Off),
+                "fullscreen-only" => Ok(HdrRule::FullscreenOnly),
+                _ => Err(DecodeError::conversion(val, ERROR)),
+            },
+            _ => Err(DecodeError::conversion(val, ERROR)),
+        }
+    }
+
+    fn type_check(
+        type_name: &Option<knuffel::span::Spanned<knuffel::ast::TypeName, S>>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) {
+        if let Some(typ) = type_name {
+            ctx.emit_error(DecodeError::TypeName {
+                span: typ.span().clone(),
+                found: Some((**typ).clone()),
+                expected: knuffel::errors::ExpectedType::no_type(),
+                rust_type: stringify!(HdrRule),
             });
         }
     }

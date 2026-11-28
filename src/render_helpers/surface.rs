@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
@@ -7,8 +9,11 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Physical, Point, Scale};
 use smithay::wayland::compositor::{with_surface_tree_downward, TraversalAction};
 
+use super::color_pipeline::surface_allows_direct_scanout;
+use super::renderer::AsGlesRenderer;
 use super::texture::TextureBuffer;
 use super::BakedBuffer;
+use crate::protocols::color_representation::get_surface_color_state;
 
 /// Renders elements from a surface tree as textures into `storage`.
 pub fn render_snapshot_from_surface_tree(
@@ -59,13 +64,15 @@ pub fn render_snapshot_from_surface_tree(
                     return;
                 };
 
-                let buffer = TextureBuffer::from_texture(
+                let mut buffer = TextureBuffer::from_texture(
                     renderer,
                     texture.clone(),
                     f64::from(data.buffer_scale()),
                     data.buffer_transform(),
                     Vec::new(),
                 );
+
+                buffer.set_surface_color(get_surface_color_state(states));
 
                 let baked = BakedBuffer {
                     buffer,
@@ -91,7 +98,7 @@ pub fn push_elements_from_surface_tree<R>(
     kind: Kind,
     push: &mut dyn FnMut(WaylandSurfaceRenderElement<R>),
 ) where
-    R: Renderer + ImportAll,
+    R: Renderer + ImportAll + AsGlesRenderer,
     R::TextureId: Clone + 'static,
 {
     let _span = tracy_client::span!("push_elements_from_surface_tree");
@@ -132,7 +139,18 @@ pub fn push_elements_from_surface_tree<R>(
                     match WaylandSurfaceRenderElement::from_surface(
                         renderer, surface, states, location, alpha, kind,
                     ) {
-                        Ok(Some(surface)) => push(surface),
+                        Ok(Some(mut elem)) => {
+                            let color_state = get_surface_color_state(states);
+                            let allow_scanout = surface_allows_direct_scanout(
+                                renderer.as_gles_renderer(),
+                                Some(&color_state),
+                            );
+                            elem.set_allow_direct_scanout(allow_scanout);
+                            if color_state.needs_color_pipeline() {
+                                elem.set_color_data(Some(Arc::new(color_state)));
+                            }
+                            push(elem);
+                        }
                         Ok(None) => {} // surface is not mapped
                         Err(err) => {
                             warn!("failed to import surface: {}", err);

@@ -1,3 +1,4 @@
+use glam::Mat3;
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement, UnderlyingStorage};
 use smithay::backend::renderer::gles::{
     GlesError, GlesFrame, GlesRenderer, GlesTexProgram, GlesTexture, Uniform,
@@ -6,8 +7,10 @@ use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions}
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Physical, Rectangle, Scale, Transform};
 
+use super::shaders::mat3_uniform;
 use super::texture::TextureRenderElement;
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
+use crate::color::{rgb_to_rgb_matrix, OutputColorState, Primaries};
 use crate::render_helpers::renderer::AsGlesFrame as _;
 use crate::render_helpers::shaders::Shaders;
 
@@ -99,7 +102,25 @@ impl RenderElement<GlesRenderer> for GradientFadeTextureRenderElement {
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), GlesError> {
-        let uniforms = vec![Uniform::new("cutoff", self.cutoff)];
+        let linear_output_color = frame
+            .color_context()
+            .and_then(|c| c.downcast_ref::<OutputColorState>())
+            .map(|out| rgb_to_rgb_matrix(Primaries::SRGB, out.target_primaries, true));
+        let uniforms = vec![
+            Uniform::new("cutoff", self.cutoff),
+            Uniform::new(
+                "niri_linear_output",
+                if linear_output_color.is_some() {
+                    1.0f32
+                } else {
+                    0.0f32
+                },
+            ),
+            mat3_uniform(
+                "niri_srgb_to_target",
+                linear_output_color.unwrap_or(Mat3::IDENTITY),
+            ),
+        ];
         frame.override_default_tex_program(self.program.0.clone(), uniforms);
         RenderElement::<GlesRenderer>::draw(
             &self.inner,

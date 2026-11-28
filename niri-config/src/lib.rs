@@ -1693,6 +1693,19 @@ mod tests {
                                 on_demand: true,
                             },
                         ),
+                        hdr: HdrModeConfig(
+                            Off,
+                        ),
+                        hdr_auto_trigger: Fullscreen,
+                        max_luminance: None,
+                        min_luminance: None,
+                        max_frame_average_luminance: None,
+                        sdr_max_luminance: None,
+                        sdr_min_luminance: None,
+                        sdr_eotf: Gamma22,
+                        sdr_saturation: None,
+                        dithering: None,
+                        linear_compositing: None,
                         drm_lease: false,
                         focus_at_startup: true,
                         background_color: Some(
@@ -1736,6 +1749,19 @@ mod tests {
                         ),
                         modeline: None,
                         variable_refresh_rate: None,
+                        hdr: HdrModeConfig(
+                            Off,
+                        ),
+                        hdr_auto_trigger: Fullscreen,
+                        max_luminance: None,
+                        min_luminance: None,
+                        max_frame_average_luminance: None,
+                        sdr_max_luminance: None,
+                        sdr_min_luminance: None,
+                        sdr_eotf: Gamma22,
+                        sdr_saturation: None,
+                        dithering: None,
+                        linear_compositing: None,
                         drm_lease: false,
                         focus_at_startup: false,
                         background_color: None,
@@ -1767,6 +1793,19 @@ mod tests {
                             },
                         ),
                         variable_refresh_rate: None,
+                        hdr: HdrModeConfig(
+                            Off,
+                        ),
+                        hdr_auto_trigger: Fullscreen,
+                        max_luminance: None,
+                        min_luminance: None,
+                        max_frame_average_luminance: None,
+                        sdr_max_luminance: None,
+                        sdr_min_luminance: None,
+                        sdr_eotf: Gamma22,
+                        sdr_saturation: None,
+                        dithering: None,
+                        linear_compositing: None,
                         drm_lease: false,
                         focus_at_startup: false,
                         background_color: None,
@@ -2182,6 +2221,10 @@ mod tests {
                 offset: 3.0,
                 noise: 0.02,
                 saturation: 1.5,
+                brightness: 1.0,
+                contrast: 1.0,
+                vibrancy: 0.0,
+                vibrancy_darkness: 0.0,
             },
             gestures: Gestures {
                 dnd_edge_view_scroll: DndEdgeViewScroll {
@@ -2407,6 +2450,7 @@ mod tests {
                     variable_refresh_rate: Some(
                         FullscreenOnly,
                     ),
+                    hdr: None,
                     default_column_display: Some(
                         Tabbed,
                     ),
@@ -2434,6 +2478,10 @@ mod tests {
                         blur: None,
                         noise: None,
                         saturation: None,
+                        brightness: None,
+                        contrast: None,
+                        vibrancy: None,
+                        vibrancy_darkness: None,
                     },
                     popups: PopupsRule {
                         opacity: None,
@@ -2443,6 +2491,10 @@ mod tests {
                             blur: None,
                             noise: None,
                             saturation: None,
+                            brightness: None,
+                            contrast: None,
+                            vibrancy: None,
+                            vibrancy_darkness: None,
                         },
                     },
                 },
@@ -2489,6 +2541,10 @@ mod tests {
                         blur: None,
                         noise: None,
                         saturation: None,
+                        brightness: None,
+                        contrast: None,
+                        vibrancy: None,
+                        vibrancy_darkness: None,
                     },
                     popups: PopupsRule {
                         opacity: None,
@@ -2498,6 +2554,10 @@ mod tests {
                             blur: None,
                             noise: None,
                             saturation: None,
+                            brightness: None,
+                            contrast: None,
+                            vibrancy: None,
+                            vibrancy_darkness: None,
                         },
                     },
                 },
@@ -3222,6 +3282,116 @@ mod tests {
         assert_parse_error(
             "layout { center-first-column 0.6; }",
             "center-first-column jitter must be between 0.0 and 0.5",
+        );
+    }
+
+    #[test]
+    fn parse_hdr_output_and_window_rules_and_binds() {
+        let cfg = Config::parse_mem(
+            r#"
+            output "HDMI-A-1" {
+                hdr "auto"
+                hdr-auto-trigger "any"
+                max-luminance 1000
+                min-luminance 0.0
+                max-frame-average-luminance 400
+                sdr-max-luminance 100
+                sdr-min-luminance 0.0
+                sdr-eotf "gamma22"
+                sdr-saturation 1.05
+                dithering false
+                linear-compositing true
+            }
+
+            output "DP-3" {
+                hdr "on"
+                hdr-auto-trigger "fullscreen"
+                sdr-eotf "srgb"
+                dithering true
+                linear-compositing false
+            }
+
+            blur {
+                passes 3
+                offset 8.0
+                noise 0.02
+                saturation 1.0
+                brightness 0.85
+                contrast 1.05
+                vibrancy 0.25
+                vibrancy-darkness 0.2
+            }
+
+            window-rule {
+                match app-id="^steam_app_"
+                hdr "fullscreen-only"
+                background-effect {
+                    vibrancy 0.3
+                    vibrancy-darkness 0.15
+                    brightness 0.9
+                    contrast 1.1
+                }
+            }
+
+            window-rule {
+                match app-id="^mpv$"
+                hdr "on"
+            }
+
+            binds {
+                Mod+Shift+H { toggle-output-hdr; }
+            }
+            "#,
+        )
+        .unwrap();
+
+        let o1 = &cfg.outputs.0[0];
+        assert_eq!(o1.name, "HDMI-A-1");
+        assert_eq!(o1.hdr.0, niri_ipc::HdrMode::Auto);
+        assert_eq!(o1.hdr_auto_trigger, niri_ipc::HdrAutoTrigger::Any);
+        assert_eq!(o1.max_luminance.map(|v| v.0), Some(1000.0));
+        assert_eq!(o1.min_luminance.map(|v| v.0), Some(0.0));
+        assert_eq!(o1.max_frame_average_luminance.map(|v| v.0), Some(400.0));
+        assert_eq!(o1.sdr_max_luminance.map(|v| v.0), Some(100.0));
+        assert_eq!(o1.sdr_min_luminance.map(|v| v.0), Some(0.0));
+        assert_eq!(o1.sdr_eotf, niri_ipc::SdrEotf::Gamma22);
+        assert_eq!(o1.sdr_saturation.map(|v| v.0), Some(1.05));
+        assert_eq!(o1.dithering, Some(false));
+        assert_eq!(o1.linear_compositing, Some(true));
+
+        let o2 = &cfg.outputs.0[1];
+        assert_eq!(o2.hdr.0, niri_ipc::HdrMode::On);
+        assert_eq!(o2.hdr_auto_trigger, niri_ipc::HdrAutoTrigger::Fullscreen);
+        assert_eq!(o2.sdr_eotf, niri_ipc::SdrEotf::Srgb);
+        assert_eq!(o2.dithering, Some(true));
+        assert_eq!(o2.linear_compositing, Some(false));
+
+        assert_eq!(cfg.blur.brightness, 0.85);
+        assert_eq!(cfg.blur.contrast, 1.05);
+        assert_eq!(cfg.blur.vibrancy, 0.25);
+        assert_eq!(cfg.blur.vibrancy_darkness, 0.2);
+
+        assert_eq!(
+            cfg.window_rules[0].hdr,
+            Some(crate::window_rule::HdrRule::FullscreenOnly)
+        );
+        assert_eq!(cfg.window_rules[0].background_effect.vibrancy.map(|v| v.0), Some(0.3));
+        assert_eq!(
+            cfg.window_rules[0]
+                .background_effect
+                .vibrancy_darkness
+                .map(|v| v.0),
+            Some(0.15)
+        );
+        assert_eq!(cfg.window_rules[0].background_effect.brightness.map(|v| v.0), Some(0.9));
+        assert_eq!(cfg.window_rules[0].background_effect.contrast.map(|v| v.0), Some(1.1));
+        assert_eq!(
+            cfg.window_rules[1].hdr,
+            Some(crate::window_rule::HdrRule::On)
+        );
+        assert_eq!(
+            cfg.binds.0[0].press_action(),
+            Some(&crate::Action::ToggleOutputHdr)
         );
     }
 }

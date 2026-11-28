@@ -30,12 +30,39 @@ pub struct BackgroundEffect {
     options: Options,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PostprocessParams {
+    pub noise: f32,
+    pub saturation: f32,
+    pub brightness: f32,
+    pub contrast: f32,
+    pub vibrancy: f32,
+    pub vibrancy_darkness: f32,
+}
+
+impl Default for PostprocessParams {
+    fn default() -> Self {
+        Self {
+            noise: 0.0,
+            saturation: 1.0,
+            brightness: 1.0,
+            contrast: 1.0,
+            vibrancy: 0.0,
+            vibrancy_darkness: 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Options {
     pub blur: bool,
     pub xray: bool,
     pub noise: Option<f64>,
     pub saturation: Option<f64>,
+    pub brightness: Option<f64>,
+    pub contrast: Option<f64>,
+    pub vibrancy: Option<f64>,
+    pub vibrancy_darkness: Option<f64>,
 }
 
 impl Options {
@@ -44,6 +71,9 @@ impl Options {
             || self.blur
             || self.noise.is_some_and(|x| x > 0.)
             || self.saturation.is_some_and(|x| x != 1.)
+            || self.brightness.is_some_and(|x| x != 1.)
+            || self.contrast.is_some_and(|x| x != 1.)
+            || self.vibrancy.is_some_and(|x| x > 0.)
     }
 }
 
@@ -126,6 +156,10 @@ impl BackgroundEffect {
             xray: effect.xray == Some(true),
             noise: effect.noise,
             saturation: effect.saturation,
+            brightness: effect.brightness,
+            contrast: effect.contrast,
+            vibrancy: effect.vibrancy,
+            vibrancy_darkness: effect.vibrancy_darkness,
         };
 
         // If we have some background effect but xray wasn't explicitly set, default it to true
@@ -167,18 +201,44 @@ impl BackgroundEffect {
 
         let damage = self.damage.render(params.geometry);
 
-        // Use noise/saturation from options, falling back to blur defaults if blurred, and
-        // to no effect if not blurred.
+        // Use postprocess options from window/layer rules, falling back to blur defaults if
+        // blurred, and to neutral values if not blurred.
         let blur = self.options.blur && !self.blur_config.off;
         let blur_options = blur.then_some(BlurOptions::from(self.blur_config));
-        let noise = if blur { self.blur_config.noise } else { 0. };
-        let noise = self.options.noise.unwrap_or(noise) as f32;
-        let saturation = if blur {
-            self.blur_config.saturation
+        let noise = self
+            .options
+            .noise
+            .unwrap_or(if blur { self.blur_config.noise } else { 0. }) as f32;
+        let saturation = self
+            .options
+            .saturation
+            .unwrap_or(if blur { self.blur_config.saturation } else { 1. }) as f32;
+        let brightness = self
+            .options
+            .brightness
+            .unwrap_or(if blur { self.blur_config.brightness } else { 1. }) as f32;
+        let contrast = self
+            .options
+            .contrast
+            .unwrap_or(if blur { self.blur_config.contrast } else { 1. }) as f32;
+        let vibrancy = self
+            .options
+            .vibrancy
+            .unwrap_or(if blur { self.blur_config.vibrancy } else { 0. }) as f32;
+        let vibrancy_darkness = self.options.vibrancy_darkness.unwrap_or(if blur {
+            self.blur_config.vibrancy_darkness
         } else {
-            1.
+            0.
+        }) as f32;
+
+        let postprocess = PostprocessParams {
+            noise,
+            saturation,
+            brightness,
+            contrast,
+            vibrancy,
+            vibrancy_darkness,
         };
-        let saturation = self.options.saturation.unwrap_or(saturation) as f32;
 
         if self.options.xray {
             let Some(xray) = ctx.xray else {
@@ -191,15 +251,14 @@ impl BackgroundEffect {
                 params,
                 xray_pos,
                 blur,
-                noise,
-                saturation,
+                postprocess,
                 &mut |elem| push(elem.into()),
             );
         } else {
             // Render non-xray effect.
-            let elem = self
-                .nonxray
-                .render(ns, params, blur_options, noise, saturation);
+            let elem =
+                self.nonxray
+                    .render_for_target(ctx.target, ns, params, blur_options, postprocess);
             push(elem.into());
         }
     }

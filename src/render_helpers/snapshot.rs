@@ -1,13 +1,57 @@
-use std::cell::OnceCell;
+use std::cell::RefCell;
 
 use niri_config::BlockOutFrom;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::{Kind, RenderElement};
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
+use smithay::backend::renderer::{ContextId, Renderer as _};
 use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
 use super::{render_to_encompassing_texture, ToRenderElement};
 use crate::render_helpers::{RenderCtx, RenderTarget};
+
+type SnapshotImage = (GlesTexture, Rectangle<i32, Physical>);
+
+#[derive(Debug, PartialEq)]
+struct CacheKey {
+    context: ContextId<GlesTexture>,
+    scale: Scale<f64>,
+    scene: Option<super::color_pipeline::LinearSceneKey>,
+}
+
+#[derive(Default, Debug)]
+pub struct SnapshotCache(RefCell<Vec<(CacheKey, SnapshotImage)>>);
+
+impl SnapshotCache {
+    fn render<C, E>(
+        &self,
+        renderer: &mut GlesRenderer,
+        key: CacheKey,
+        contents: &[C],
+    ) -> Option<SnapshotImage>
+    where
+        C: ToRenderElement<RenderElement = E>,
+        E: RenderElement<GlesRenderer>,
+    {
+        let mut entries = self.0.borrow_mut();
+        if let Some((_, image)) = entries.iter().find(|(k, _)| *k == key) {
+            return Some(image.clone());
+        }
+        let format = if key.scene.is_some() { Fourcc::Abgr16161616f } else { Fourcc::Abgr8888 };
+        let elements: Vec<_> = contents.iter()
+            .map(|b| b.to_render_element(Point::default(), key.scale, 1., Kind::Unspecified))
+            .collect();
+        let (texture, _, geo) = render_to_encompassing_texture(renderer, key.scale, Transform::Normal, format, &elements)
+            .map_err(|err| warn!("error rendering snapshot: {err:?}")).ok()?;
+        let image = (texture, geo);
+        // Display and SDR capture can alternate during one animation.
+        if entries.len() == 2 {
+            entries.remove(0);
+        }
+        entries.push((key, image.clone()));
+        Some(image)
+    }
+}
 
 /// Snapshot of a render.
 #[derive(Debug)]
@@ -35,13 +79,13 @@ pub struct RenderSnapshot<C, B> {
     pub size: Size<f64, Logical>,
 
     /// Contents rendered into a texture (lazily).
-    pub texture: OnceCell<Option<(GlesTexture, Rectangle<i32, Physical>)>>,
+    pub texture: SnapshotCache,
 
     /// Contents with blocked-out bg rendered into a texture (lazily).
-    pub texture_with_blocked_out_bg: OnceCell<Option<(GlesTexture, Rectangle<i32, Physical>)>>,
+    pub texture_with_blocked_out_bg: SnapshotCache,
 
     /// Blocked-out contents rendered into a texture (lazily).
-    pub blocked_out_texture: OnceCell<Option<(GlesTexture, Rectangle<i32, Physical>)>>,
+    pub blocked_out_texture: SnapshotCache,
 }
 
 impl<C, B, EC, EB> RenderSnapshot<C, B>
@@ -55,91 +99,20 @@ where
         &self,
         ctx: RenderCtx<GlesRenderer>,
         scale: Scale<f64>,
-    ) -> Option<&(GlesTexture, Rectangle<i32, Physical>)> {
-        // We don't check for should_hide() here. The only way for that to be true here is when
-        // rendering a resizing window that went from blocked-out-hidden to currently visible.
-        // It's ok to render the black rectangle in this case, and avoids having to deal with edge
-        // cases like animated border size not matching window size.
+    ) -> Option<SnapshotImage> {
+        let key = CacheKey {
+            context: ctx.renderer.context_id(),
+            scene: ctx.renderer.color_context()
+                .and_then(|c| c.downcast_ref::<crate::color::OutputColorState>())
+                .map(super::color_pipeline::LinearSceneKey::from_output),
+            scale,
+        };
         if ctx.target.should_block_out(self.block_out_from) {
-            self.blocked_out_texture.get_or_init(|| {
-                let _span = tracy_client::span!("RenderSnapshot::texture");
-
-                let elements: Vec<_> = self
-                    .blocked_out_contents
-                    .iter()
-                    .map(|baked| {
-                        baked.to_render_element(Point::from((0., 0.)), scale, 1., Kind::Unspecified)
-                    })
-                    .collect();
-
-                match render_to_encompassing_texture(
-                    ctx.renderer,
-                    scale,
-                    Transform::Normal,
-                    Fourcc::Abgr8888,
-                    &elements,
-                ) {
-                    Ok((texture, _sync_point, geo)) => Some((texture, geo)),
-                    Err(err) => {
-                        warn!("error rendering blocked-out contents to texture: {err:?}");
-                        None
-                    }
-                }
-            })
-        } else if ctx.target != RenderTarget::Output && self.contents_with_blocked_out_bg.is_some()
-        {
-            let contents = self.contents_with_blocked_out_bg.as_ref().unwrap();
-            self.texture_with_blocked_out_bg.get_or_init(|| {
-                let _span = tracy_client::span!("RenderSnapshot::texture");
-
-                let elements: Vec<_> = contents
-                    .iter()
-                    .map(|baked| {
-                        baked.to_render_element(Point::from((0., 0.)), scale, 1., Kind::Unspecified)
-                    })
-                    .collect();
-
-                match render_to_encompassing_texture(
-                    ctx.renderer,
-                    scale,
-                    Transform::Normal,
-                    Fourcc::Abgr8888,
-                    &elements,
-                ) {
-                    Ok((texture, _sync_point, geo)) => Some((texture, geo)),
-                    Err(err) => {
-                        warn!("error rendering contents with blocked-out bg to texture: {err:?}");
-                        None
-                    }
-                }
-            })
+            self.blocked_out_texture.render(ctx.renderer, key, &self.blocked_out_contents)
+        } else if let Some(contents) = self.contents_with_blocked_out_bg.as_ref().filter(|_| ctx.target != RenderTarget::Output) {
+            self.texture_with_blocked_out_bg.render(ctx.renderer, key, contents)
         } else {
-            self.texture.get_or_init(|| {
-                let _span = tracy_client::span!("RenderSnapshot::texture");
-
-                let elements: Vec<_> = self
-                    .contents
-                    .iter()
-                    .map(|baked| {
-                        baked.to_render_element(Point::from((0., 0.)), scale, 1., Kind::Unspecified)
-                    })
-                    .collect();
-
-                match render_to_encompassing_texture(
-                    ctx.renderer,
-                    scale,
-                    Transform::Normal,
-                    Fourcc::Abgr8888,
-                    &elements,
-                ) {
-                    Ok((texture, _sync_point, geo)) => Some((texture, geo)),
-                    Err(err) => {
-                        warn!("error rendering contents to texture: {err:?}");
-                        None
-                    }
-                }
-            })
+            self.texture.render(ctx.renderer, key, &self.contents)
         }
-        .as_ref()
     }
 }

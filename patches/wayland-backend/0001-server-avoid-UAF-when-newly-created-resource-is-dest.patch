@@ -1,0 +1,118 @@
+From 571e5506818226ff0a641f1fa364ca7227b4c664 Mon Sep 17 00:00:00 2001
+From: Mikhail <ochalitva@gmail.com>
+Date: Sat, 28 Nov 2026 15:46:37 +0300
+Subject: [PATCH] server: avoid UAF when newly created resource is destroyed
+ during creating request
+
+---
+ src/rs/server_impl/common_poll.rs | 18 +++++++++--
+ src/sys/server_impl/mod.rs        | 52 ++++++++++++++++++++++++++-----
+ 2 files changed, 59 insertions(+), 11 deletions(-)
+
+diff --git a/src/rs/server_impl/common_poll.rs b/src/rs/server_impl/common_poll.rs
+index 83b279a..2b26e2e 100644
+--- a/src/rs/server_impl/common_poll.rs
++++ b/src/rs/server_impl/common_poll.rs
+@@ -278,10 +278,22 @@ impl<D> InnerBackend<D> {
+                     match (created_id, ret) {
+                         (Some(child_id), Some(child_data)) => {
+                             if let Ok(client) = state.clients.get_client_mut(client_id.clone()) {
+-                                client
++                                if client
+                                     .map
+-                                    .with(child_id.id, |obj| obj.data.user_data = child_data)
+-                                    .unwrap();
++                                    .with(child_id.id, |obj| obj.data.user_data = child_data.clone())
++                                    .is_err()
++                                {
++                                    // The child resource was already destroyed during the creating
++                                    // request (e.g. a server destructor event was sent inline).
++                                    std::mem::drop(state);
++                                    child_data.destroyed(
++                                        &handle.clone(),
++                                        data,
++                                        ClientId { id: client_id.clone() },
++                                        ObjectId { id: child_id },
++                                    );
++                                    state = self.state.lock().unwrap();
++                                }
+                             }
+                         }
+                         (None, None) => {}
+diff --git a/src/sys/server_impl/mod.rs b/src/sys/server_impl/mod.rs
+index 2251316..4047344 100644
+--- a/src/sys/server_impl/mod.rs
++++ b/src/sys/server_impl/mod.rs
+@@ -1441,12 +1441,27 @@ unsafe extern "C" fn global_bind<D: 'static>(
+         let obj_data = global_udata.handler.clone().bind(
+             &Handle { handle: InnerHandle { state: state_arc.clone() } },
+             data,
+-            ClientId { id: client_id },
++            ClientId { id: client_id.clone() },
+             GlobalId { id: global_id },
+-            ObjectId { id: object_id },
++            ObjectId { id: object_id.clone() },
+         );
+-        // Safety: udata was just created, it is valid
+-        unsafe { (*udata).data = obj_data };
++        if object_id.alive.load(Ordering::Acquire) {
++            // Safety: udata is still alive (resource_destructor has not run).
++            unsafe { (*udata).data = obj_data };
++        } else {
++            // The bound resource was already destroyed during bind() (e.g. via a destructor event);
++            // resource_destructor freed `udata` and queued `UninitObjectData`, so queue `obj_data`
++            // for destruction instead of dereferencing the freed pointer.
++            let mut state = state_arc.lock().unwrap();
++            let state = (&mut *state as &mut dyn ErasedState)
++                .downcast_mut::<State<D>>()
++                .expect("Wrong type parameter in global_bind.");
++            state.pending_destructors.push((
++                obj_data,
++                ClientId { id: client_id },
++                ObjectId { id: object_id },
++            ));
++        }
+     })
+ }
+ 
+@@ -1647,12 +1662,33 @@ unsafe extern "C" fn resource_dispatcher<D: 'static>(
+     }
+ 
+     match (created, ret) {
+-        (Some((_, child_udata_ptr)), Some(child_data)) => unsafe {
+-            (*child_udata_ptr).data = child_data;
+-        },
++        (Some((child_id, child_udata_ptr)), Some(child_data)) => {
++            if child_id.alive.load(Ordering::Acquire) {
++                // Safety: child_udata_ptr is still alive (resource_destructor has not run).
++                unsafe {
++                    (*child_udata_ptr).data = child_data;
++                }
++            } else {
++                // The child resource was already destroyed during the creating request (e.g. a
++                // server destructor event like wp_image_description_info_v1.done was sent inside
++                // the request handler). `resource_destructor` freed `child_udata_ptr` and queued
++                // `UninitObjectData`, so avoid the use-after-free and queue `child_data` instead.
++                HANDLE.with(|&(ref state_arc, _)| {
++                    let mut state = state_arc.lock().unwrap();
++                    let state = (&mut *state as &mut dyn ErasedState)
++                        .downcast_mut::<State<D>>()
++                        .expect("Wrong type parameter in resource_dispatcher.");
++                    state.pending_destructors.push((
++                        child_data,
++                        ClientId { id: client_id.clone() },
++                        ObjectId { id: child_id },
++                    ));
++                });
++            }
++        }
+         (Some((child_id, _)), None) => {
+             // Accept a missing object data if a protocol error occurred (and the object is already dead)
+-            if client_id.alive.load(Ordering::Acquire) {
++            if client_id.alive.load(Ordering::Acquire) && child_id.alive.load(Ordering::Acquire) {
+                 panic!("Callback creating object {child_id} did not provide any object data.");
+             }
+         }
+-- 
+2.56.1
+

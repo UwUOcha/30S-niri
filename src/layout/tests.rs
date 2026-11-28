@@ -1,4 +1,4 @@
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 
 use insta::{assert_compact_debug_snapshot, assert_snapshot};
 use niri_config::utils::Flag;
@@ -122,9 +122,9 @@ impl TestWindow {
                         blocked_out_contents: Vec::new(),
                         block_out_from: None,
                         size: self.0.bbox.get().size.to_f64(),
-                        texture: OnceCell::new(),
+                        texture: Default::default(),
                         texture_with_blocked_out_bg: Default::default(),
-                        blocked_out_texture: OnceCell::new(),
+                        blocked_out_texture: Default::default(),
                     }));
                 }
 

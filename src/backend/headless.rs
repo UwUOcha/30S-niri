@@ -111,6 +111,11 @@ impl Headless {
                 vrr_enabled: false,
                 logical: Some(logical_output(&output)),
                 max_bpc: None,
+                hdr_supported: false,
+                hdr_enabled: false,
+                hdr_mode: niri_ipc::HdrMode::Off,
+                max_luminance: None,
+                sdr_max_luminance: None,
             },
         );
 

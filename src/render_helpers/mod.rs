@@ -23,6 +23,7 @@ use solid_color::{SolidColorBuffer, SolidColorRenderElement};
 
 use self::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use self::texture::{TextureBuffer, TextureRenderElement};
+use crate::color::OutputColorState;
 use crate::render_helpers::renderer::AsGlesRenderer;
 use crate::render_helpers::xray::Xray;
 
@@ -30,6 +31,7 @@ pub mod background_effect;
 pub mod blur;
 pub mod border;
 pub mod clipped_surface;
+pub mod color_pipeline;
 pub mod damage;
 pub mod debug;
 pub mod effect_buffer;
@@ -83,7 +85,7 @@ impl<'a, R: AsGlesRenderer> RenderCtx<'a, R> {
 }
 
 /// What we're rendering for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RenderTarget {
     /// Rendering to display on screen.
     Output = 0,
@@ -228,6 +230,18 @@ pub fn render_to_texture(
     fourcc: Fourcc,
     elements: impl Iterator<Item = impl RenderElement<GlesRenderer>>,
 ) -> anyhow::Result<(GlesTexture, SyncPoint)> {
+    render_to_texture_tonemapped(renderer, size, scale, transform, fourcc, elements, None)
+}
+
+pub fn render_to_texture_tonemapped(
+    renderer: &mut GlesRenderer,
+    size: Size<i32, Physical>,
+    scale: Scale<f64>,
+    transform: Transform,
+    fourcc: Fourcc,
+    elements: impl Iterator<Item = impl RenderElement<GlesRenderer>>,
+    capture_color: Option<&OutputColorState>,
+) -> anyhow::Result<(GlesTexture, SyncPoint)> {
     let _span = tracy_client::span!();
 
     let mut texture = create_texture(renderer, size, fourcc).context("error creating texture")?;
@@ -237,7 +251,19 @@ pub fn render_to_texture(
             .bind(&mut texture)
             .context("error binding texture")?;
 
-        render_elements(renderer, &mut target, size, scale, transform, elements)?
+        if let Some(sdr_output) = capture_color {
+            color_pipeline::render_elements_tonemapped_to_sdr(
+                renderer,
+                &mut target,
+                size,
+                scale,
+                transform,
+                elements,
+                sdr_output,
+            )?
+        } else {
+            render_elements(renderer, &mut target, size, scale, transform, elements)?
+        }
     };
 
     Ok((texture, sync_point))
@@ -251,6 +277,18 @@ pub fn render_and_download(
     fourcc: Fourcc,
     elements: impl Iterator<Item = impl RenderElement<GlesRenderer>>,
 ) -> anyhow::Result<GlesMapping> {
+    render_and_download_tonemapped(renderer, size, scale, transform, fourcc, elements, None)
+}
+
+pub fn render_and_download_tonemapped(
+    renderer: &mut GlesRenderer,
+    size: Size<i32, Physical>,
+    scale: Scale<f64>,
+    transform: Transform,
+    fourcc: Fourcc,
+    elements: impl Iterator<Item = impl RenderElement<GlesRenderer>>,
+    capture_color: Option<&OutputColorState>,
+) -> anyhow::Result<GlesMapping> {
     let _span = tracy_client::span!();
 
     let mut texture = create_texture(renderer, size, fourcc).context("error creating texture")?;
@@ -258,8 +296,21 @@ pub fn render_and_download(
         .bind(&mut texture)
         .context("error binding texture")?;
 
-    let _sync = render_elements(renderer, &mut target, size, scale, transform, elements)
-        .context("error rendering")?;
+    let _sync = if let Some(sdr_output) = capture_color {
+        color_pipeline::render_elements_tonemapped_to_sdr(
+            renderer,
+            &mut target,
+            size,
+            scale,
+            transform,
+            elements,
+            sdr_output,
+        )
+        .context("error rendering")?
+    } else {
+        render_elements(renderer, &mut target, size, scale, transform, elements)
+            .context("error rendering")?
+    };
 
     copy_framebuffer(renderer, &target, fourcc).context("error copying framebuffer")
 }
@@ -271,6 +322,24 @@ pub fn render_and_download_with_damage(
     elements: &[impl RenderElement<GlesRenderer>],
     states: RenderElementStates,
 ) -> anyhow::Result<GlesMapping> {
+    render_and_download_with_damage_tonemapped(
+        renderer,
+        damage_tracker,
+        fourcc,
+        elements,
+        states,
+        None,
+    )
+}
+
+pub fn render_and_download_with_damage_tonemapped(
+    renderer: &mut GlesRenderer,
+    damage_tracker: &mut OutputDamageTracker,
+    fourcc: Fourcc,
+    elements: &[impl RenderElement<GlesRenderer>],
+    states: RenderElementStates,
+    capture_color: Option<&OutputColorState>,
+) -> anyhow::Result<GlesMapping> {
     let _span = tracy_client::span!();
 
     let (size, _scale, _transform) = damage_tracker.mode().try_into().unwrap();
@@ -279,16 +348,28 @@ pub fn render_and_download_with_damage(
         .bind(&mut texture)
         .context("error binding texture")?;
 
-    let _res = damage_tracker
-        .render_output_with_states(
+    if let Some(sdr_output) = capture_color {
+        let _sync = color_pipeline::render_output_with_states_tonemapped_to_sdr(
             renderer,
+            damage_tracker,
             &mut target,
-            0,
             elements,
-            Color32F::TRANSPARENT,
             states,
+            sdr_output,
         )
         .context("error rendering")?;
+    } else {
+        let _res = damage_tracker
+            .render_output_with_states(
+                renderer,
+                &mut target,
+                0,
+                elements,
+                Color32F::TRANSPARENT,
+                states,
+            )
+            .context("error rendering")?;
+    }
 
     copy_framebuffer(renderer, &target, fourcc).context("error copying framebuffer")
 }
@@ -301,10 +382,30 @@ pub fn render_to_vec(
     fourcc: Fourcc,
     elements: impl Iterator<Item = impl RenderElement<GlesRenderer>>,
 ) -> anyhow::Result<Vec<u8>> {
+    render_to_vec_tonemapped(renderer, size, scale, transform, fourcc, elements, None)
+}
+
+pub fn render_to_vec_tonemapped(
+    renderer: &mut GlesRenderer,
+    size: Size<i32, Physical>,
+    scale: Scale<f64>,
+    transform: Transform,
+    fourcc: Fourcc,
+    elements: impl Iterator<Item = impl RenderElement<GlesRenderer>>,
+    capture_color: Option<&OutputColorState>,
+) -> anyhow::Result<Vec<u8>> {
     let _span = tracy_client::span!();
 
-    let mapping = render_and_download(renderer, size, scale, transform, fourcc, elements)
-        .context("error rendering")?;
+    let mapping = render_and_download_tonemapped(
+        renderer,
+        size,
+        scale,
+        transform,
+        fourcc,
+        elements,
+        capture_color,
+    )
+    .context("error rendering")?;
     let copy = renderer
         .map_texture(&mapping)
         .context("error mapping texture")?;
@@ -314,9 +415,20 @@ pub fn render_to_vec(
 pub fn render_to_dmabuf(
     renderer: &mut GlesRenderer,
     damage_tracker: &mut OutputDamageTracker,
+    dmabuf: Dmabuf,
+    elements: &[impl RenderElement<GlesRenderer>],
+    states: RenderElementStates,
+) -> anyhow::Result<SyncPoint> {
+    render_to_dmabuf_tonemapped(renderer, damage_tracker, dmabuf, elements, states, None)
+}
+
+pub fn render_to_dmabuf_tonemapped(
+    renderer: &mut GlesRenderer,
+    damage_tracker: &mut OutputDamageTracker,
     mut dmabuf: Dmabuf,
     elements: &[impl RenderElement<GlesRenderer>],
     states: RenderElementStates,
+    capture_color: Option<&OutputColorState>,
 ) -> anyhow::Result<SyncPoint> {
     let _span = tracy_client::span!();
     let (size, _scale, _transform) = damage_tracker.mode().try_into().unwrap();
@@ -326,17 +438,29 @@ pub fn render_to_dmabuf(
     );
 
     let mut target = renderer.bind(&mut dmabuf).context("error binding dmabuf")?;
-    let res = damage_tracker
-        .render_output_with_states(
+    if let Some(sdr_output) = capture_color {
+        color_pipeline::render_output_with_states_tonemapped_to_sdr(
             renderer,
+            damage_tracker,
             &mut target,
-            0,
             elements,
-            Color32F::TRANSPARENT,
             states,
+            sdr_output,
         )
-        .context("error rendering to dmabuf")?;
-    Ok(res.sync)
+        .context("error rendering to dmabuf")
+    } else {
+        let res = damage_tracker
+            .render_output_with_states(
+                renderer,
+                &mut target,
+                0,
+                elements,
+                Color32F::TRANSPARENT,
+                states,
+            )
+            .context("error rendering to dmabuf")?;
+        Ok(res.sync)
+    }
 }
 
 pub fn render_to_shm(
@@ -345,6 +469,17 @@ pub fn render_to_shm(
     buffer: &WlBuffer,
     elements: &[impl RenderElement<GlesRenderer>],
     states: RenderElementStates,
+) -> anyhow::Result<()> {
+    render_to_shm_tonemapped(renderer, damage_tracker, buffer, elements, states, None)
+}
+
+pub fn render_to_shm_tonemapped(
+    renderer: &mut GlesRenderer,
+    damage_tracker: &mut OutputDamageTracker,
+    buffer: &WlBuffer,
+    elements: &[impl RenderElement<GlesRenderer>],
+    states: RenderElementStates,
+    capture_color: Option<&OutputColorState>,
 ) -> anyhow::Result<()> {
     let _span = tracy_client::span!();
     // The pointer and length are the client's entire pool, which may hold other
@@ -387,16 +522,28 @@ pub fn render_to_shm(
             .bind(&mut texture)
             .context("error binding texture")?;
 
-        let _res = damage_tracker
-            .render_output_with_states(
+        if let Some(sdr_output) = capture_color {
+            let _sync = color_pipeline::render_output_with_states_tonemapped_to_sdr(
                 renderer,
+                damage_tracker,
                 &mut target,
-                0,
                 elements,
-                Color32F::TRANSPARENT,
                 states,
+                sdr_output,
             )
             .context("error rendering")?;
+        } else {
+            let _res = damage_tracker
+                .render_output_with_states(
+                    renderer,
+                    &mut target,
+                    0,
+                    elements,
+                    Color32F::TRANSPARENT,
+                    states,
+                )
+                .context("error rendering")?;
+        }
 
         let mapping =
             copy_framebuffer(renderer, &target, fourcc).context("error copying framebuffer")?;
@@ -489,16 +636,40 @@ impl CaptureBuffer {
         elements: &[impl RenderElement<GlesRenderer>],
         states: RenderElementStates,
     ) -> anyhow::Result<SyncPoint> {
+        self.render_tonemapped(renderer, damage_tracker, elements, states, None)
+    }
+
+    pub fn render_tonemapped(
+        &self,
+        renderer: &mut GlesRenderer,
+        damage_tracker: &mut OutputDamageTracker,
+        elements: &[impl RenderElement<GlesRenderer>],
+        states: RenderElementStates,
+        capture_color: Option<&OutputColorState>,
+    ) -> anyhow::Result<SyncPoint> {
         match self {
             CaptureBuffer::Dma(dmabuf) => {
-                let sync =
-                    render_to_dmabuf(renderer, damage_tracker, dmabuf.clone(), elements, states)
-                        .context("error rendering to screencopy dmabuf")?;
+                let sync = render_to_dmabuf_tonemapped(
+                    renderer,
+                    damage_tracker,
+                    dmabuf.clone(),
+                    elements,
+                    states,
+                    capture_color,
+                )
+                .context("error rendering to screencopy dmabuf")?;
                 Ok(sync)
             }
             CaptureBuffer::Shm(wl_buffer) => {
-                render_to_shm(renderer, damage_tracker, wl_buffer, elements, states)
-                    .context("error rendering to screencopy shm buffer")?;
+                render_to_shm_tonemapped(
+                    renderer,
+                    damage_tracker,
+                    wl_buffer,
+                    elements,
+                    states,
+                    capture_color,
+                )
+                .context("error rendering to screencopy shm buffer")?;
                 Ok(SyncPoint::signaled())
             }
         }

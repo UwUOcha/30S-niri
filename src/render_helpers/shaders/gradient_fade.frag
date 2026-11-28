@@ -22,6 +22,8 @@ uniform float tint;
 
 // x is left edge, y is right edge of the gradient.
 uniform vec2 cutoff;
+uniform float niri_linear_output;
+uniform mat3 niri_srgb_to_target;
 
 void main() {
     // Sample the texture.
@@ -29,6 +31,16 @@ void main() {
 #if defined(NO_ALPHA)
     color = vec4(color.rgb, 1.0);
 #endif
+
+    if (niri_linear_output > 0.5 && color.a > 0.0) {
+        vec3 unpremul = clamp(color.rgb / color.a, 0.0, 1.0);
+        vec3 lin = vec3(
+            unpremul.r > 0.0 ? pow(unpremul.r, 2.2) : 0.0,
+            unpremul.g > 0.0 ? pow(unpremul.g, 2.2) : 0.0,
+            unpremul.b > 0.0 ? pow(unpremul.b, 2.2) : 0.0
+        );
+        color.rgb = max(niri_srgb_to_target * lin, vec3(0.0)) * color.a;
+    }
 
     if (cutoff.x < cutoff.y) {
         float fade = clamp((cutoff.y - v_coords.x) / (cutoff.y - cutoff.x), 0.0, 1.0);

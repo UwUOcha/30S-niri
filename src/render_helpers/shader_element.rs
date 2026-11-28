@@ -17,6 +17,7 @@ use super::renderer::AsGlesFrame;
 use super::resources::Resources;
 use super::shaders::{ProgramType, Shaders};
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
+use crate::color::{rgb_to_rgb_matrix, OutputColorState, Primaries};
 
 /// Renders a shader with optional texture input, on the primary GPU.
 #[derive(Debug, Clone)]
@@ -374,6 +375,10 @@ impl RenderElement<GlesRenderer> for ShaderRenderElement {
 
         let has_debug = !frame.debug_flags().is_empty();
         let has_tint = frame.debug_flags().contains(DebugFlags::TINT);
+        let linear_output_color = frame
+            .color_context()
+            .and_then(|c| c.downcast_ref::<OutputColorState>())
+            .map(|out| rgb_to_rgb_matrix(Primaries::SRGB, out.target_primaries, true));
 
         // render
         let span_loc = smithay::gpu_span_location!("draw shader");
@@ -438,6 +443,21 @@ impl RenderElement<GlesRenderer> for ShaderRenderElement {
                                 GlesError::UnknownUniform(uniform.name.clone().into_owned())
                             })?;
                     uniform.value.set(gl, desc)?;
+                }
+
+                if let Some(desc) = program.additional_uniforms.get("niri_linear_output") {
+                    gl.Uniform1f(
+                        desc.location,
+                        if linear_output_color.is_some() {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                    );
+                }
+                if let Some(desc) = program.additional_uniforms.get("niri_srgb_to_target") {
+                    let mat = linear_output_color.unwrap_or(Mat3::IDENTITY);
+                    gl.UniformMatrix3fv(desc.location, 1, ffi::FALSE, mat.as_ref().as_ptr());
                 }
 
                 gl.EnableVertexAttribArray(program.attrib_vert as u32);

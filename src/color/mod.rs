@@ -1,0 +1,1244 @@
+pub mod drm;
+pub mod math;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use glam::Vec3;
+use smithay::backend::renderer::Color32F;
+
+pub use drm::{
+    HdrStaticMetadataInfo, HDMI_EOTF_BT_2100_HLG, HDMI_EOTF_SMPTE_ST2084,
+    HDMI_EOTF_TRADITIONAL_GAMMA_SDR,
+};
+pub use math::{
+    bradford_adaptation_matrix, bt2390_eetf, gamma22_eotf, gamma22_oetf, pq_eotf, pq_oetf,
+    rgb_to_rgb_matrix, srgb_eotf, srgb_oetf, Chromaticity, Primaries, PQ_MAX_NITS,
+};
+
+/// ITU-R BT.2408 standard SDR reference white in HDR environments (cd/m²).
+pub const BT2408_REFERENCE_WHITE_NITS: f32 = 203.0;
+/// Standard sRGB / Windows scRGB reference white (cd/m²).
+pub const SRGB_REFERENCE_WHITE_NITS: f32 = 80.0;
+/// Default HDR peak fallback when neither config nor EDID specifies a peak luminance.
+pub const DEFAULT_HDR_MAX_LUMINANCE: f32 = 400.0;
+
+static NEXT_IMAGE_DESCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Globally unique, non-zero identifier for a `wp_image_description_v1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImageDescriptionId(u64);
+
+impl ImageDescriptionId {
+    pub fn next() -> Self {
+        Self(NEXT_IMAGE_DESCRIPTION_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Named primaries corresponding to `wp_color_manager_v1::Primaries`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NamedPrimaries {
+    Srgb,
+    PalM,
+    Pal,
+    Ntsc,
+    GenericFilm,
+    Bt2020,
+    Cie1931Xyz,
+    DciP3,
+    DisplayP3,
+    AdobeRgb,
+}
+
+impl NamedPrimaries {
+    pub const fn to_primaries(self) -> Primaries {
+        match self {
+            Self::Srgb => Primaries::SRGB,
+            Self::PalM => Primaries::PAL_M,
+            Self::Pal => Primaries::PAL,
+            Self::Ntsc => Primaries::NTSC,
+            Self::GenericFilm => Primaries::GENERIC_FILM,
+            Self::Bt2020 => Primaries::BT2020,
+            Self::Cie1931Xyz => Primaries::CIE1931_XYZ,
+            Self::DciP3 => Primaries::DCI_P3,
+            Self::DisplayP3 => Primaries::DISPLAY_P3,
+            Self::AdobeRgb => Primaries::ADOBE_RGB,
+        }
+    }
+}
+
+/// Transfer function corresponding to `wp_color_manager_v1::TransferFunction` plus `set_tf_power`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TransferFunction {
+    /// Pure power 2.2 (default SDR display EOTF).
+    Gamma22,
+    /// Pure power 2.8.
+    Gamma28,
+    /// Extended linear (`ext_linear`, signed/unclamped).
+    ExtLinear,
+    /// SMPTE ST 2084 PQ (perceptual quantizer, 0..10000 cd/m²).
+    St2084Pq,
+    /// ITU-R BT.2100 HLG (Hybrid Log-Gamma).
+    Hlg,
+    /// IEC 61966-2-1 two-piece sRGB curve (`compound_power_2_4` / legacy `srgb`).
+    CompoundPower24,
+    /// Extended two-piece sRGB curve (`ext_srgb`, mirrored for negative values).
+    ExtCompoundPower24,
+    /// ITU-R BT.1886 (gamma 2.4 with black/white luminance parameters).
+    Bt1886,
+    /// SMPTE 240M.
+    St240,
+    /// Log 100:1.
+    Log100,
+    /// Log 316.22777:1.
+    Log316,
+    /// IEC 61966-2-4 xvYCC.
+    Xvycc,
+    /// SMPTE ST 428-1.
+    St428,
+    /// Arbitrary power function `x^p` (`1.0 <= p <= 10.0`).
+    Power(f32),
+}
+
+impl TransferFunction {
+    /// Integer ID matching `color_common.glsl` `TF_*` constants.
+    pub fn shader_id(self) -> i32 {
+        match self {
+            Self::Gamma22 => 0,
+            Self::Gamma28 => 1,
+            Self::ExtLinear => 2,
+            Self::St2084Pq => 3,
+            Self::Hlg => 4,
+            Self::CompoundPower24 => 5,
+            Self::ExtCompoundPower24 => 6,
+            Self::Bt1886 => 7,
+            Self::St240 => 8,
+            Self::Log100 => 9,
+            Self::Log316 => 10,
+            Self::Xvycc => 11,
+            Self::St428 => 12,
+            Self::Power(_) => 13,
+        }
+    }
+
+    pub fn power_exponent(self) -> f32 {
+        match self {
+            Self::Power(p) => p,
+            Self::Gamma22 => 2.2,
+            Self::Gamma28 => 2.8,
+            _ => 2.2,
+        }
+    }
+
+    /// Default primary luminance range `(min, max, reference)` per `wp-color-management-v1`.
+    pub fn default_luminances(self) -> Luminances {
+        match self {
+            Self::St2084Pq => Luminances {
+                min: 0.005,
+                max: 10000.0,
+                reference: BT2408_REFERENCE_WHITE_NITS,
+            },
+            Self::Hlg => Luminances {
+                min: 0.005,
+                max: 1000.0,
+                reference: BT2408_REFERENCE_WHITE_NITS,
+            },
+            Self::ExtLinear | Self::ExtCompoundPower24 => Luminances {
+                min: 0.0,
+                max: SRGB_REFERENCE_WHITE_NITS,
+                reference: SRGB_REFERENCE_WHITE_NITS,
+            },
+            Self::Bt1886 => Luminances {
+                min: 0.01,
+                max: 100.0,
+                reference: 100.0,
+            },
+            Self::St428 => Luminances {
+                min: 0.0,
+                max: 48.0,
+                reference: 48.0,
+            },
+            _ => Luminances {
+                min: 0.2,
+                max: SRGB_REFERENCE_WHITE_NITS,
+                reference: SRGB_REFERENCE_WHITE_NITS,
+            },
+        }
+    }
+
+    pub fn allows_extended_range(self) -> bool {
+        matches!(
+            self,
+            Self::ExtLinear | Self::ExtCompoundPower24 | Self::Xvycc
+        )
+    }
+}
+
+/// Primary luminance range of an image description (in cd/m²).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Luminances {
+    pub min: f32,
+    pub max: f32,
+    pub reference: f32,
+}
+
+/// Target mastering display and content light level metadata (in cd/m²).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MasteringMetadata {
+    pub primaries: Option<Primaries>,
+    pub min_luminance: Option<f32>,
+    pub max_luminance: Option<f32>,
+    pub max_cll: Option<f32>,
+    pub max_fall: Option<f32>,
+}
+
+/// Rendering intent from `wp_color_manager_v1::RenderIntent`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum RenderIntent {
+    #[default]
+    Perceptual,
+    Relative,
+    Saturation,
+    Absolute,
+    RelativeBpc,
+    AbsoluteNoAdaptation,
+}
+
+/// Special Windows-compatible HDR presets from `wp_color_manager_v1`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum WindowsEncoding {
+    #[default]
+    None,
+    ScRgb,
+    Bt2100,
+}
+
+/// Complete immutable color image description (`wp_image_description_v1`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageDescription {
+    pub id: ImageDescriptionId,
+    pub primaries: Primaries,
+    pub named_primaries: Option<NamedPrimaries>,
+    pub tf: TransferFunction,
+    pub luminances: Luminances,
+    pub luminances_explicit: bool,
+    pub mastering: MasteringMetadata,
+    pub windows_encoding: WindowsEncoding,
+}
+
+impl ImageDescription {
+    pub fn sdr_default(tf: TransferFunction) -> Self {
+        Self {
+            id: ImageDescriptionId::next(),
+            primaries: Primaries::SRGB,
+            named_primaries: Some(NamedPrimaries::Srgb),
+            tf,
+            luminances: tf.default_luminances(),
+            luminances_explicit: false,
+            mastering: MasteringMetadata::default(),
+            windows_encoding: WindowsEncoding::None,
+        }
+    }
+
+    pub fn windows_scrgb() -> Self {
+        Self {
+            id: ImageDescriptionId::next(),
+            primaries: Primaries::SRGB,
+            named_primaries: Some(NamedPrimaries::Srgb),
+            tf: TransferFunction::ExtLinear,
+            luminances: Luminances {
+                min: 0.0,
+                max: 10000.0,
+                reference: SRGB_REFERENCE_WHITE_NITS,
+            },
+            luminances_explicit: false,
+            mastering: MasteringMetadata::default(),
+            windows_encoding: WindowsEncoding::ScRgb,
+        }
+    }
+
+    pub fn windows_bt2100() -> Self {
+        Self {
+            id: ImageDescriptionId::next(),
+            primaries: Primaries::BT2020,
+            named_primaries: Some(NamedPrimaries::Bt2020),
+            tf: TransferFunction::St2084Pq,
+            luminances: TransferFunction::St2084Pq.default_luminances(),
+            luminances_explicit: false,
+            mastering: MasteringMetadata::default(),
+            windows_encoding: WindowsEncoding::Bt2100,
+        }
+    }
+
+    /// True if this image description represents HDR content (should trigger Auto-HDR
+    /// and be decoded at optical HDR luminance rather than SDR desktop white).
+    pub fn is_hdr_content(&self) -> bool {
+        if matches!(
+            self.windows_encoding,
+            WindowsEncoding::ScRgb | WindowsEncoding::Bt2100
+        ) {
+            return true;
+        }
+        if matches!(
+            self.tf,
+            TransferFunction::St2084Pq | TransferFunction::Hlg
+        ) {
+            return true;
+        }
+        if self.tf.allows_extended_range() {
+            if self.luminances.max > self.luminances.reference * 1.15 {
+                return true;
+            }
+            if self
+                .mastering
+                .max_luminance
+                .is_some_and(|m| m > self.luminances.reference * 1.15)
+            {
+                return true;
+            }
+            if self
+                .mastering
+                .max_cll
+                .is_some_and(|m| m > self.luminances.reference * 1.15)
+            {
+                return true;
+            }
+        }
+        self.luminances.max > self.luminances.reference * 1.25
+    }
+
+    /// True if primaries differ meaningfully from standard sRGB / BT.709.
+    pub fn is_wide_color_gamut(&self) -> bool {
+        !self.primaries.approx_eq(&Primaries::SRGB, 1e-4)
+    }
+
+    /// Effective content peak luminance in cd/m² for tone-mapping decisions.
+    ///
+    /// Crucially, for bare PQ (`st2084_pq`) with no mastering metadata and default 10000-nit
+    /// container ceiling (e.g. mpv / libplacebo outputting already-tonemapped PQ), this returns
+    /// `None` so an HDR output passes optical nits through 1:1 without double tone-mapping.
+    pub fn effective_content_peak_nits(&self) -> Option<f32> {
+        if let Some(max_cll) = self.mastering.max_cll.filter(|&v| v > 0.0 && v.is_finite()) {
+            return Some(max_cll);
+        }
+        if let Some(max_m) = self
+            .mastering
+            .max_luminance
+            .filter(|&v| v > 0.0 && v.is_finite())
+        {
+            return Some(max_m);
+        }
+        match self.tf {
+            TransferFunction::St2084Pq => {
+                if self.luminances_explicit && self.luminances.max < 9999.0 {
+                    Some(self.luminances.max)
+                } else {
+                    None
+                }
+            }
+            TransferFunction::Hlg => Some(self.luminances.max.max(1000.0)),
+            TransferFunction::ExtLinear | TransferFunction::ExtCompoundPower24 => {
+                if self.luminances_explicit {
+                    Some(self.luminances.max)
+                } else {
+                    None
+                }
+            }
+            _ => Some(self.luminances.max),
+        }
+    }
+
+    /// Effective content minimum luminance in cd/m².
+    pub fn effective_content_min_nits(&self) -> f32 {
+        self.mastering
+            .min_luminance
+            .unwrap_or(self.luminances.min)
+            .max(0.0)
+    }
+}
+
+/// Alpha mode from `wp_color_representation_surface_v1::AlphaMode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum AlphaMode {
+    #[default]
+    PremultipliedElectrical,
+    PremultipliedOptical,
+    Straight,
+}
+
+impl AlphaMode {
+    pub fn shader_id(self) -> i32 {
+        match self {
+            Self::PremultipliedElectrical => 0,
+            Self::PremultipliedOptical => 1,
+            Self::Straight => 2,
+        }
+    }
+}
+
+/// Color coefficients from `wp_color_representation_surface_v1::Coefficients`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ColorCoefficients {
+    #[default]
+    Identity,
+    Bt709,
+    Fcc,
+    Bt601,
+    Smpte240,
+    Bt2020,
+    Bt2020Cl,
+    Ictcp,
+}
+
+/// Color range from `wp_color_representation_surface_v1::Range`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ColorRange {
+    #[default]
+    Full,
+    Limited,
+}
+
+/// Chroma location from `wp_color_representation_surface_v1::ChromaLocation`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ChromaLocation {
+    #[default]
+    None,
+    Type0,
+    Type1,
+    Type2,
+    Type3,
+    Type4,
+    Type5,
+}
+
+/// Surface buffer encoding metadata from `wp_color_representation_surface_v1`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ColorRepresentation {
+    pub alpha_mode: AlphaMode,
+    pub coefficients: ColorCoefficients,
+    pub range: ColorRange,
+    pub chroma_location: ChromaLocation,
+}
+
+impl ColorRepresentation {
+    pub fn is_default(&self) -> bool {
+        self.alpha_mode == AlphaMode::PremultipliedElectrical
+            && self.coefficients == ColorCoefficients::Identity
+            && self.range == ColorRange::Full
+    }
+}
+
+/// Combined committed color state attached to a `wl_surface`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SurfaceColorState {
+    pub image_description: Option<Arc<ImageDescription>>,
+    pub render_intent: RenderIntent,
+    pub representation: ColorRepresentation,
+}
+
+impl SurfaceColorState {
+    pub fn is_hdr(&self) -> bool {
+        self.image_description
+            .as_ref()
+            .is_some_and(|d| d.is_hdr_content())
+    }
+
+    pub fn needs_color_pipeline(&self) -> bool {
+        self.image_description.is_some() || !self.representation.is_default()
+    }
+}
+
+/// SDR EOTF selection for untagged / standard SDR content.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SdrEotf {
+    /// Pure gamma 2.2 (recommended for OLED — avoids lifted dark greys).
+    #[default]
+    Gamma22,
+    /// IEC 61966-2-1 two-piece sRGB curve.
+    Srgb,
+}
+
+impl SdrEotf {
+    pub fn transfer_function(self) -> TransferFunction {
+        match self {
+            Self::Gamma22 => TransferFunction::Gamma22,
+            Self::Srgb => TransferFunction::CompoundPower24,
+        }
+    }
+}
+
+/// EDID colorimetry & HDR capabilities parsed via `libdisplay-info` 0.3.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EdidColorCaps {
+    pub hdr_type1: bool,
+    pub hdr_pq: bool,
+    pub hdr_hlg: bool,
+    pub bt2020_rgb: bool,
+    pub bt2020_ycc: bool,
+    pub desired_max_luminance: Option<f32>,
+    pub desired_max_fall: Option<f32>,
+    pub desired_min_luminance: Option<f32>,
+    pub default_primaries: Option<Primaries>,
+    pub default_gamma: Option<f32>,
+}
+
+impl EdidColorCaps {
+    pub fn from_edid(edid: &[u8]) -> Option<Self> {
+        let info = libdisplay_info::info::Info::parse_edid(edid).ok()?;
+        let hdr = info.hdr_static_metadata();
+        let colorimetry = info.supported_signal_colorimetry();
+        let prim = info.default_color_primaries();
+        let default_gamma = info.default_gamma();
+
+        let default_primaries = if prim.has_primaries && prim.has_default_white_point {
+            let candidate = Primaries {
+                r: Chromaticity::new(prim.primary[0].x as f64, prim.primary[0].y as f64),
+                g: Chromaticity::new(prim.primary[1].x as f64, prim.primary[1].y as f64),
+                b: Chromaticity::new(prim.primary[2].x as f64, prim.primary[2].y as f64),
+                w: Chromaticity::new(prim.default_white.x as f64, prim.default_white.y as f64),
+            };
+            candidate.is_valid().then_some(candidate)
+        } else {
+            None
+        };
+
+        let positive = |v: f32| (v.is_finite() && v > 0.0).then_some(v);
+        let non_neg = |v: f32| (v.is_finite() && v >= 0.0).then_some(v);
+
+        // CTA-861 sets desired_content_min_luminance to 0.0 both when genuinely 0 (OLED)
+        // and when absent; only keep it when HDR Type 1 is present.
+        let desired_min_luminance = if hdr.type1 {
+            non_neg(hdr.desired_content_min_luminance)
+        } else {
+            None
+        };
+
+        Some(Self {
+            hdr_type1: hdr.type1,
+            hdr_pq: hdr.pq,
+            hdr_hlg: hdr.hlg,
+            bt2020_rgb: colorimetry.bt2020_rgb,
+            bt2020_ycc: colorimetry.bt2020_ycc,
+            desired_max_luminance: positive(hdr.desired_content_max_luminance),
+            desired_max_fall: positive(hdr.desired_content_max_frame_avg_luminance),
+            desired_min_luminance,
+            default_primaries,
+            default_gamma,
+        })
+    }
+}
+
+/// Hardware DRM + EDID color capabilities of an output connector.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OutputColorCapabilities {
+    pub edid: EdidColorCaps,
+    /// Connector DRM `Colorspace` enum value for `BT2020_RGB` (or DP `RGB_Wide_Fixed`).
+    pub colorspace_bt2020_rgb: Option<u64>,
+    /// Connector DRM `Colorspace` enum value for `Default`.
+    pub colorspace_default: Option<u64>,
+    /// Connector supports `HDR_OUTPUT_METADATA` blob property.
+    pub has_hdr_metadata_prop: bool,
+    /// Connector supports 10-bit+ output (or has no restriction blocking 10-bit).
+    pub max_bpc_supported: Option<u8>,
+}
+
+impl OutputColorCapabilities {
+    /// True if both the display EDID and DRM connector support HDR10 (PQ + BT.2020).
+    pub fn supports_hdr(&self) -> bool {
+        let edid_hdr = self.edid.hdr_pq && self.edid.hdr_type1;
+        let drm_hdr = self.has_hdr_metadata_prop && self.colorspace_bt2020_rgb.is_some();
+        edid_hdr && drm_hdr
+    }
+}
+
+/// Resolved color configuration & live wire state for an output.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputColorState {
+    pub hdr_supported: bool,
+    pub hdr_active: bool,
+    /// Target primaries of the compositor scene and wire output (`BT2020` in HDR, `SRGB` in SDR).
+    pub target_primaries: Primaries,
+    /// Panel peak luminance in cd/m² (e.g. 1000.0 for G93SD).
+    pub max_luminance: f32,
+    /// Panel minimum luminance in cd/m² (0.0 for OLED).
+    pub min_luminance: f32,
+    /// Panel sustained full-screen luminance in cd/m².
+    pub max_fall: f32,
+    /// Target SDR paper white in HDR mode (cd/m², e.g. 100.0 for OLED comfort or 203.0 BT.2408).
+    pub sdr_max_luminance: f32,
+    /// Black floor for SDR content in HDR mode (cd/m², default 0.0 for OLED).
+    pub sdr_min_luminance: f32,
+    /// EOTF applied to untagged SDR content.
+    pub sdr_eotf: SdrEotf,
+    /// Perceptual Oklab chroma multiplier for SDR content (`1.0` = neutral).
+    pub sdr_saturation: f32,
+    /// Whether TPDF IGN dithering is enabled in the output finalize pass.
+    pub dithering: bool,
+    /// Always use the linear FP16 compositing pipeline in SDR (native panel gamut, identity
+    /// primaries matrix, static TPDF dithering + OLED black guard).
+    pub linear_compositing: bool,
+    /// Output swapchain bits per channel (`10` for AB30, `8` for AB24).
+    pub output_bpc: u8,
+    /// Linear RGB white-balance multiplier extracted from `wlr-gamma-control` when HDR suspends
+    /// hardware CRTC gamma LUT.
+    pub gamma_white_balance: [f32; 3],
+    /// Optional dynamic HDR mastering metadata passed through from the active fullscreen HDR
+    /// surface.
+    pub passthrough_hdr_metadata: Option<HdrStaticMetadataInfo>,
+    /// Current `wp_color_management_output_v1` image description.
+    pub output_image_desc: Arc<ImageDescription>,
+    /// Preferred `wp_color_management_surface_feedback_v1` image description.
+    pub preferred_image_desc: Arc<ImageDescription>,
+}
+
+impl Default for OutputColorState {
+    fn default() -> Self {
+        Self::new_sdr(SdrEotf::default(), 8)
+    }
+}
+
+impl OutputColorState {
+    pub fn new_sdr(sdr_eotf: SdrEotf, output_bpc: u8) -> Self {
+        let output_desc = Arc::new(ImageDescription::sdr_default(sdr_eotf.transfer_function()));
+        Self {
+            hdr_supported: false,
+            hdr_active: false,
+            target_primaries: Primaries::SRGB,
+            max_luminance: BT2408_REFERENCE_WHITE_NITS,
+            min_luminance: 0.0,
+            max_fall: BT2408_REFERENCE_WHITE_NITS,
+            sdr_max_luminance: BT2408_REFERENCE_WHITE_NITS,
+            sdr_min_luminance: 0.0,
+            sdr_eotf,
+            sdr_saturation: 1.0,
+            dithering: true,
+            linear_compositing: false,
+            output_bpc,
+            gamma_white_balance: [1.0, 1.0, 1.0],
+            passthrough_hdr_metadata: None,
+            preferred_image_desc: output_desc.clone(),
+            output_image_desc: output_desc,
+        }
+    }
+
+    /// Reference luminance corresponding to `1.0` in the linear FP16 scene buffer.
+    ///
+    /// - In HDR mode: `sdr_max_luminance` (e.g. 100 nits), so SDR UI/blur/borders sit cleanly
+    ///   in `[0, 1]` while 1000-nit HDR highlights reach `10.0` (well within FP16's 65504 max
+    ///   and with ~40× finer precision than 10-bit PQ across darks).
+    /// - In SDR mode: `BT2408_REFERENCE_WHITE_NITS` (203 nits), so SDR windows sit at `[0, 1]`
+    ///   and HDR windows dragged onto an SDR monitor tone-map cleanly to `1.0`.
+    pub fn scene_white_nits(&self) -> f32 {
+        if self.hdr_active {
+            self.sdr_max_luminance.clamp(10.0, self.max_luminance.max(10.0))
+        } else {
+            BT2408_REFERENCE_WHITE_NITS
+        }
+    }
+
+    /// Effective destination peak luminance in cd/m² for tone mapping.
+    pub fn target_max_nits(&self) -> f32 {
+        if self.hdr_active {
+            self.max_luminance.max(self.scene_white_nits())
+        } else {
+            // For HDR→SDR tone-mapping on an SDR display, target 203 nits (or explicit SDR max).
+            BT2408_REFERENCE_WHITE_NITS
+        }
+    }
+
+    /// Builds the DRM `HDR_OUTPUT_METADATA` infoframe payload when HDR is active.
+    pub fn drm_hdr_metadata(&self) -> Option<HdrStaticMetadataInfo> {
+        if !self.hdr_active {
+            return None;
+        }
+        if let Some(meta) = self.passthrough_hdr_metadata {
+            return Some(meta);
+        }
+        Some(HdrStaticMetadataInfo::pq_bt2020(
+            Primaries::BT2020,
+            self.min_luminance,
+            self.max_luminance,
+            self.max_luminance,
+            self.max_fall.min(self.max_luminance),
+        ))
+    }
+
+    /// Rebuilds `output_image_desc` and `preferred_image_desc` with fresh IDs whenever
+    /// visible colorimetry/HDR parameters change. Returns `true` if descriptions changed.
+    pub fn rebuild_image_descriptions(&mut self) -> bool {
+        let new_output = if self.hdr_active {
+            let ref_lum = self
+                .sdr_max_luminance
+                .clamp(self.min_luminance + 1.0, self.max_luminance.max(self.min_luminance + 1.0));
+            ImageDescription {
+                id: self.output_image_desc.id,
+                primaries: Primaries::BT2020,
+                named_primaries: Some(NamedPrimaries::Bt2020),
+                tf: TransferFunction::St2084Pq,
+                luminances: Luminances {
+                    min: self.min_luminance,
+                    max: self.max_luminance,
+                    reference: ref_lum,
+                },
+                luminances_explicit: true,
+                mastering: MasteringMetadata {
+                    primaries: Some(Primaries::BT2020),
+                    min_luminance: Some(self.min_luminance),
+                    max_luminance: Some(self.max_luminance),
+                    max_cll: Some(self.max_luminance),
+                    max_fall: Some(self.max_fall.min(self.max_luminance)),
+                },
+                windows_encoding: WindowsEncoding::None,
+            }
+        } else {
+            let tf = self.sdr_eotf.transfer_function();
+            let mut desc = ImageDescription::sdr_default(tf);
+            desc.id = self.output_image_desc.id;
+            desc.primaries = self.target_primaries;
+            if self.target_primaries.approx_eq(&Primaries::SRGB, 1e-4) {
+                desc.named_primaries = Some(NamedPrimaries::Srgb);
+            } else {
+                desc.named_primaries = None;
+            }
+            desc
+        };
+
+        let changed = new_output.primaries != self.output_image_desc.primaries
+            || new_output.tf != self.output_image_desc.tf
+            || new_output.luminances != self.output_image_desc.luminances
+            || new_output.mastering != self.output_image_desc.mastering;
+
+        if changed {
+            let mut fresh = new_output;
+            fresh.id = ImageDescriptionId::next();
+            let arc = Arc::new(fresh);
+            self.output_image_desc = arc.clone();
+            self.preferred_image_desc = arc;
+        }
+        changed
+    }
+
+    /// Computes dynamic HDR metadata from a fullscreen HDR surface, clamped to sensible
+    /// display-compatible bounds (so broken metadata cannot blank or confuse the display).
+    pub fn metadata_from_surface(&self, desc: &ImageDescription) -> Option<HdrStaticMetadataInfo> {
+        if !desc.is_hdr_content() {
+            return None;
+        }
+        let primaries = desc.mastering.primaries.unwrap_or(Primaries::BT2020);
+        let min_lum = desc
+            .mastering
+            .min_luminance
+            .unwrap_or(self.min_luminance)
+            .clamp(0.0, 5.0);
+        let max_lum = desc
+            .mastering
+            .max_luminance
+            .filter(|v| (100.0..=10000.0).contains(v))
+            .unwrap_or(self.max_luminance);
+        let max_cll = desc
+            .mastering
+            .max_cll
+            .filter(|&v| v > 0.0 && v <= 10000.0)
+            .unwrap_or(max_lum.min(self.max_luminance));
+        let max_fall = desc
+            .mastering
+            .max_fall
+            .filter(|&v| v > 0.0 && v <= max_cll)
+            .unwrap_or(self.max_fall.min(max_cll));
+
+        Some(HdrStaticMetadataInfo::pq_bt2020(
+            primaries, min_lum, max_lum, max_cll, max_fall,
+        ))
+    }
+
+    /// Converts an SDR sRGB `Color32F` (premultiplied electrical, as used by Niri's solid
+    /// elements, borders, shadows, and clear colors) into linear FP16 target primaries
+    /// (`1.0 = scene_white_nits`), premultiplied optical.
+    pub fn srgb_color_to_linear_scene(&self, color: Color32F) -> Color32F {
+        let [r, g, b, a] = color.components();
+        if a <= 0.0 {
+            return Color32F::TRANSPARENT;
+        }
+        let inv_a = 1.0 / a;
+        let ur = (r * inv_a).clamp(0.0, 1.0) as f64;
+        let ug = (g * inv_a).clamp(0.0, 1.0) as f64;
+        let ub = (b * inv_a).clamp(0.0, 1.0) as f64;
+
+        let eotf = |v: f64| match self.sdr_eotf {
+            SdrEotf::Gamma22 => gamma22_eotf(v) as f32,
+            SdrEotf::Srgb => srgb_eotf(v) as f32,
+        };
+
+        let mut lin = Vec3::new(eotf(ur), eotf(ug), eotf(ub));
+        let mat = rgb_to_rgb_matrix(Primaries::SRGB, self.target_primaries, true);
+        lin = (mat * lin).max(Vec3::ZERO);
+
+        if self.hdr_active && self.sdr_min_luminance > 0.0 {
+            let min_scale = (self.sdr_min_luminance / self.scene_white_nits()).clamp(0.0, 0.5);
+            lin = lin * (1.0 - min_scale) + Vec3::splat(min_scale);
+        }
+
+        Color32F::new(lin.x * a, lin.y * a, lin.z * a, a)
+    }
+
+    /// Returns `true` if a surface with `surface_color` can be directly scanned out onto
+    /// the DRM primary plane of this output without color conversion or tone mapping.
+    pub fn surface_allows_direct_scanout(&self, surface_color: Option<&SurfaceColorState>) -> bool {
+        if self.hdr_active && self.gamma_white_balance != [1.0; 3] {
+            return false;
+        }
+        if !self.hdr_active && self.adjusts_sdr_saturation() {
+            return false;
+        }
+        if surface_color.is_some_and(|s| !s.representation.is_default()) {
+            return false;
+        }
+        let Some(desc) = surface_color.and_then(|s| s.image_description.as_deref()) else {
+            return !self.hdr_active;
+        };
+        if !desc.primaries.approx_eq(&self.target_primaries, 1e-4) {
+            return false;
+        }
+
+        if self.hdr_active {
+            desc.tf == TransferFunction::St2084Pq && !self.hdr_mapping(desc).1
+        } else {
+            !desc.is_hdr_content() && self.sdr_source_tf(desc.tf) == self.sdr_eotf.transfer_function()
+        }
+    }
+
+    pub fn adjusts_sdr_saturation(&self) -> bool {
+        (self.sdr_saturation - 1.0).abs() > 1e-3
+    }
+
+    fn sdr_source_tf(&self, tf: TransferFunction) -> TransferFunction {
+        if !self.hdr_active && tf == TransferFunction::CompoundPower24 && self.sdr_eotf == SdrEotf::Gamma22 {
+            TransferFunction::Gamma22
+        } else {
+            tf
+        }
+    }
+
+    /// Source peak and whether composition must tone-map it. Bare PQ on an HDR
+    /// output is already display-referred; on SDR assume a 1000-nit master.
+    fn hdr_mapping(&self, desc: &ImageDescription) -> (f32, bool) {
+        let target = self.target_max_nits();
+        match desc.effective_content_peak_nits() {
+            Some(peak) => (peak, peak > target * 1.02),
+            None if self.hdr_active => (target, false),
+            None => (1000.0, true),
+        }
+    }
+}
+
+/// GPU shader uniforms for decoding + gamut-mapping + tone-mapping a single surface into
+/// the linear FP16 compositing scene (`1.0 = scene_white_nits` in `target_primaries`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceShaderColorParams {
+    pub src_tf: i32,
+    pub src_tf_power: f32,
+    pub alpha_mode: i32,
+    pub limited_range: i32,
+    /// Linear source primaries → linear target primaries (column-major 3×3).
+    pub gamut_matrix: [f32; 9],
+    /// Linear target primaries → Oklab LMS (column-major 3×3).
+    pub target_to_lms: [f32; 9],
+    /// Oklab LMS → linear target primaries (column-major 3×3).
+    pub lms_to_target: [f32; 9],
+    /// Luminance weights of target primaries (for BT.2390 / HLG / gamut clip).
+    pub target_luma_weights: [f32; 3],
+    /// Luminance weights of source primaries (for HLG OOTF).
+    pub src_luma_weights: [f32; 3],
+    /// `[src_min_nits, src_max_nits, src_ref_nits, scene_white_nits]`.
+    pub src_luminance: [f32; 4],
+    /// `[dst_min_nits, dst_max_nits, sdr_saturation, flags]`
+    /// where `flags` bitmask:
+    /// - bit 0 (1): `is_hdr_surface` (optical nits vs SDR paper-white anchoring)
+    /// - bit 1 (2): `enable_tonemap` (BT.2390 EETF + Oklab hue preservation)
+    /// - bit 2 (4): `enable_gamut_compress` (soft chromaticity compression)
+    pub dst_params: [f32; 4],
+}
+
+impl SurfaceShaderColorParams {
+    pub fn compute(surface: Option<&SurfaceColorState>, output: &OutputColorState) -> Self {
+        let scene_white = output.scene_white_nits();
+        let target_max = output.target_max_nits();
+        let target_min = if output.hdr_active {
+            output.min_luminance
+        } else {
+            0.0
+        };
+
+        let rep = surface.map(|s| s.representation).unwrap_or_default();
+        let intent = surface.map(|s| s.render_intent).unwrap_or_default();
+        let adapt_white = intent != RenderIntent::AbsoluteNoAdaptation;
+
+        let (src_primaries, src_tf, is_hdr, src_min, src_max, src_ref, enable_tonemap, sat) =
+            if let Some(desc) = surface.and_then(|s| s.image_description.as_ref()) {
+                let is_hdr = desc.is_hdr_content();
+                let src_min = desc.effective_content_min_nits();
+                let src_ref = desc.luminances.reference.max(1.0);
+
+                if is_hdr {
+                    let (src_max, enable_tm) = output.hdr_mapping(desc);
+                    (
+                        desc.primaries,
+                        desc.tf,
+                        true,
+                        src_min,
+                        src_max,
+                        src_ref,
+                        enable_tm,
+                        1.0,
+                    )
+                } else {
+                    // Explicit SDR image description (e.g. sRGB or Display P3 SDR).
+                    // Anchored to desktop SDR white unless Absolute rendering intent requested.
+                    let sdr_min = if output.hdr_active {
+                        output.sdr_min_luminance
+                    } else {
+                        0.0
+                    };
+                    let ref_nits = if intent == RenderIntent::Absolute && output.hdr_active {
+                        desc.luminances.reference.clamp(1.0, target_max)
+                    } else {
+                        scene_white
+                    };
+                    // Standard SDR surfaces tagged with `compound_power_2_4` (legacy `srgb` in v1)
+                    // expect 1:1 display on an SDR monitor without lifting OLED shadows by +8/255
+                    // (matching `surface_allows_direct_scanout`). Map them through the output's
+                    // `sdr_eotf` on SDR outputs so dark greys stay crisp and never jump when
+                    // transitioning in or out of direct scanout.
+                    let src_tf = output.sdr_source_tf(desc.tf);
+                    (
+                        desc.primaries,
+                        src_tf,
+                        false,
+                        sdr_min,
+                        ref_nits,
+                        ref_nits,
+                        false,
+                        output.sdr_saturation,
+                    )
+                }
+            } else {
+                // Untagged SDR surface (legacy Wayland / Xwayland / UI).
+                let sdr_min = if output.hdr_active {
+                    output.sdr_min_luminance
+                } else {
+                    0.0
+                };
+                (
+                    Primaries::SRGB,
+                    output.sdr_eotf.transfer_function(),
+                    false,
+                    sdr_min,
+                    scene_white,
+                    scene_white,
+                    false,
+                    output.sdr_saturation,
+                )
+            };
+
+        let gamut_mat = rgb_to_rgb_matrix(src_primaries, output.target_primaries, adapt_white);
+        let (target_to_lms, lms_to_target) = output.target_primaries.oklab_lms_matrices();
+        let needs_gamut_compress =
+            !src_primaries.approx_eq(&output.target_primaries, 1e-4) && !output.hdr_active;
+
+        let mut flags: u32 = 0;
+        if is_hdr {
+            flags |= 1;
+        }
+        if enable_tonemap {
+            flags |= 2;
+        }
+        if needs_gamut_compress {
+            flags |= 4;
+        }
+
+        Self {
+            src_tf: src_tf.shader_id(),
+            src_tf_power: src_tf.power_exponent(),
+            alpha_mode: rep.alpha_mode.shader_id(),
+            limited_range: i32::from(rep.range == ColorRange::Limited),
+            gamut_matrix: gamut_mat.to_cols_array(),
+            target_to_lms: target_to_lms.to_cols_array(),
+            lms_to_target: lms_to_target.to_cols_array(),
+            target_luma_weights: output.target_primaries.luminance_weights().to_array(),
+            src_luma_weights: src_primaries.luminance_weights().to_array(),
+            src_luminance: [src_min, src_max, src_ref, scene_white],
+            dst_params: [target_min, target_max, sat, flags as f32],
+        }
+    }
+}
+
+/// GPU shader uniforms for the Output Finalize pass (linear FP16 scene → wire encoding + TPDF dithering).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FinalizeShaderColorParams {
+    /// Output transfer function ID: `0` = Gamma22, `3` = ST2084 PQ, `5` = sRGB piecewise.
+    pub dst_tf: i32,
+    /// `1.0` in FP16 linear scene corresponds to this many cd/m².
+    pub scene_white_nits: f32,
+    /// Panel peak clamp in cd/m² (in HDR mode).
+    pub dst_max_nits: f32,
+    /// Quantization step `1.0 / ((1 << output_bpc) - 1)` for TPDF dithering (`0.0` disables dithering).
+    pub dither_step: f32,
+    /// Linear RGB white-balance multiplier (night light in HDR).
+    pub white_balance: [f32; 3],
+    /// Monotonic frame counter for subtle temporal dither phase variation (static 0 when still).
+    pub frame_index: f32,
+}
+
+impl FinalizeShaderColorParams {
+    pub fn from_output(output: &OutputColorState, frame_index: u32) -> Self {
+        let dst_tf = if output.hdr_active {
+            TransferFunction::St2084Pq.shader_id()
+        } else {
+            output.sdr_eotf.transfer_function().shader_id()
+        };
+
+        let dither_step = if output.dithering && output.output_bpc > 0 && output.output_bpc <= 12 {
+            1.0 / (((1u32 << output.output_bpc) - 1) as f32)
+        } else {
+            0.0
+        };
+
+        Self {
+            dst_tf,
+            scene_white_nits: output.scene_white_nits(),
+            dst_max_nits: output.target_max_nits(),
+            dither_step,
+            white_balance: if output.hdr_active {
+                output.gamma_white_balance
+            } else {
+                [1.0, 1.0, 1.0]
+            },
+            frame_index: (frame_index % 64) as f32,
+        }
+    }
+}
+
+/// Extracts an approximate linear RGB white-balance multiplier from a `wlr-gamma-control`
+/// 16-bit ramp `[R_0..R_{n-1}, G_0..G_{n-1}, B_0..B_{n-1}]` so night-light tools (wlsunset,
+/// gammastep, hyprsunset) continue to tint gracefully when HDR disables hardware CRTC LUT.
+pub fn white_balance_from_gamma_ramp(ramp: Option<&[u16]>) -> [f32; 3] {
+    let Some(ramp) = ramp else {
+        return [1.0, 1.0, 1.0];
+    };
+    if ramp.len() < 3 || ramp.len() % 3 != 0 {
+        return [1.0, 1.0, 1.0];
+    }
+    let size = ramp.len() / 3;
+    let r = (ramp[size - 1] as f64 / 65535.0).clamp(0.05, 1.0);
+    let g = (ramp[2 * size - 1] as f64 / 65535.0).clamp(0.05, 1.0);
+    let b = (ramp[3 * size - 1] as f64 / 65535.0).clamp(0.05, 1.0);
+    // Hardware gamma ramps are in electrical space (~gamma 2.2); convert peak endpoints to linear.
+    [
+        gamma22_eotf(r) as f32,
+        gamma22_eotf(g) as f32,
+        gamma22_eotf(b) as f32,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mpv_bare_pq_does_not_double_tonemap_on_hdr_output() {
+        let mut output = OutputColorState::new_sdr(SdrEotf::Gamma22, 10);
+        output.hdr_supported = true;
+        output.hdr_active = true;
+        output.target_primaries = Primaries::BT2020;
+        output.max_luminance = 1000.0;
+        output.min_luminance = 0.0;
+        output.sdr_max_luminance = 100.0;
+
+        let mpv_desc = Arc::new(ImageDescription {
+            id: ImageDescriptionId::next(),
+            primaries: Primaries::BT2020,
+            named_primaries: Some(NamedPrimaries::Bt2020),
+            tf: TransferFunction::St2084Pq,
+            luminances: TransferFunction::St2084Pq.default_luminances(),
+            luminances_explicit: false,
+            mastering: MasteringMetadata::default(),
+            windows_encoding: WindowsEncoding::None,
+        });
+        let surface = SurfaceColorState {
+            image_description: Some(mpv_desc),
+            render_intent: RenderIntent::Perceptual,
+            representation: ColorRepresentation::default(),
+        };
+
+        let params = SurfaceShaderColorParams::compute(Some(&surface), &output);
+        let flags = params.dst_params[3] as u32;
+        assert_eq!(flags & 1, 1, "must be marked HDR");
+        assert_eq!(flags & 2, 0, "bare PQ on HDR output must NOT double tone-map");
+        assert!(output.surface_allows_direct_scanout(Some(&surface)));
+    }
+
+    #[test]
+    fn bright_4000_nit_hdr_tonemaps_on_1000_nit_oled_and_disables_scanout() {
+        let mut output = OutputColorState::new_sdr(SdrEotf::Gamma22, 10);
+        output.hdr_supported = true;
+        output.hdr_active = true;
+        output.target_primaries = Primaries::BT2020;
+        output.max_luminance = 1000.0;
+        output.min_luminance = 0.0;
+        output.sdr_max_luminance = 100.0;
+
+        let movie_desc = Arc::new(ImageDescription {
+            id: ImageDescriptionId::next(),
+            primaries: Primaries::BT2020,
+            named_primaries: Some(NamedPrimaries::Bt2020),
+            tf: TransferFunction::St2084Pq,
+            luminances: TransferFunction::St2084Pq.default_luminances(),
+            luminances_explicit: false,
+            mastering: MasteringMetadata {
+                max_luminance: Some(4000.0),
+                min_luminance: Some(0.005),
+                ..Default::default()
+            },
+            windows_encoding: WindowsEncoding::None,
+        });
+        let surface = SurfaceColorState {
+            image_description: Some(movie_desc),
+            render_intent: RenderIntent::Perceptual,
+            representation: ColorRepresentation::default(),
+        };
+
+        let params = SurfaceShaderColorParams::compute(Some(&surface), &output);
+        let flags = params.dst_params[3] as u32;
+        assert_eq!(flags & 1, 1);
+        assert_eq!(flags & 2, 2, "4000-nit mastering on 1000-nit display must enable BT.2390");
+        assert_eq!(params.src_luminance[1], 4000.0);
+        assert!(!output.surface_allows_direct_scanout(Some(&surface)));
+    }
+
+    #[test]
+    fn hdr_surface_on_sdr_output_tonemaps_to_sdr() {
+        let output = OutputColorState::new_sdr(SdrEotf::Gamma22, 8);
+        let hdr_desc = Arc::new(ImageDescription::windows_bt2100());
+        let surface = SurfaceColorState {
+            image_description: Some(hdr_desc),
+            render_intent: RenderIntent::Perceptual,
+            representation: ColorRepresentation::default(),
+        };
+
+        let params = SurfaceShaderColorParams::compute(Some(&surface), &output);
+        let flags = params.dst_params[3] as u32;
+        assert_eq!(flags & 1, 1);
+        assert_eq!(flags & 2, 2, "HDR on SDR output must tone-map");
+        assert_eq!(flags & 4, 4, "BT.2020 on sRGB output must enable soft gamut compression");
+        assert!(!output.surface_allows_direct_scanout(Some(&surface)));
+    }
+
+    #[test]
+    fn sdr_color_to_linear_scene_handles_alpha_and_primaries() {
+        let mut output = OutputColorState::new_sdr(SdrEotf::Gamma22, 10);
+        output.hdr_active = true;
+        output.target_primaries = Primaries::BT2020;
+        output.sdr_max_luminance = 100.0;
+        output.sdr_min_luminance = 0.0;
+
+        let white = output.srgb_color_to_linear_scene(Color32F::new(1.0, 1.0, 1.0, 1.0));
+        let [r, g, b, a] = white.components();
+        assert!((r - 1.0).abs() < 1e-4 && (g - 1.0).abs() < 1e-4 && (b - 1.0).abs() < 1e-4);
+        assert_eq!(a, 1.0);
+
+        let black = output.srgb_color_to_linear_scene(Color32F::new(0.0, 0.0, 0.0, 1.0));
+        assert_eq!(black.components(), [0.0, 0.0, 0.0, 1.0]);
+
+        let half_white = output.srgb_color_to_linear_scene(Color32F::new(0.5, 0.5, 0.5, 0.5));
+        let [hr, hg, hb, ha] = half_white.components();
+        // Premultiplied (0.5, 0.5, 0.5, 0.5) represents unpremultiplied white at 50% alpha ->
+        // linear optical premultiplied must be (0.5, 0.5, 0.5, 0.5)!
+        assert!((hr - 0.5).abs() < 1e-4 && (hg - 0.5).abs() < 1e-4 && (hb - 0.5).abs() < 1e-4);
+        assert_eq!(ha, 0.5);
+    }
+
+    #[test]
+    fn srgb_tagged_sdr_surface_matches_gamma22_sdr_output_without_shadow_lift() {
+        let output = OutputColorState {
+            linear_compositing: true,
+            ..OutputColorState::new_sdr(SdrEotf::Gamma22, 10)
+        };
+        let srgb_desc = Arc::new(ImageDescription::sdr_default(
+            TransferFunction::CompoundPower24,
+        ));
+        let surface = SurfaceColorState {
+            image_description: Some(srgb_desc),
+            render_intent: RenderIntent::Perceptual,
+            representation: ColorRepresentation::default(),
+        };
+
+        let params = SurfaceShaderColorParams::compute(Some(&surface), &output);
+        assert_eq!(
+            params.src_tf,
+            TransferFunction::Gamma22.shader_id(),
+            "sRGB-tagged SDR surface on Gamma22 SDR output should decode with Gamma22 to avoid +8/255 shadow lift"
+        );
+        assert!(output.surface_allows_direct_scanout(Some(&surface)));
+    }
+
+    #[test]
+    fn scanout_agrees_with_composition_at_hdr_knee_and_for_sdr_adjustments() {
+        let hdr = OutputColorState {
+            hdr_active: true,
+            max_luminance: 1000.0,
+            target_primaries: Primaries::BT2020,
+            ..OutputColorState::default()
+        };
+        let mut desc = ImageDescription::windows_bt2100();
+        desc.mastering.max_cll = Some(1040.0);
+        let surface = SurfaceColorState {
+            image_description: Some(Arc::new(desc)),
+            ..Default::default()
+        };
+        assert_ne!(SurfaceShaderColorParams::compute(Some(&surface), &hdr).dst_params[3] as u32 & 2, 0);
+        assert!(!hdr.surface_allows_direct_scanout(Some(&surface)));
+
+        let mut sdr = OutputColorState::new_sdr(SdrEotf::Srgb, 8);
+        let gamma22 = SurfaceColorState {
+            image_description: Some(Arc::new(ImageDescription::sdr_default(TransferFunction::Gamma22))),
+            ..Default::default()
+        };
+        assert!(!sdr.surface_allows_direct_scanout(Some(&gamma22)));
+        assert!(sdr.surface_allows_direct_scanout(None));
+        sdr.sdr_saturation = 0.5;
+        assert!(!sdr.surface_allows_direct_scanout(None));
+    }
+
+    #[test]
+    fn edid_parser_reads_local_hdr_edid_if_present() {
+        let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.contains('-') {
+                continue;
+            }
+            let edid_path = entry.path().join("edid");
+            let Ok(bytes) = std::fs::read(&edid_path) else {
+                continue;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            let caps = EdidColorCaps::from_edid(&bytes);
+            assert!(
+                caps.is_some(),
+                "libdisplay-info failed to parse non-empty EDID at {}",
+                edid_path.display()
+            );
+            let caps = caps.unwrap();
+            eprintln!("EDID {name}: {caps:?}");
+        }
+    }
+}

@@ -56,8 +56,8 @@ use zbus::object_server::SignalEmitter;
 use crate::dbus::mutter_screen_cast::{self, CursorMode};
 use crate::niri::{CastTarget, State};
 use crate::render_helpers::{
-    clear_dmabuf, encompassing_geo, render_and_download, render_and_download_with_damage,
-    render_to_dmabuf,
+    clear_dmabuf, encompassing_geo, render_and_download,
+    render_and_download_with_damage_tonemapped, render_to_dmabuf_tonemapped,
 };
 use crate::screencasting::CastRenderElement;
 use crate::utils::{get_monotonic_time, CastSessionId, CastStreamId};
@@ -1250,6 +1250,7 @@ impl Cast {
         cursor_data: &CursorData<CastRenderElement<GlesRenderer>>,
         size: Size<i32, Physical>,
         scale: Scale<f64>,
+        capture_color: Option<&crate::color::OutputColorState>,
     ) -> bool {
         let mut inner = self.inner.borrow_mut();
 
@@ -1346,8 +1347,15 @@ impl Cast {
             let res = match (*(*spa_buffer).datas).type_ {
                 x if x == DataType::DmaBuf.as_raw() => {
                     let dmabuf = inner_.dmabufs[&fd].clone();
-                    render_to_dmabuf(renderer, damage_tracker, dmabuf, elements, states)
-                        .map(|x| (x, SharingBuf::Dma))
+                    render_to_dmabuf_tonemapped(
+                        renderer,
+                        damage_tracker,
+                        dmabuf,
+                        elements,
+                        states,
+                        capture_color,
+                    )
+                    .map(|x| (x, SharingBuf::Dma))
                 }
                 x if x == DataType::MemFd.as_raw() => {
                     let shmbuf = &inner_.shmbufs[&fd];
@@ -1358,8 +1366,16 @@ impl Cast {
                         Fourcc::Xrgb8888
                     };
 
-                    render_to_shmbuf(renderer, damage_tracker, shmbuf, fourcc, elements, states)
-                        .map(|()| (SyncPoint::signaled(), SharingBuf::Shm(shmbuf.layout)))
+                    render_to_shmbuf(
+                        renderer,
+                        damage_tracker,
+                        shmbuf,
+                        fourcc,
+                        elements,
+                        states,
+                        capture_color,
+                    )
+                    .map(|()| (SyncPoint::signaled(), SharingBuf::Shm(shmbuf.layout)))
                 }
                 _ => Err(anyhow::anyhow!(
                     "unknown data type in dequeue_buffer_and_render"
@@ -1948,6 +1964,7 @@ fn render_to_shmbuf(
     fourcc: Fourcc,
     elements: &[impl RenderElement<GlesRenderer>],
     states: RenderElementStates,
+    capture_color: Option<&crate::color::OutputColorState>,
 ) -> anyhow::Result<()> {
     let _span = tracy_client::span!();
     let (size, _scale, _transform) = damage_tracker.mode().try_into().unwrap();
@@ -1957,8 +1974,14 @@ fn render_to_shmbuf(
         "invalid buffer size"
     );
 
-    let mapping =
-        render_and_download_with_damage(renderer, damage_tracker, fourcc, elements, states)?;
+    let mapping = render_and_download_with_damage_tonemapped(
+        renderer,
+        damage_tracker,
+        fourcc,
+        elements,
+        states,
+        capture_color,
+    )?;
 
     let bytes = renderer
         .map_texture(&mapping)

@@ -29,6 +29,7 @@ use crate::layout::{
 };
 use crate::niri_render_elements;
 use crate::render_helpers::background_effect::BackgroundEffectElement;
+use crate::render_helpers::framebuffer_effect::without_backdrop_halo;
 use crate::render_helpers::border::BorderRenderElement;
 use crate::render_helpers::offscreen::OffscreenData;
 use crate::render_helpers::renderer::NiriRenderer;
@@ -726,22 +727,25 @@ impl LayoutElement for Mapped {
                 effect.xray = Some(false);
             }
             let xray_pos = xray_pos.offset(offset.to_f64());
-            background_effect::render_for_tile(
-                ctx.as_gles(),
-                None,
-                geometry,
-                scale.x,
-                false,
-                surface,
-                surface_off,
-                surface_anim_scale,
-                self.blur_config,
-                popup_rules.geometry_corner_radius.unwrap_or_default(),
-                effect,
-                false,
-                xray_pos,
-                &mut |elem| push(elem.into()),
-            );
+            // Pop-ups are always on top of something, keep it in their blur halo.
+            without_backdrop_halo(|| {
+                background_effect::render_for_tile(
+                    ctx.as_gles(),
+                    None,
+                    geometry,
+                    scale.x,
+                    false,
+                    surface,
+                    surface_off,
+                    surface_anim_scale,
+                    self.blur_config,
+                    popup_rules.geometry_corner_radius.unwrap_or_default(),
+                    effect,
+                    false,
+                    xray_pos,
+                    &mut |elem| push(elem.into()),
+                )
+            });
         }
     }
 

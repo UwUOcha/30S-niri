@@ -1,0 +1,1216 @@
+From 9520a6a912558e6c8e0b3ae3d5d1aa18ce774b71 Mon Sep 17 00:00:00 2001
+From: Mikhail <ochalitva@gmail.com>
+Date: Sat, 28 Nov 2026 17:51:51 +0300
+Subject: [PATCH] hdr: DRM HDR metadata/colorspace, color pipeline hooks, and
+ framebuffer effect halo margin
+
+- drm: set HDR_OUTPUT_METADATA and Colorspace on connectors, report pending HDR
+  changes, and allow the compositor to render frames through a custom callback.
+- gles: per-renderer color pipeline context (linear FP16 compositing), per-surface
+  color data and a passthrough texture program.
+- damage: render_output_for_postprocess() with forced full damage, and a
+  framebuffer_effect_margin() so blur halos trigger recapture and redraw.
+
+---
+ src/backend/drm/compositor/mod.rs             |  94 ++++++-
+ src/backend/drm/surface/atomic.rs             | 243 +++++++++++++++++-
+ src/backend/drm/surface/mod.rs                |  29 +++
+ src/backend/renderer/damage/mod.rs            |  49 +++-
+ src/backend/renderer/element/mod.rs           |  33 +++
+ src/backend/renderer/element/surface.rs       |  41 ++-
+ .../renderer/element/utils/elements.rs        |  17 ++
+ src/backend/renderer/gles/mod.rs              | 124 ++++++++-
+ src/backend/renderer/mod.rs                   |   3 +
+ src/backend/renderer/multigpu/mod.rs          |   7 +
+ 10 files changed, 611 insertions(+), 29 deletions(-)
+
+diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
+index 8d2ad559..4fb7eb18 100644
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -1787,6 +1787,53 @@ where
+         E: RenderElement<R>,
+         R: Renderer + Bind<Dmabuf>,
+         R::TextureId: Texture + 'static,
++    {
++        self.render_frame_with(
++            renderer,
++            elements,
++            clear_color,
++            frame_flags,
++            presentation_mode,
++            |renderer, damage_tracker, dmabuf, age, elements, clear_color| {
++                let mut framebuffer = renderer
++                    .bind(dmabuf)
++                    .map_err(OutputDamageTrackerError::Rendering)?;
++                damage_tracker.render_output(renderer, &mut framebuffer, age, elements, clear_color)
++            },
++        )
++    }
++
++    /// Render the next frame with a custom primary-plane compositing hook.
++    ///
++    /// Plane assignment and direct scan-out run normally first; `render_fn` is invoked only when
++    /// primary-plane GPU compositing is required (allowing e.g. a linear FP16 scene buffer plus
++    /// output finalize / PQ / dithering pass).
++    #[instrument(level = "trace", parent = &self.span, skip_all)]
++    #[profiling::function]
++    pub fn render_frame_with<'a, R, E, FRender>(
++        &mut self,
++        renderer: &mut R,
++        elements: &'a [E],
++        clear_color: impl Into<Color32F>,
++        frame_flags: FrameFlags,
++        presentation_mode: PresentationMode,
++        render_fn: FRender,
++    ) -> Result<RenderFrameResult<'a, A::Buffer, F::Framebuffer, E>, RenderFrameErrorType<A, F, R>>
++    where
++        E: RenderElement<R>,
++        R: Renderer + Bind<Dmabuf>,
++        R::TextureId: Texture + 'static,
++        FRender: for<'b> FnOnce(
++            &mut R,
++            &'b mut OutputDamageTracker,
++            &mut Dmabuf,
++            usize,
++            &[DrmRenderElements<'a, R, E>],
++            Color32F,
++        ) -> Result<
++            crate::backend::renderer::damage::RenderOutputResult<'b>,
++            OutputDamageTrackerError<R::Error>,
++        >,
+     {
+         let mut clear_color = clear_color.into();
+ 
+@@ -1800,10 +1847,12 @@ where
+         // any already acquired slot back to the swapchain
+         std::mem::drop(self.next_frame.take());
+ 
+-        // If a commit is pending we may still be able to just use a previous
+-        // state, but we want to queue a frame so we just fake the damage to
+-        // make sure queue_frame won't be skipped because of no damage
+-        let allow_partial_update = !self.reset_pending && !self.surface.commit_pending();
++        // If a commit or HDR connector property update is pending we want to force a full
++        // redraw and prevent async flips so the new wire color space and framebuffer land
++        // atomically in one commit.
++        let allow_partial_update = !self.reset_pending
++            && !self.surface.commit_pending()
++            && !self.surface.has_pending_hdr_change();
+ 
+         let (current_size, output_scale, output_transform) = (&self.output_mode_source)
+             .try_into()
+@@ -2344,12 +2393,14 @@ where
+                 )
+                 .collect::<Vec<_>>();
+ 
+-            let mut framebuffer = renderer
+-                .bind(&mut dmabuf)
+-                .map_err(|err| RenderFrameError::RenderFrame(OutputDamageTrackerError::Rendering(err)))?;
+-            let render_res =
+-                self.damage_tracker
+-                    .render_output(renderer, &mut framebuffer, age, &elements, clear_color);
++            let render_res = render_fn(
++                renderer,
++                &mut self.damage_tracker,
++                &mut dmabuf,
++                age,
++                &elements,
++                clear_color,
++            );
+ 
+             // restore the renderer debug flags
+             renderer.set_debug_flags(renderer_debug_flags);
+@@ -3061,6 +3112,29 @@ where
+         self.surface.use_vrr(vrr).map_err(FrameError::DrmError)
+     }
+ 
++    /// Sets connector HDR properties (`Colorspace` and `HDR_OUTPUT_METADATA`) to be committed
++    /// atomically on the next frame.
++    pub fn set_hdr_properties(
++        &mut self,
++        conn: connector::Handle,
++        colorspace: Option<u64>,
++        hdr_metadata_blob: Option<u64>,
++    ) -> FrameResult<bool, A, F> {
++        let needs_modeset = self
++            .surface
++            .set_hdr_properties(conn, colorspace, hdr_metadata_blob)
++            .map_err(FrameError::DrmError)?;
++        // Force a fresh redraw so the first frame after an HDR switch renders in the new space.
++        self.reset_pending = true;
++        self.swapchain.reset_buffers();
++        Ok(needs_modeset)
++    }
++
++    /// Returns `true` if connector HDR properties are pending submission on the next flip.
++    pub fn has_pending_hdr_change(&self) -> bool {
++        self.surface.has_pending_hdr_change()
++    }
++
+     /// Set the [`DebugFlags`] to use
+     ///
+     /// Note: This will reset the primary plane swapchain if
+diff --git a/src/backend/drm/surface/atomic.rs b/src/backend/drm/surface/atomic.rs
+index 3edad698..be43b3ab 100644
+--- a/src/backend/drm/surface/atomic.rs
++++ b/src/backend/drm/surface/atomic.rs
+@@ -7,9 +7,7 @@ use drm::control::{
+     plane, property,
+ };
+ 
+-#[cfg(debug_assertions)]
+-use std::collections::HashMap;
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+ #[cfg(debug_assertions)]
+ use std::fmt;
+ use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+@@ -38,6 +36,15 @@ use tracing::{debug, info, info_span, instrument, trace, warn};
+ 
+ use super::{PlaneConfig, PlaneState, VrrSupport};
+ 
++/// Connector-level HDR properties applied atomically with page flips or commits.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct DrmConnectorHdrProps {
++    /// Raw enum value for the connector's `Colorspace` property.
++    pub colorspace: Option<u64>,
++    /// Blob ID for the connector's `HDR_OUTPUT_METADATA` property (`0` clears metadata).
++    pub hdr_metadata_blob: Option<u64>,
++}
++
+ #[derive(Debug, Clone)]
+ pub struct State {
+     pub active: bool,
+@@ -45,6 +52,7 @@ pub struct State {
+     pub blob: property::Value<'static>,
+     pub vrr: bool,
+     pub connectors: HashSet<connector::Handle>,
++    pub hdr_props: HashMap<connector::Handle, DrmConnectorHdrProps>,
+ }
+ 
+ impl PartialEq for State {
+@@ -54,6 +62,7 @@ impl PartialEq for State {
+             && self.mode == other.mode
+             && self.vrr == other.vrr
+             && self.connectors == other.connectors
++            && self.hdr_props == other.hdr_props
+     }
+ }
+ 
+@@ -100,22 +109,36 @@ impl State {
+         //
+         // If they don't match, `commit_pending` will return true and they will be changed on the next `commit`.
+         let mut current_connectors = HashSet::new();
++        let mut current_hdr_props = HashMap::new();
+         // make sure the mapping is up to date
+         map_props(fd, res_handles.connectors(), &mut prop_mapping.connectors)?;
+         for conn in res_handles.connectors() {
+             let crtc_prop = prop_mapping.conn_prop_handle(*conn, "CRTC_ID")?;
++            let colorspace_prop = prop_mapping.conn_prop_handle(*conn, "Colorspace").ok();
++            let hdr_meta_prop = prop_mapping.conn_prop_handle(*conn, "HDR_OUTPUT_METADATA").ok();
+             if let (Ok(crtc_prop_info), Ok(props)) = (fd.get_property(crtc_prop), fd.get_properties(*conn)) {
+                 let (ids, vals) = props.as_props_and_values();
++                let mut attached = false;
++                let mut hdr = DrmConnectorHdrProps::default();
+                 for (&id, &val) in ids.iter().zip(vals.iter()) {
+                     if id == crtc_prop {
+                         if let property::Value::CRTC(Some(conn_crtc)) =
+                             crtc_prop_info.value_type().convert_value(val)
+                         {
+                             if conn_crtc == crtc {
+-                                current_connectors.insert(*conn);
++                                attached = true;
+                             }
+                         }
+-                        break;
++                    } else if Some(id) == colorspace_prop {
++                        hdr.colorspace = Some(val);
++                    } else if Some(id) == hdr_meta_prop {
++                        hdr.hdr_metadata_blob = Some(val);
++                    }
++                }
++                if attached {
++                    current_connectors.insert(*conn);
++                    if hdr.colorspace.is_some() || hdr.hdr_metadata_blob.is_some() {
++                        current_hdr_props.insert(*conn, hdr);
+                     }
+                 }
+             }
+@@ -151,6 +174,7 @@ impl State {
+             // If we don't know the VRR state, the driver doesn't support the property
+             vrr: vrr.unwrap_or(false),
+             connectors: current_connectors,
++            hdr_props: current_hdr_props,
+         })
+     }
+ 
+@@ -158,6 +182,7 @@ impl State {
+         self.mode = unsafe { std::mem::zeroed() };
+         self.blob = property::Value::Unknown(0);
+         self.connectors.clear();
++        self.hdr_props.clear();
+         self.active = false;
+         self.vrr = false;
+     }
+@@ -173,6 +198,7 @@ pub struct AtomicDrmSurface {
+     prop_mapping: Arc<RwLock<PropMapping>>,
+     state: RwLock<State>,
+     pending: RwLock<State>,
++    hdr_dirty: AtomicBool,
+     pub(super) span: tracing::Span,
+     supports_async_page_flips: bool,
+ }
+@@ -210,6 +236,7 @@ impl AtomicDrmSurface {
+             blob,
+             vrr: false,
+             connectors: connectors.iter().copied().collect(),
++            hdr_props: state.hdr_props.clone(),
+         };
+ 
+         drop(_guard);
+@@ -223,6 +250,7 @@ impl AtomicDrmSurface {
+             prop_mapping,
+             state: RwLock::new(state),
+             pending: RwLock::new(pending),
++            hdr_dirty: AtomicBool::new(false),
+             span,
+             supports_async_page_flips,
+         };
+@@ -370,6 +398,7 @@ impl AtomicDrmSurface {
+                 &connectors,
+                 [],
+                 [&plane_state],
++                &pending.hdr_props,
+                 false,
+             )?;
+             self.fd
+@@ -430,6 +459,7 @@ impl AtomicDrmSurface {
+             &connectors,
+             [&conn],
+             [&plane_state],
++            &pending.hdr_props,
+             false,
+         )?;
+         self.fd
+@@ -488,6 +518,7 @@ impl AtomicDrmSurface {
+             &conns,
+             removed,
+             [&plane_state],
++            &pending.hdr_props,
+             false,
+         )?;
+ 
+@@ -543,6 +574,7 @@ impl AtomicDrmSurface {
+             pending.connectors.iter(),
+             [],
+             [&plane_state],
++            &pending.hdr_props,
+             false,
+         )?;
+         if let Err(err) = self
+@@ -667,6 +699,7 @@ impl AtomicDrmSurface {
+             &pending.connectors,
+             &[],
+             [&plane_config],
++            &pending.hdr_props,
+             false,
+         )?;
+ 
+@@ -695,6 +728,103 @@ impl AtomicDrmSurface {
+         Ok(())
+     }
+ 
++    pub fn has_pending_hdr_change(&self) -> bool {
++        self.hdr_dirty.load(Ordering::SeqCst)
++    }
++
++    /// Sets connector HDR properties (`Colorspace` and `HDR_OUTPUT_METADATA`) to be committed
++    /// atomically with the next frame.
++    ///
++    /// Tests a non-modesetting atomic commit first (supported by NVIDIA DRM and modern kernels)
++    /// and falls back to `ALLOW_MODESET` if the driver requires a modeset. Returns `Ok(true)` if
++    /// a modeset commit is now pending, or `Ok(false)` if the change will be applied seamlessly on
++    /// the next page flip.
++    pub fn set_hdr_properties(
++        &self,
++        conn: connector::Handle,
++        colorspace: Option<u64>,
++        hdr_metadata_blob: Option<u64>,
++    ) -> Result<bool, Error> {
++        if !self.active.load(Ordering::SeqCst) {
++            return Err(Error::DeviceInactive);
++        }
++
++        self.ensure_props_known(&[conn])?;
++
++        let new_props = DrmConnectorHdrProps {
++            colorspace,
++            hdr_metadata_blob,
++        };
++
++        let mut current = self.state.write().unwrap();
++        let mut pending = self.pending.write().unwrap();
++
++        if pending.hdr_props.get(&conn) == Some(&new_props)
++            && current.hdr_props.get(&conn) == Some(&new_props)
++            && !self.hdr_dirty.load(Ordering::SeqCst)
++        {
++            return Ok(false);
++        }
++
++        let prop_mapping = self.prop_mapping.read().unwrap();
++        let mut test_hdr_props = pending.hdr_props.clone();
++        test_hdr_props.insert(conn, new_props);
++
++        let test_buffer = self.create_test_buffer(pending.mode.size(), self.plane)?;
++        let plane_config = PlaneState {
++            handle: self.plane,
++            config: Some(PlaneConfig {
++                src: Rectangle::from_size(pending.mode.size().into()).to_f64(),
++                dst: Rectangle::from_size(
++                    (pending.mode.size().0 as i32, pending.mode.size().1 as i32).into(),
++                ),
++                transform: Transform::Normal,
++                alpha: 1.0,
++                damage_clips: None,
++                fb: test_buffer.fb,
++                fence: None,
++            }),
++        };
++
++        let req = AtomicRequest::build_request(
++            &prop_mapping,
++            self.crtc,
++            Some(pending.blob),
++            pending.vrr,
++            &pending.connectors,
++            &[],
++            [&plane_config],
++            &test_hdr_props,
++            false,
++        )?;
++
++        if *current == *pending {
++            // Try a non-modesetting transition first so HDR switches without display blanking.
++            if self
++                .fd
++                .atomic_commit(AtomicCommitFlags::TEST_ONLY, req.build()?)
++                .is_ok()
++            {
++                pending.hdr_props = test_hdr_props.clone();
++                current.hdr_props = test_hdr_props;
++                self.hdr_dirty.store(true, Ordering::SeqCst);
++                return Ok(false);
++            }
++        }
++
++        // Fall back to ALLOW_MODESET if the driver requires a modeset for Colorspace/HDR changes.
++        self.fd
++            .atomic_commit(
++                AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
++                req.build()?,
++            )
++            .map_err(|_| Error::TestFailed(self.crtc))?;
++
++        pending.hdr_props = test_hdr_props;
++        self.hdr_dirty.store(true, Ordering::SeqCst);
++        Ok(true)
++    }
++
+     pub fn commit_pending(&self) -> bool {
+         *self.pending.read().unwrap() != *self.state.read().unwrap()
+     }
+@@ -732,6 +862,15 @@ impl AtomicDrmSurface {
+         let removed = current_conns.difference(&pending_conns);
+         let prop_mapping = self.prop_mapping.read().unwrap();
+ 
++        let empty_hdr = HashMap::new();
++        let hdr_props = if async_commit {
++            &empty_hdr
++        } else if pending.hdr_props != current.hdr_props || self.hdr_dirty.load(Ordering::SeqCst) {
++            &pending.hdr_props
++        } else {
++            &empty_hdr
++        };
++
+         let req = AtomicRequest::build_request(
+             &prop_mapping,
+             self.crtc,
+@@ -740,6 +879,7 @@ impl AtomicDrmSurface {
+             &pending_conns,
+             removed,
+             &*planes,
++            hdr_props,
+             async_commit,
+         )?;
+ 
+@@ -841,6 +981,7 @@ impl AtomicDrmSurface {
+                 &pending_conns,
+                 removed,
+                 &*planes,
++                &pending.hdr_props,
+                 false,
+             )?;
+ 
+@@ -898,6 +1039,7 @@ impl AtomicDrmSurface {
+ 
+         if result.is_ok() {
+             *current = pending.clone();
++            self.hdr_dirty.store(false, Ordering::SeqCst);
+             for plane in planes.iter() {
+                 if plane.config.is_some() {
+                     used_planes.insert(plane.handle);
+@@ -931,28 +1073,44 @@ impl AtomicDrmSurface {
+         flip_flags: PageFlipFlags,
+         request_out_fence: bool,
+     ) -> Result<Option<OwnedFd>, Error> {
+-        let flip_flags = self.flip_flags(flip_flags);
++        let mut flip_flags = self.flip_flags(flip_flags);
+ 
+         if !self.active.load(Ordering::SeqCst) {
+             return Err(Error::DeviceInactive);
+         }
+ 
++        let hdr_dirty = self.hdr_dirty.load(Ordering::SeqCst);
++        if hdr_dirty {
++            // Connector property updates (Colorspace / HDR_OUTPUT_METADATA) are forbidden on
++            // async page flips; force a synchronous vsync atomic flip for the transition frame.
++            flip_flags.remove(AtomicCommitFlags::PAGE_FLIP_ASYNC);
++        }
++
+         let is_async = flip_flags.contains(AtomicCommitFlags::PAGE_FLIP_ASYNC);
+         let mut used_planes = self.used_planes.lock().unwrap();
+         let planes = planes.into_iter().collect::<Vec<_>>();
+ 
+         // page flips work just like commits with fewer parameters..
+         let prop_mapping = self.prop_mapping.read().unwrap();
++        let current = self.state.read().unwrap();
++        let empty_hdr = HashMap::new();
++        let hdr_props = if hdr_dirty {
++            &current.hdr_props
++        } else {
++            &empty_hdr
++        };
+         let mut req = AtomicRequest::build_request(
+             &prop_mapping,
+             self.crtc,
+             None,
+-            self.state.read().unwrap().vrr,
++            current.vrr,
+             [],
+             [],
+             &*planes,
++            hdr_props,
+             is_async,
+         )?;
++        drop(current);
+ 
+         let mut out_fence_fd: i32 = -1;
+         if request_out_fence && !is_async {
+@@ -982,6 +1140,9 @@ impl AtomicDrmSurface {
+             });
+ 
+         if res.is_ok() {
++            if hdr_dirty {
++                self.hdr_dirty.store(false, Ordering::SeqCst);
++            }
+             for plane in planes.iter() {
+                 if plane.config.is_some() {
+                     used_planes.insert(plane.handle);
+@@ -1218,9 +1379,42 @@ impl<'a> AtomicRequest<'a> {
+         Ok(())
+     }
+ 
++    fn set_connector_hdr(
++        &mut self,
++        conn: connector::Handle,
++        hdr: &DrmConnectorHdrProps,
++    ) -> Result<(), Error> {
++        let connector_props = self.connector_props.entry(conn).or_default();
++        if let Some(cs) = hdr.colorspace {
++            if self.mapping.conn_prop_handle(conn, "Colorspace").is_ok() {
++                connector_props.insert("Colorspace", property::Value::Unknown(cs));
++            }
++        }
++        if let Some(blob) = hdr.hdr_metadata_blob {
++            if self
++                .mapping
++                .conn_prop_handle(conn, "HDR_OUTPUT_METADATA")
++                .is_ok()
++            {
++                connector_props.insert("HDR_OUTPUT_METADATA", property::Value::Blob(blob));
++            }
++        }
++        Ok(())
++    }
++
+     fn reset_connector(&mut self, conn: connector::Handle) -> Result<(), Error> {
+         let connector_props = self.connector_props.entry(conn).or_default();
+         connector_props.insert("CRTC_ID", property::Value::CRTC(None));
++        if self.mapping.conn_prop_handle(conn, "Colorspace").is_ok() {
++            connector_props.insert("Colorspace", property::Value::Unknown(0));
++        }
++        if self
++            .mapping
++            .conn_prop_handle(conn, "HDR_OUTPUT_METADATA")
++            .is_ok()
++        {
++            connector_props.insert("HDR_OUTPUT_METADATA", property::Value::Blob(0));
++        }
+         Ok(())
+     }
+ 
+@@ -1432,12 +1626,40 @@ impl<'a> AtomicRequest<'a> {
+         Ok(())
+     }
+ 
++    fn set_connector_hdr(
++        &mut self,
++        conn: connector::Handle,
++        hdr: &DrmConnectorHdrProps,
++    ) -> Result<(), Error> {
++        if let Some(cs) = hdr.colorspace {
++            if let Ok(prop) = self.mapping.conn_prop_handle(conn, "Colorspace") {
++                self.request
++                    .add_property(conn, prop, property::Value::Unknown(cs));
++            }
++        }
++        if let Some(blob) = hdr.hdr_metadata_blob {
++            if let Ok(prop) = self.mapping.conn_prop_handle(conn, "HDR_OUTPUT_METADATA") {
++                self.request
++                    .add_property(conn, prop, property::Value::Blob(blob));
++            }
++        }
++        Ok(())
++    }
++
+     fn reset_connector(&mut self, conn: connector::Handle) -> Result<(), Error> {
+         self.request.add_property(
+             conn,
+             self.mapping.conn_prop_handle(conn, "CRTC_ID")?,
+             property::Value::CRTC(None),
+         );
++        if let Ok(prop) = self.mapping.conn_prop_handle(conn, "Colorspace") {
++            self.request
++                .add_property(conn, prop, property::Value::Unknown(0));
++        }
++        if let Ok(prop) = self.mapping.conn_prop_handle(conn, "HDR_OUTPUT_METADATA") {
++            self.request
++                .add_property(conn, prop, property::Value::Blob(0));
++        }
+         Ok(())
+     }
+ 
+@@ -1709,6 +1931,7 @@ impl<'a> AtomicRequest<'a> {
+ }
+ 
+ impl<'a> AtomicRequest<'a> {
++    #[allow(clippy::too_many_arguments)]
+     fn build_request(
+         mapping: &'a PropMapping,
+         crtc: crtc::Handle,
+@@ -1717,6 +1940,7 @@ impl<'a> AtomicRequest<'a> {
+         connectors: impl IntoIterator<Item = &'a connector::Handle>,
+         removed_connectors: impl IntoIterator<Item = &'a connector::Handle>,
+         planes: impl IntoIterator<Item = &'a PlaneState<'a>>,
++        hdr_props: &HashMap<connector::Handle, DrmConnectorHdrProps>,
+         skip_empty_in_fence: bool,
+     ) -> Result<AtomicRequest<'a>, Error> {
+         let mut req = AtomicRequest::new(mapping);
+@@ -1729,6 +1953,11 @@ impl<'a> AtomicRequest<'a> {
+             req.set_connector(*conn, crtc)?;
+         }
+ 
++        // Apply pending connector HDR properties (Colorspace / HDR_OUTPUT_METADATA).
++        for (conn, hdr) in hdr_props {
++            req.set_connector_hdr(*conn, hdr)?;
++        }
++
+         // for every connector that got removed, we need to set no crtc_id.
+         // (this is a bit problematic, because this means we need to remove, commit, add, commit
+         // in the right order to move a connector to another surface. otherwise we disable the
+diff --git a/src/backend/drm/surface/mod.rs b/src/backend/drm/surface/mod.rs
+index b2258542..8c71ed53 100644
+--- a/src/backend/drm/surface/mod.rs
++++ b/src/backend/drm/surface/mod.rs
+@@ -18,6 +18,8 @@ use super::{
+ };
+ use crate::utils::DevPath;
+ use crate::utils::{Buffer, Physical, Point, Rectangle, Transform};
++#[allow(unused_imports)]
++pub use atomic::DrmConnectorHdrProps;
+ use atomic::AtomicDrmSurface;
+ use legacy::LegacyDrmSurface;
+ 
+@@ -351,6 +353,33 @@ impl DrmSurface {
+         }
+     }
+ 
++    /// Sets connector HDR properties (`Colorspace` and `HDR_OUTPUT_METADATA`) to be applied
++    /// atomically on the next frame submission.
++    pub fn set_hdr_properties(
++        &self,
++        conn: connector::Handle,
++        colorspace: Option<u64>,
++        hdr_metadata_blob: Option<u64>,
++    ) -> Result<bool, Error> {
++        match &*self.internal {
++            DrmSurfaceInternal::Atomic(surf) => {
++                surf.set_hdr_properties(conn, colorspace, hdr_metadata_blob)
++            }
++            DrmSurfaceInternal::Legacy(_) => Err(Error::UnknownProperty {
++                handle: conn.into(),
++                name: "HDR_OUTPUT_METADATA",
++            }),
++        }
++    }
++
++    /// Returns `true` if connector HDR properties are pending atomic submission on the next flip.
++    pub fn has_pending_hdr_change(&self) -> bool {
++        match &*self.internal {
++            DrmSurfaceInternal::Atomic(surf) => surf.has_pending_hdr_change(),
++            DrmSurfaceInternal::Legacy(_) => false,
++        }
++    }
++
+     /// Disables the given plane.
+     ///
+     /// Errors if the plane is not supported by this crtc or if the underlying
+diff --git a/src/backend/renderer/damage/mod.rs b/src/backend/renderer/damage/mod.rs
+index efd70ece..8f16a98d 100644
+--- a/src/backend/renderer/damage/mod.rs
++++ b/src/backend/renderer/damage/mod.rs
+@@ -370,6 +370,33 @@ impl OutputDamageTracker {
+         self.render_output_internal(renderer, framebuffer, &render_elements, clear_color, states)
+     }
+ 
++    /// Render an incremental scene while reporting full output damage when a
++    /// later, output-wide postprocess changed independently of its inputs.
++    /// Leave the scene damage history and effect caches untouched.
++    pub fn render_output_for_postprocess<E, R>(
++        &mut self,
++        renderer: &mut R,
++        framebuffer: &mut R::Framebuffer<'_>,
++        age: usize,
++        elements: &[E],
++        clear_color: Color32F,
++        full_output_damage: Option<Rectangle<i32, Physical>>,
++    ) -> Result<RenderOutputResult<'_>, Error<R::Error>>
++    where
++        E: RenderElement<R>,
++        R: Renderer,
++        R::TextureId: Texture,
++    {
++        let Some(full) = full_output_damage else {
++            return self.render_output(renderer, framebuffer, age, elements, clear_color);
++        };
++        let RenderOutputResult { sync, states, .. } =
++            self.render_output(renderer, framebuffer, age, elements, clear_color)?;
++        self.damage.clear();
++        self.damage.push(full);
++        Ok(RenderOutputResult { sync, states, damage: Some(&self.damage) })
++    }
++
+     /// Render this output with the provided [`Renderer`] and provided states.
+     ///
+     /// Note: This is meant for cases, where rendering should happen with a different
+@@ -687,6 +714,7 @@ impl OutputDamageTracker {
+         }
+ 
+         // for backdrop elements check if anything below them changed and add full-damage, if it did.
++        let mut halo_damage = Vec::new();
+         for (z_index, element) in render_elements
+             .iter()
+             .enumerate()
+@@ -706,6 +734,16 @@ impl OutputDamageTracker {
+             let element_geometry = element.geometry(output_scale);
+             // SAFETY: render_elements only contains elements overlapping with the output geometry
+             let intersection = element_geometry.intersection(output_geo).unwrap();
++            let margin = element.framebuffer_effect_margin(output_scale);
++            let capture_intersection = if margin > 0 {
++                let expanded = Rectangle::new(
++                    element_geometry.loc - crate::utils::Point::from((margin, margin)),
++                    element_geometry.size + Size::from((margin * 2, margin * 2)),
++                );
++                expanded.intersection(output_geo).unwrap_or(intersection)
++            } else {
++                intersection
++            };
+             let element_state = element_render_states.states.get_mut(element.id()).unwrap();
+             let with_element_state = with_states
+                 .as_ref()
+@@ -717,22 +755,27 @@ impl OutputDamageTracker {
+                     .damage
+                     .iter()
+                     .skip(damage_index)
+-                    .any(|d| d.overlaps(intersection))
++                    .any(|d| d.overlaps(capture_intersection))
+             {
+                 element_state.needs_capture = true;
+                 self.damage.push(intersection);
+-                // also drop all opaque regions on top, so they don't block re-drawing below the blur element
++                if capture_intersection != intersection {
++                    halo_damage.push(capture_intersection);
++                }
++                // also drop all opaque regions on top of the capture halo, so they don't block
++                // re-drawing elements below the blur before `capture_framebuffer` runs.
+                 for region in self.opaque_regions.iter_mut().take(opaque_regions_index) {
+                     // we want to leave `self.opaque_regions_index` intact,
+                     // fixing it up would be very involved, so lets do the next best thing
+                     // and keep at least part of the opaque region, if possible.
+-                    *region = Rectangle::subtract_rect(*region, intersection)
++                    *region = Rectangle::subtract_rect(*region, capture_intersection)
+                         .into_iter()
+                         .next()
+                         .unwrap_or_default();
+                 }
+             }
+         }
++        self.damage.extend(halo_damage);
+ 
+         // That is all completely new damage, which we need to store for subsequent renders
+         let mut new_damage = self.damage.clone();
+diff --git a/src/backend/renderer/element/mod.rs b/src/backend/renderer/element/mod.rs
+index e4d5894a..29bd6a62 100644
+--- a/src/backend/renderer/element/mod.rs
++++ b/src/backend/renderer/element/mod.rs
+@@ -575,6 +575,14 @@ pub trait Element {
+         false
+     }
+ 
++    /// Optional extra physical pixel margin around this element's geometry that
++    /// `capture_framebuffer` reads from the underlying framebuffer (for example,
++    /// a blur kernel halo). Used by `OutputDamageTracker` to detect changes in the
++    /// surrounding halo and keep underlying regions fresh before capture.
++    fn framebuffer_effect_margin(&self, _scale: Scale<f64>) -> i32 {
++        0
++    }
++
+     /// Hint for DRM backend on how the element should be presented
+     fn presentation_mode(&self) -> PresentationMode {
+         PresentationMode::VSync
+@@ -684,6 +692,10 @@ where
+         (*self).is_framebuffer_effect()
+     }
+ 
++    fn framebuffer_effect_margin(&self, scale: Scale<f64>) -> i32 {
++        (*self).framebuffer_effect_margin(scale)
++    }
++
+     fn presentation_mode(&self) -> PresentationMode {
+         (*self).presentation_mode()
+     }
+@@ -805,6 +817,10 @@ impl<E: Element> Element for NamespacedElement<E> {
+         self.inner.is_framebuffer_effect()
+     }
+ 
++    fn framebuffer_effect_margin(&self, scale: Scale<f64>) -> i32 {
++        self.inner.framebuffer_effect_margin(scale)
++    }
++
+     fn presentation_mode(&self) -> PresentationMode {
+         self.inner.presentation_mode()
+     }
+@@ -1133,6 +1149,19 @@ macro_rules! render_elements_internal {
+             }
+         }
+ 
++        fn framebuffer_effect_margin(&self, scale: $crate::utils::Scale<f64>) -> i32 {
++            match self {
++                $(
++                    #[allow(unused_doc_comments)]
++                    $(
++                        #[$meta]
++                    )*
++                    Self::$body(x) => $crate::render_elements_internal!(@call framebuffer_effect_margin; x, scale)
++                ),*,
++                Self::_GenericCatcher(_) => unreachable!(),
++            }
++        }
++
+         fn presentation_mode(&self) -> $crate::backend::renderer::PresentationMode {
+             match self {
+                 $(
+@@ -1835,6 +1864,10 @@ where
+         self.0.is_framebuffer_effect()
+     }
+ 
++    fn framebuffer_effect_margin(&self, scale: Scale<f64>) -> i32 {
++        self.0.framebuffer_effect_margin(scale)
++    }
++
+     fn presentation_mode(&self) -> PresentationMode {
+         self.0.presentation_mode()
+     }
+diff --git a/src/backend/renderer/element/surface.rs b/src/backend/renderer/element/surface.rs
+index d19ee64d..5740bb87 100644
+--- a/src/backend/renderer/element/surface.rs
++++ b/src/backend/renderer/element/surface.rs
+@@ -241,6 +241,8 @@ pub struct WaylandSurfaceRenderElement<R: Renderer> {
+     damage: DamageSnapshot<i32, BufferCoords>,
+     opaque_regions: OpaqueRegions<i32, Logical>,
+     texture: WaylandSurfaceTexture<R>,
++    allow_direct_scanout: bool,
++    color_data: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+ }
+ 
+ impl<R: Renderer> fmt::Debug for WaylandSurfaceRenderElement<R> {
+@@ -320,6 +322,8 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
+                 .map(OpaqueRegions::from_slice)
+                 .unwrap_or_default(),
+             texture,
++            allow_direct_scanout: true,
++            color_data: None,
+         })
+     }
+ 
+@@ -349,6 +353,21 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
+     pub fn buffer(&self) -> &Buffer {
+         &self.buffer
+     }
++
++    /// Controls whether this surface element may be directly scanned out onto a DRM plane.
++    pub fn set_allow_direct_scanout(&mut self, allow: bool) {
++        self.allow_direct_scanout = allow;
++    }
++
++    /// Attaches opaque per-surface color metadata forwarded to the renderer during `draw`.
++    pub fn set_color_data(&mut self, data: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>) {
++        self.color_data = data;
++    }
++
++    /// Returns attached per-surface color metadata, if any.
++    pub fn color_data(&self) -> Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>> {
++        self.color_data.as_ref()
++    }
+ }
+ 
+ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
+@@ -450,6 +469,9 @@ where
+ {
+     #[inline]
+     fn underlying_storage(&self, _renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
++        if !self.allow_direct_scanout {
++            return None;
++        }
+         Some(UnderlyingStorage::Wayland(&self.buffer))
+     }
+ 
+@@ -464,9 +486,10 @@ where
+         opaque_regions: &[Rectangle<i32, Physical>],
+         _cache: Option<&UserDataMap>,
+     ) -> Result<(), R::Error> {
+-        match self.texture {
++        frame.set_surface_color_data(self.color_data.clone());
++        let res = match self.texture {
+             WaylandSurfaceTexture::Texture(ref texture) => {
+-                frame.render_texture_from_to(
++                let r = frame.render_texture_from_to(
+                     texture,
+                     src,
+                     dst,
+@@ -474,12 +497,16 @@ where
+                     opaque_regions,
+                     self.buffer_transform,
+                     self.alpha,
+-                )?;
+-                #[cfg(feature = "backend_drm")]
+-                frame.track_wayland_buffer(&self.buffer);
+-                Ok(())
++                );
++                if r.is_ok() {
++                    #[cfg(feature = "backend_drm")]
++                    frame.track_wayland_buffer(&self.buffer);
++                }
++                r
+             }
+             WaylandSurfaceTexture::SolidColor(color) => frame.draw_solid(dst, damage, color * self.alpha),
+-        }
++        };
++        frame.set_surface_color_data(None);
++        res
+     }
+ }
+diff --git a/src/backend/renderer/element/utils/elements.rs b/src/backend/renderer/element/utils/elements.rs
+index 179835e1..44ea5b2b 100644
+--- a/src/backend/renderer/element/utils/elements.rs
++++ b/src/backend/renderer/element/utils/elements.rs
+@@ -92,6 +92,15 @@ impl<E: Element> Element for RescaleRenderElement<E> {
+         self.element.is_framebuffer_effect()
+     }
+ 
++    fn framebuffer_effect_margin(&self, scale: Scale<f64>) -> i32 {
++        let margin = self.element.framebuffer_effect_margin(scale);
++        if margin <= 0 {
++            0
++        } else {
++            ((margin as f64) * self.scale.x.max(self.scale.y)).ceil() as i32
++        }
++    }
++
+     fn presentation_mode(&self) -> PresentationMode {
+         self.element.presentation_mode()
+     }
+@@ -295,6 +304,10 @@ impl<E: Element> Element for CropRenderElement<E> {
+         self.element.is_framebuffer_effect()
+     }
+ 
++    fn framebuffer_effect_margin(&self, scale: Scale<f64>) -> i32 {
++        self.element.framebuffer_effect_margin(scale)
++    }
++
+     fn presentation_mode(&self) -> PresentationMode {
+         self.element.presentation_mode()
+     }
+@@ -416,6 +429,10 @@ impl<E: Element> Element for RelocateRenderElement<E> {
+         self.element.is_framebuffer_effect()
+     }
+ 
++    fn framebuffer_effect_margin(&self, scale: Scale<f64>) -> i32 {
++        self.element.framebuffer_effect_margin(scale)
++    }
++
+     fn presentation_mode(&self) -> PresentationMode {
+         self.element.presentation_mode()
+     }
+diff --git a/src/backend/renderer/gles/mod.rs b/src/backend/renderer/gles/mod.rs
+index 38072f39..3a1290fb 100644
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -409,6 +409,18 @@ pub struct GlesRenderer {
+     tex_program: GlesTexProgram,
+     solid_program: GlesSolidProgram,
+ 
++    // optional active linear color pipeline hooks (set around linear FP16 render passes)
++    color_context: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
++    color_solid_transform: Option<fn(Color32F, &dyn std::any::Any) -> Color32F>,
++    default_tex_program_hook: Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
++    surface_tex_program_resolver: Option<
++        fn(
++            &dyn std::any::Any,
++            Option<&dyn std::any::Any>,
++            &GlesRenderer,
++        ) -> Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
++    >,
++
+     // caches
+     buffers: Vec<GlesBuffer>,
+     dmabuf_cache: HashMap<WeakDmabuf, GlesTexture>,
+@@ -442,6 +454,7 @@ pub struct GlesFrame<'frame, 'buffer> {
+     transform: Transform,
+     size: Size<i32, Physical>,
+     tex_program_override: Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
++    surface_color_data: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+     finished: AtomicBool,
+     #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+     tracked_buffers: Vec<crate::backend::renderer::utils::Buffer>,
+@@ -755,6 +768,10 @@ impl GlesRenderer {
+ 
+             tex_program,
+             solid_program,
++            color_context: None,
++            color_solid_transform: None,
++            default_tex_program_hook: None,
++            surface_tex_program_resolver: None,
+             vbos,
+             min_filter: TextureFilter::Linear,
+             max_filter: TextureFilter::Linear,
+@@ -896,6 +913,50 @@ impl GlesRenderer {
+         self.is_software
+     }
+ 
++    /// Configures an active linear color pipeline for subsequent rendering on this `GlesRenderer`.
++    pub fn set_color_pipeline(
++        &mut self,
++        context: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
++        solid_transform: Option<fn(Color32F, &dyn std::any::Any) -> Color32F>,
++        default_tex_program: Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
++        surface_tex_program_resolver: Option<
++            fn(
++                &dyn std::any::Any,
++                Option<&dyn std::any::Any>,
++                &GlesRenderer,
++            ) -> Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
++        >,
++    ) {
++        self.color_context = context;
++        self.color_solid_transform = solid_transform;
++        self.default_tex_program_hook = default_tex_program;
++        self.surface_tex_program_resolver = surface_tex_program_resolver;
++    }
++
++    /// Clears any active linear color pipeline hooks.
++    pub fn clear_color_pipeline(&mut self) {
++        self.color_context = None;
++        self.color_solid_transform = None;
++        self.default_tex_program_hook = None;
++        self.surface_tex_program_resolver = None;
++    }
++
++    /// Returns the currently active color-pipeline context, if any.
++    pub fn color_context(&self) -> Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>> {
++        self.color_context.as_ref()
++    }
++
++    /// Returns `true` when linear FP16 color-managed compositing is active on this renderer.
++    pub fn is_color_pipeline_active(&self) -> bool {
++        self.color_context.is_some()
++    }
++
++    /// Returns a clone of the renderer's identity passthrough texture shader (bypasses any
++    /// default color-decoding hook when blitting textures that are already in linear scene space).
++    pub fn passthrough_tex_program(&self) -> GlesTexProgram {
++        self.tex_program.clone()
++    }
++
+     fn export_sync_point(&self) -> Option<SyncPoint> {
+         if self.capabilities.contains(&Capability::ExportFence) {
+             if let Ok(fence) = EGLFence::create(self.egl.display()) {
+@@ -2366,6 +2427,7 @@ impl Renderer for GlesRenderer {
+             transform,
+             size: output_size,
+             tex_program_override: None,
++            surface_color_data: None,
+             finished: AtomicBool::new(false),
+             #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+             tracked_buffers: Vec::new(),
+@@ -2595,6 +2657,13 @@ impl Frame for GlesFrame<'_, '_> {
+         }
+     }
+ 
++    fn set_surface_color_data(
++        &mut self,
++        data: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
++    ) {
++        self.surface_color_data = data;
++    }
++
+     #[profiling::function]
+     fn finish(mut self) -> Result<SyncPoint, Self::Error> {
+         self.finish_internal()
+@@ -2681,6 +2750,21 @@ impl GlesFrame<'_, '_> {
+         self.tex_program_override = None;
+     }
+ 
++    /// Returns the active color-pipeline context on the underlying renderer, if any.
++    pub fn color_context(&self) -> Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>> {
++        self.renderer.color_context()
++    }
++
++    /// Returns `true` when linear FP16 color-managed compositing is active.
++    pub fn is_color_pipeline_active(&self) -> bool {
++        self.renderer.is_color_pipeline_active()
++    }
++
++    /// Returns a clone of the identity passthrough texture shader (for already-linear buffers).
++    pub fn passthrough_tex_program(&self) -> GlesTexProgram {
++        self.renderer.passthrough_tex_program()
++    }
++
+     /// Draw a solid color to the current target at the specified destination with the specified color.
+     #[instrument(level = "trace", skip(self), parent = &self.span)]
+     #[profiling::function]
+@@ -2688,12 +2772,19 @@ impl GlesFrame<'_, '_> {
+         &mut self,
+         dest: Rectangle<i32, Physical>,
+         damage: &[Rectangle<i32, Physical>],
+-        color: Color32F,
++        mut color: Color32F,
+     ) -> Result<(), GlesError> {
+         if damage.is_empty() {
+             return Ok(());
+         }
+ 
++        if let (Some(transform), Some(ctx)) = (
++            self.renderer.color_solid_transform,
++            self.renderer.color_context.as_deref(),
++        ) {
++            color = transform(color, ctx);
++        }
++
+         let mut mat = Mat3::IDENTITY;
+         mat = self.current_projection * mat;
+ 
+@@ -2899,7 +2990,12 @@ impl GlesFrame<'_, '_> {
+         // also have cleared the region previously anyway. In case we have
+         // no opaque regions we can also short cut the logic a bit.
+         let is_implicit_opaque = !texture.0.has_alpha && alpha == 1f32;
+-        if is_implicit_opaque && program.is_none() && self.tex_program_override.is_none() {
++        if is_implicit_opaque
++            && program.is_none()
++            && self.tex_program_override.is_none()
++            && self.renderer.default_tex_program_hook.is_none()
++            && self.renderer.surface_tex_program_resolver.is_none()
++        {
+             opaque_damage.extend_from_slice(damage);
+         } else if alpha != 1f32 || opaque_regions.is_empty() {
+             non_opaque_damage.extend_from_slice(damage);
+@@ -3022,9 +3118,33 @@ impl GlesFrame<'_, '_> {
+         } else {
+             ffi::TEXTURE_2D
+         };
++        let resolved_hook = if program.is_none() && self.tex_program_override.is_none() {
++            match (
++                self.renderer.surface_tex_program_resolver,
++                self.renderer.color_context.as_deref(),
++            ) {
++                (Some(resolver), Some(ctx)) => resolver(
++                    ctx,
++                    self.surface_color_data
++                        .as_deref()
++                        .map(|d| d as &dyn std::any::Any),
++                    self.renderer,
++                ),
++                _ => None,
++            }
++        } else {
++            None
++        };
+         let (tex_program, additional_uniforms) = program
+             .map(|p| (p, additional_uniforms))
+             .or_else(|| self.tex_program_override.as_ref().map(|(p, a)| (p, &**a)))
++            .or_else(|| resolved_hook.as_ref().map(|(p, a)| (p, &**a)))
++            .or_else(|| {
++                self.renderer
++                    .default_tex_program_hook
++                    .as_ref()
++                    .map(|(p, a)| (p, &**a))
++            })
+             .unwrap_or((&self.renderer.tex_program, &[]));
+         let program_variant = tex_program.variant_for_format(
+             if !tex.0.is_external { tex.0.format } else { None },
+diff --git a/src/backend/renderer/mod.rs b/src/backend/renderer/mod.rs
+index 0b7d2e2a..2d7268ca 100644
+--- a/src/backend/renderer/mod.rs
++++ b/src/backend/renderer/mod.rs
+@@ -363,6 +363,9 @@ pub trait Frame {
+     #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+     fn track_wayland_buffer(&mut self, _buffer: &utils::Buffer) {}
+ 
++    /// Sets per-surface opaque color metadata for the upcoming texture/solid draw call.
++    fn set_surface_color_data(&mut self, _data: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>) {}
++
+     /// Finish this [`Frame`] returning any error that may happen during any cleanup.
+     ///
+     /// Dropping the frame instead may result in any of the following and is implementation dependent:
+diff --git a/src/backend/renderer/multigpu/mod.rs b/src/backend/renderer/multigpu/mod.rs
+index d35c3cd7..2b8ca045 100644
+--- a/src/backend/renderer/multigpu/mod.rs
++++ b/src/backend/renderer/multigpu/mod.rs
+@@ -2132,6 +2132,13 @@ where
+         self.frame.as_mut().unwrap().track_wayland_buffer(buffer);
+     }
+ 
++    fn set_surface_color_data(
++        &mut self,
++        data: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
++    ) {
++        self.frame.as_mut().unwrap().set_surface_color_data(data);
++    }
++
+     #[profiling::function]
+     fn finish(mut self) -> Result<sync::SyncPoint, Self::Error> {
+         self.finish_internal()
+-- 
+2.56.1
+

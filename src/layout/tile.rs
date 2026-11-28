@@ -464,6 +464,11 @@ impl<W: LayoutElement> Tile<W> {
                 .is_some_and(|alpha| !alpha.anim.is_done())
     }
 
+    pub fn resize_snapshot_is_color_managed(&self) -> bool {
+        self.resize_animation.as_ref().is_some_and(|r|
+            r.snapshot.contents.iter().any(|b| b.buffer.is_color_managed()))
+    }
+
     pub fn is_moving_between_workspaces(&self) -> bool {
         self.move_y_animation
             .as_ref()
@@ -1178,7 +1183,7 @@ impl<W: LayoutElement> Tile<W> {
                         let elem = ResizeRenderElement::new(
                             area,
                             scale,
-                            texture_from.clone(),
+                            texture_from,
                             resize.snapshot.size,
                             (texture_current, texture_current_geo),
                             window_size,
@@ -1201,17 +1206,9 @@ impl<W: LayoutElement> Tile<W> {
                 }
             }
 
-            if !pushed_resize {
-                let fallback_buffer = SolidColorBuffer::new(area.size, [1., 0., 0., 1.]);
-                let elem = SolidColorRenderElement::from_buffer(
-                    &fallback_buffer,
-                    area.loc,
-                    win_alpha,
-                    Kind::Unspecified,
-                );
-                push(elem.into());
-                pushed_resize = true;
-            }
+            // If an intermediate texture cannot be rendered, draw the live surface
+            // below instead of substituting an incorrectly encoded snapshot.
+
         }
 
         // If we're not resizing, render the window itself.

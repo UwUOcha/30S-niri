@@ -21,6 +21,7 @@ use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, T
 use super::encompassing_geo;
 use super::renderer::AsGlesFrame as _;
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
+use crate::color::{OutputColorState, Primaries};
 
 /// Buffer for offscreen rendering.
 #[derive(Debug)]
@@ -41,6 +42,8 @@ struct Inner {
     renderer_context_id: ContextId<GlesTexture>,
     /// Scale of the texture.
     scale: Scale<f64>,
+    /// Linear pipeline color key (`(hdr_active, target_primaries)`) active when rendered.
+    color_key: Option<(bool, Primaries)>,
     /// Damage tracker for drawing to the texture.
     damage: OutputDamageTracker,
     /// Damage of this offscreen element itself facing outside.
@@ -58,6 +61,7 @@ pub struct OffscreenRenderElement {
     src_size: Size<i32, Buffer>,
     alpha: f32,
     kind: Kind,
+    is_linear: bool,
 }
 
 #[derive(Debug)]
@@ -93,12 +97,24 @@ impl OffscreenBuffer {
 
         let mut inner = self.inner.borrow_mut();
 
+        let desired_color_key = renderer
+            .color_context()
+            .and_then(|c| c.downcast_ref::<OutputColorState>())
+            .map(|out| (out.hdr_active, out.target_primaries));
+        let is_linear = desired_color_key.is_some();
+        let desired_format = if is_linear {
+            Fourcc::Abgr16161616f
+        } else {
+            Fourcc::Abgr8888
+        };
+
         // Check if we need to create or recreate the texture.
         let size_string;
         let mut reason = "";
         if let Some(Inner {
             texture,
             renderer_context_id,
+            color_key,
             ..
         }) = inner.as_mut()
         {
@@ -109,6 +125,10 @@ impl OffscreenBuffer {
                     old_size.w, old_size.h, src_size.w, src_size.h
                 );
                 reason = &size_string;
+
+                *inner = None;
+            } else if texture.format() != Some(desired_format) || *color_key != desired_color_key {
+                reason = "color space changed";
 
                 *inner = None;
             } else if !texture.is_unique_reference() {
@@ -132,7 +152,8 @@ impl OffscreenBuffer {
             span.emit_text(reason);
 
             let texture: GlesTexture = renderer
-                .create_buffer(Fourcc::Abgr8888, src_size)
+                .create_buffer(desired_format, src_size)
+                .or_else(|_| renderer.create_buffer(Fourcc::Abgr8888, src_size))
                 .context("error creating texture")?;
 
             let buffer_size = src_size.to_logical(1, Transform::Normal).to_physical(1);
@@ -142,6 +163,7 @@ impl OffscreenBuffer {
                 texture,
                 renderer_context_id: renderer.context_id(),
                 scale,
+                color_key: desired_color_key,
                 damage,
                 outer_damage: DamageBag::default(),
             })
@@ -190,6 +212,7 @@ impl OffscreenBuffer {
             src_size,
             alpha: 1.,
             kind: Kind::Unspecified,
+            is_linear,
         };
 
         let data = OffscreenData {
@@ -314,6 +337,9 @@ impl RenderElement<GlesRenderer> for OffscreenRenderElement {
             return Ok(());
         }
 
+        let passthrough = (self.is_linear && frame.is_color_pipeline_active())
+            .then(|| frame.passthrough_tex_program());
+
         frame.render_texture_from_to(
             &self.texture,
             src,
@@ -322,7 +348,7 @@ impl RenderElement<GlesRenderer> for OffscreenRenderElement {
             opaque_regions,
             Transform::Normal,
             self.alpha,
-            None,
+            passthrough.as_ref(),
             &[],
         )
     }

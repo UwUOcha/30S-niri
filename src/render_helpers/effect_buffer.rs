@@ -11,6 +11,7 @@ use smithay::backend::renderer::{
 };
 use smithay::utils::{Buffer, Logical, Physical, Scale, Size, Transform};
 
+use crate::color::{OutputColorState, Primaries};
 use crate::niri::OutputRenderElements;
 use crate::render_helpers::blur::{Blur, BlurOptions};
 
@@ -56,6 +57,8 @@ struct Offscreen {
     renderer_context_id: ContextId<GlesTexture>,
     /// Scale of the texture.
     scale: Scale<f64>,
+    /// Linear pipeline color key (`(hdr_active, target_primaries)`) active when rendered.
+    color_key: Option<(bool, Primaries)>,
     /// Damage tracker for drawing to the texture.
     damage: OutputDamageTracker,
     /// Render element states from the last render into the offscreen.
@@ -158,12 +161,23 @@ impl EffectBuffer {
     fn prepare_offscreen(&mut self, renderer: &mut GlesRenderer) -> anyhow::Result<()> {
         let _span = tracy_client::span!("EffectBuffer::prepare_offscreen");
 
+        let desired_color_key = renderer
+            .color_context()
+            .and_then(|c| c.downcast_ref::<OutputColorState>())
+            .map(|out| (out.hdr_active, out.target_primaries));
+        let desired_format = if desired_color_key.is_some() {
+            Fourcc::Abgr16161616f
+        } else {
+            Fourcc::Abgr8888
+        };
+
         // Check if we need to create or recreate the texture.
         let size_string;
         let mut reason = "";
         if let Some(Offscreen {
             texture,
             renderer_context_id,
+            color_key,
             ..
         }) = &mut self.offscreen
         {
@@ -174,6 +188,10 @@ impl EffectBuffer {
                     old_size.w, old_size.h, self.size.w, self.size.h
                 );
                 reason = &size_string;
+
+                self.offscreen = None;
+            } else if texture.format() != Some(desired_format) || *color_key != desired_color_key {
+                reason = "color space changed";
 
                 self.offscreen = None;
             } else if !texture.is_unique_reference() {
@@ -197,7 +215,8 @@ impl EffectBuffer {
             span.emit_text(reason);
 
             let texture: GlesTexture = renderer
-                .create_buffer(Fourcc::Abgr8888, self.size)
+                .create_buffer(desired_format, self.size)
+                .or_else(|_| renderer.create_buffer(Fourcc::Abgr8888, self.size))
                 .context("error creating texture")?;
 
             let buffer_size = self.size.to_logical(1, Transform::Normal).to_physical(1);
@@ -207,6 +226,7 @@ impl EffectBuffer {
                 texture,
                 renderer_context_id: renderer.context_id(),
                 scale: self.scale,
+                color_key: desired_color_key,
                 damage,
                 states: RenderElementStates::default(),
                 blurred: None,

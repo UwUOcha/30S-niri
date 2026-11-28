@@ -15,6 +15,9 @@ pub struct Shaders {
     pub shadow: Option<ShaderProgram>,
     pub clipped_surface: Option<GlesTexProgram>,
     pub postprocess_and_clip: Option<GlesTexProgram>,
+    pub color_surface: Option<GlesTexProgram>,
+    pub color_clipped_surface: Option<GlesTexProgram>,
+    pub color_finalize: Option<GlesTexProgram>,
     pub resize: Option<ShaderProgram>,
     pub gradient_fade: Option<GlesTexProgram>,
     pub blur: Option<BlurProgram>,
@@ -54,6 +57,8 @@ impl Shaders {
                 UniformName::new("geo_size", UniformType::_2f),
                 UniformName::new("outer_radius", UniformType::_4f),
                 UniformName::new("border_width", UniformType::_1f),
+                UniformName::new("niri_linear_output", UniformType::_1f),
+                UniformName::new("niri_srgb_to_target", UniformType::Matrix3x3),
             ],
             &[],
         )
@@ -77,6 +82,8 @@ impl Shaders {
                 UniformName::new("window_input_to_geo", UniformType::Matrix3x3),
                 UniformName::new("window_geo_size", UniformType::_2f),
                 UniformName::new("window_corner_radius", UniformType::_4f),
+                UniformName::new("niri_linear_output", UniformType::_1f),
+                UniformName::new("niri_srgb_to_target", UniformType::Matrix3x3),
             ],
             &[],
         )
@@ -118,11 +125,98 @@ impl Shaders {
                     UniformName::new("input_to_geo", UniformType::Matrix3x3),
                     UniformName::new("noise", UniformType::_1f),
                     UniformName::new("saturation", UniformType::_1f),
+                    UniformName::new("brightness", UniformType::_1f),
+                    UniformName::new("contrast", UniformType::_1f),
+                    UniformName::new("vibrancy", UniformType::_1f),
+                    UniformName::new("vibrancy_darkness", UniformType::_1f),
+                    UniformName::new("niri_linear_input", UniformType::_1f),
+                    UniformName::new("niri_linear_output", UniformType::_1f),
                     UniformName::new("bg_color", UniformType::_4f),
                 ],
             )
             .map_err(|err| {
                 warn!("error compiling postprocess_and_clip shader: {err:?}");
+            })
+            .ok();
+
+        let color_surface_uniforms = [
+            UniformName::new("cm_src_tf", UniformType::_1f),
+            UniformName::new("cm_src_tf_power", UniformType::_1f),
+            UniformName::new("cm_alpha_mode", UniformType::_1f),
+            UniformName::new("cm_limited_range", UniformType::_1f),
+            UniformName::new("cm_gamut_matrix", UniformType::Matrix3x3),
+            UniformName::new("cm_target_to_lms", UniformType::Matrix3x3),
+            UniformName::new("cm_lms_to_target", UniformType::Matrix3x3),
+            UniformName::new("cm_target_luma", UniformType::_3f),
+            UniformName::new("cm_src_luma", UniformType::_3f),
+            UniformName::new("cm_src_lum", UniformType::_4f),
+            UniformName::new("cm_dst_params", UniformType::_4f),
+        ];
+
+        let color_surface = renderer
+            .compile_custom_texture_shader(
+                concat!(
+                    include_str!("color_surface.frag"),
+                    "\n",
+                    include_str!("color_common.glsl"),
+                ),
+                &color_surface_uniforms,
+            )
+            .map_err(|err| {
+                warn!("error compiling color_surface shader: {err:?}");
+            })
+            .ok();
+
+        let color_clipped_surface = renderer
+            .compile_custom_texture_shader(
+                concat!(
+                    include_str!("color_clipped_surface.frag"),
+                    "\n",
+                    include_str!("rounding_alpha.frag"),
+                    "\n",
+                    include_str!("color_common.glsl"),
+                ),
+                &[
+                    UniformName::new("niri_scale", UniformType::_1f),
+                    UniformName::new("geo_size", UniformType::_2f),
+                    UniformName::new("corner_radius", UniformType::_4f),
+                    UniformName::new("input_to_geo", UniformType::Matrix3x3),
+                    UniformName::new("cm_src_tf", UniformType::_1f),
+                    UniformName::new("cm_src_tf_power", UniformType::_1f),
+                    UniformName::new("cm_alpha_mode", UniformType::_1f),
+                    UniformName::new("cm_limited_range", UniformType::_1f),
+                    UniformName::new("cm_gamut_matrix", UniformType::Matrix3x3),
+                    UniformName::new("cm_target_to_lms", UniformType::Matrix3x3),
+                    UniformName::new("cm_lms_to_target", UniformType::Matrix3x3),
+                    UniformName::new("cm_target_luma", UniformType::_3f),
+                    UniformName::new("cm_src_luma", UniformType::_3f),
+                    UniformName::new("cm_src_lum", UniformType::_4f),
+                    UniformName::new("cm_dst_params", UniformType::_4f),
+                ],
+            )
+            .map_err(|err| {
+                warn!("error compiling color_clipped_surface shader: {err:?}");
+            })
+            .ok();
+
+        let color_finalize = renderer
+            .compile_custom_texture_shader(
+                concat!(
+                    include_str!("color_finalize.frag"),
+                    "\n",
+                    include_str!("color_common.glsl"),
+                ),
+                &[
+                    UniformName::new("fin_dst_tf", UniformType::_1f),
+                    UniformName::new("fin_scene_white_nits", UniformType::_1f),
+                    UniformName::new("fin_dst_max_nits", UniformType::_1f),
+                    UniformName::new("fin_dither_step", UniformType::_1f),
+                    UniformName::new("fin_white_balance", UniformType::_3f),
+                    UniformName::new("fin_frame_index", UniformType::_1f),
+                ],
+            )
+            .map_err(|err| {
+                warn!("error compiling color_finalize shader: {err:?}");
             })
             .ok();
 
@@ -135,7 +229,11 @@ impl Shaders {
         let gradient_fade = renderer
             .compile_custom_texture_shader(
                 include_str!("gradient_fade.frag"),
-                &[UniformName::new("cutoff", UniformType::_2f)],
+                &[
+                    UniformName::new("cutoff", UniformType::_2f),
+                    UniformName::new("niri_linear_output", UniformType::_1f),
+                    UniformName::new("niri_srgb_to_target", UniformType::Matrix3x3),
+                ],
             )
             .map_err(|err| {
                 warn!("error compiling gradient fade shader: {err:?}");
@@ -153,6 +251,9 @@ impl Shaders {
             shadow,
             clipped_surface,
             postprocess_and_clip,
+            color_surface,
+            color_clipped_surface,
+            color_finalize,
             resize,
             gradient_fade,
             blur,
@@ -160,6 +261,14 @@ impl Shaders {
             custom_close: RefCell::new(None),
             custom_open: RefCell::new(None),
         }
+    }
+
+    /// Whether every program of the linear FP16 color pipeline compiled. Without them the
+    /// compositor cannot encode PQ, so HDR must stay off and SDR uses the direct path.
+    pub fn has_color_pipeline(&self) -> bool {
+        self.color_surface.is_some()
+            && self.color_clipped_surface.is_some()
+            && self.color_finalize.is_some()
     }
 
     pub fn get_from_frame<'a>(frame: &'a mut GlesFrame<'_, '_>) -> &'a Self {

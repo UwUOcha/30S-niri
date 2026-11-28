@@ -205,6 +205,20 @@ impl Backend {
         }
     }
 
+    pub fn apply_output_hdr(
+        &mut self,
+        niri: &mut Niri,
+        output: &Output,
+        enable_hdr: bool,
+        passthrough_meta: Option<crate::color::HdrStaticMetadataInfo>,
+    ) {
+        match self {
+            Backend::Tty(tty) => tty.apply_output_hdr(niri, output, enable_hdr, passthrough_meta),
+            Backend::Winit(_) => (),
+            Backend::Headless(_) => (),
+        }
+    }
+
     pub fn update_ignored_nodes_config(&mut self, niri: &mut Niri) {
         match self {
             Backend::Tty(tty) => tty.update_ignored_nodes_config(niri),

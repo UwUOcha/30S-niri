@@ -28,6 +28,50 @@ pub struct BlurOptions {
     pub offset: f64,
 }
 
+impl BlurOptions {
+    /// Normalizes `(passes, offset)` so each Dual Kawase pass stays within Nyquist-safe
+    /// tap spacing (`offset <= 1.5`), preventing comb-filter holes, ghosting, and shimmering
+    /// on high-frequency geometry while preserving the exact Gaussian-equivalent blur variance
+    /// (`sigma^2 ~ offset^2 * (4^passes - 1)`).
+    pub fn effective(self) -> (usize, f32) {
+        let mut passes = self.passes.clamp(1, 31) as usize;
+        let mut offset = self.offset.max(0.0) as f32;
+
+        while offset > 1.5 && passes < 6 {
+            let prev_span = ((1u64 << (2 * passes)) - 1) as f64;
+            let next_span = ((1u64 << (2 * (passes + 1))) - 1) as f64;
+            offset = (offset as f64 * (prev_span / next_span).sqrt()) as f32;
+            passes += 1;
+        }
+
+        (passes, offset)
+    }
+
+    /// Gaussian-equivalent standard deviation in source pixels for this Dual Kawase blur.
+    pub fn sigma(self) -> f64 {
+        let (passes, offset) = self.effective();
+        let span = ((1u64 << (2 * passes.min(12))) - 1) as f64;
+        // Per-axis variance per pass: down = 0.5 * o^2, up = (4/3) * o^2 -> (11/6) * o^2;
+        // geometric sum over 4^k gives (11/18) * o^2 * (4^passes - 1).
+        (offset as f64) * ((11.0 / 18.0) * span).sqrt()
+    }
+
+    /// Physical pixel halo margin around a blurred region so edge pixels blur surrounding
+    /// wallpaper/surfaces instead of snapping on `CLAMP_TO_EDGE`.
+    pub fn halo_margin(self) -> i32 {
+        // 2.5 * sigma covers ~98.8% of one-sided Gaussian tail energy; cap to avoid
+        // full-screen capture overhead on extreme blur configs.
+        (self.sigma() * 2.5).ceil().clamp(0.0, 192.0) as i32
+    }
+
+    /// World-space pixel alignment grid (`2^passes`, capped at 64 px) so the downsample
+    /// pyramid stays phase-locked to the stationary output pixel grid while windows pan.
+    pub fn alignment_grid(self) -> i32 {
+        let (passes, _) = self.effective();
+        1i32 << passes.min(6)
+    }
+}
+
 impl From<niri_config::Blur> for BlurOptions {
     fn from(config: niri_config::Blur) -> Self {
         Self {
@@ -119,8 +163,9 @@ impl Blur {
     ) -> anyhow::Result<()> {
         let _span = tracy_client::span!("Blur::prepare_textures");
 
-        let passes = options.passes.clamp(1, 31) as usize;
+        let (passes, _) = options.effective();
         let size = source.size();
+        let target_format = source.format().unwrap_or(Fourcc::Abgr8888);
 
         if let Some(output) = self.textures.first_mut() {
             let old_size = output.size();
@@ -131,6 +176,13 @@ impl Blur {
                     old_size.h,
                     size.w,
                     size.h
+                );
+                self.textures.clear();
+            } else if output.format() != Some(target_format) {
+                trace!(
+                    "recreating textures: format changed from {:?} to {:?}",
+                    output.format(),
+                    target_format
                 );
                 self.textures.clear();
             } else if !output.is_unique_reference() {
@@ -157,7 +209,7 @@ impl Blur {
             // debug!("creating texture for step {i} sized {w} × {h}");
 
             let texture: GlesTexture =
-                create_texture(Fourcc::Abgr8888, size).context("error creating texture")?;
+                create_texture(target_format, size).context("error creating texture")?;
             self.textures.push(texture);
         }
 
@@ -181,7 +233,7 @@ impl Blur {
             "wrong renderer"
         );
 
-        let passes = options.passes.clamp(1, 31) as usize;
+        let (passes, eff_offset) = options.effective();
         let size = source.size();
 
         ensure!(
@@ -214,7 +266,7 @@ impl Blur {
             let program = &self.program.0.down;
             gl.UseProgram(program.program);
             gl.Uniform1i(program.uniform_tex, 0);
-            gl.Uniform1f(program.uniform_offset, options.offset as f32);
+            gl.Uniform1f(program.uniform_offset, eff_offset);
 
             let vertices: [f32; 12] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
             gl.EnableVertexAttribArray(program.attrib_vert as u32);
@@ -274,7 +326,7 @@ impl Blur {
             let program = &self.program.0.up;
             gl.UseProgram(program.program);
             gl.Uniform1i(program.uniform_tex, 0);
-            gl.Uniform1f(program.uniform_offset, options.offset as f32);
+            gl.Uniform1f(program.uniform_offset, eff_offset);
 
             let vertices: [f32; 12] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
             gl.EnableVertexAttribArray(program.attrib_vert as u32);

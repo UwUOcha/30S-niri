@@ -964,6 +964,11 @@ impl State {
             Action::PowerOnMonitors => {
                 self.niri.activate_monitors(&mut self.backend);
             }
+            Action::ToggleOutputHdr => {
+                if let Some(output) = self.niri.layout.active_output().cloned() {
+                    self.niri.toggle_output_hdr(&mut self.backend, &output);
+                }
+            }
             Action::ToggleDebugTint => {
                 self.backend.toggle_debug_tint();
                 self.niri.queue_redraw_all();

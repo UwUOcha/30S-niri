@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement, UnderlyingStorage};
 use smithay::backend::renderer::gles::GlesTexture;
@@ -15,6 +17,7 @@ pub struct TextureBuffer<T: Texture> {
     commit_counter: CommitCounter,
     renderer_context_id: ContextId<T>,
     texture: T,
+    surface_color: Option<Arc<crate::color::SurfaceColorState>>,
     scale: Scale<f64>,
     transform: Transform,
     opaque_regions: Vec<Rectangle<i32, Buffer>>,
@@ -44,6 +47,7 @@ impl<T: Texture> TextureBuffer<T> {
             commit_counter: CommitCounter::default(),
             renderer_context_id: renderer.context_id(),
             texture,
+            surface_color: None,
             scale: scale.into(),
             transform,
             opaque_regions,
@@ -84,6 +88,14 @@ impl<T: Texture> TextureBuffer<T> {
             buffer.transform(),
             Vec::new(),
         )
+    }
+
+    pub(super) fn set_surface_color(&mut self, color: crate::color::SurfaceColorState) {
+        self.surface_color = color.needs_color_pipeline().then(|| Arc::new(color));
+    }
+
+    pub fn is_color_managed(&self) -> bool {
+        self.surface_color.is_some()
     }
 
     pub fn texture(&self) -> &T {
@@ -237,7 +249,8 @@ where
             return Ok(());
         }
 
-        frame.render_texture_from_to(
+        frame.set_surface_color_data(self.buffer.surface_color.clone().map(|s| s as _));
+        let result = frame.render_texture_from_to(
             &self.buffer.texture,
             src,
             dest,
@@ -245,7 +258,9 @@ where
             opaque_regions,
             self.buffer.transform,
             self.alpha,
-        )
+        );
+        frame.set_surface_color_data(None);
+        result
     }
 
     fn underlying_storage(&self, _renderer: &mut R) -> Option<UnderlyingStorage<'_>> {

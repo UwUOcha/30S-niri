@@ -225,15 +225,22 @@ impl State {
                     }
                 }
 
-                let ctx = RenderCtx {
-                    renderer,
-                    target: RenderTarget::Screencast,
-                    xray: None,
-                };
+                let capture_color = self.niri.capture_color_state_for_window(output, mapped);
                 let main_start = elements.len();
-                mapped.render_for_screen_cast(ctx, scale, &mut |elem| {
-                    elements.push(CastRenderElement::from(elem))
-                });
+                crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
+                    renderer,
+                    capture_color.as_ref(),
+                    |renderer| {
+                        let ctx = RenderCtx {
+                            renderer,
+                            target: RenderTarget::Screencast,
+                            xray: None,
+                        };
+                        mapped.render_for_screen_cast(ctx, scale, &mut |elem| {
+                            elements.push(CastRenderElement::from(elem))
+                        });
+                    },
+                );
 
                 let cursor_data =
                     CursorData::compute(&elements, main_start, pointer_location, scale);
@@ -244,6 +251,7 @@ impl State {
                     &cursor_data,
                     bbox.size,
                     scale,
+                    capture_color.as_ref(),
                 ) {
                     cast.record_frame_time(get_monotonic_time());
                 }
@@ -581,13 +589,20 @@ impl Niri {
                     }
                 }
 
+                let capture_color = self.capture_color_state_for_output(output);
                 let main_start = elements.len();
-                let ctx = RenderCtx {
+                crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
                     renderer,
-                    target: RenderTarget::Screencast,
-                    xray: None,
-                };
-                self.render(ctx, output, false, &mut |elem| elements.push(elem.into()));
+                    capture_color.as_ref(),
+                    |renderer| {
+                        let ctx = RenderCtx {
+                            renderer,
+                            target: RenderTarget::Screencast,
+                            xray: None,
+                        };
+                        self.render(ctx, output, false, &mut |elem| elements.push(elem.into()));
+                    },
+                );
 
                 cursor_data = Some(CursorData::compute(
                     &elements,
@@ -597,8 +612,16 @@ impl Niri {
                 ));
             }
             let cursor_data = cursor_data.as_ref().unwrap();
+            let capture_color = self.capture_color_state_for_output(output);
 
-            if cast.dequeue_buffer_and_render(renderer, &elements, cursor_data, size, scale) {
+            if cast.dequeue_buffer_and_render(
+                renderer,
+                &elements,
+                cursor_data,
+                size,
+                scale,
+                capture_color.as_ref(),
+            ) {
                 cast.record_frame_time(target_presentation_time);
             }
         }
@@ -673,19 +696,33 @@ impl Niri {
                 }
             }
 
-            let ctx = RenderCtx {
-                renderer,
-                target: RenderTarget::Screencast,
-                xray: None,
-            };
+            let capture_color = self.capture_color_state_for_window(output, mapped);
             let main_start = elements.len();
-            mapped.render_for_screen_cast(ctx, scale, &mut |elem| {
-                elements.push(CastRenderElement::from(elem))
-            });
+            crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
+                renderer,
+                capture_color.as_ref(),
+                |renderer| {
+                    let ctx = RenderCtx {
+                        renderer,
+                        target: RenderTarget::Screencast,
+                        xray: None,
+                    };
+                    mapped.render_for_screen_cast(ctx, scale, &mut |elem| {
+                        elements.push(CastRenderElement::from(elem))
+                    });
+                },
+            );
 
             let cursor_data = CursorData::compute(&elements, main_start, pointer_location, scale);
 
-            if cast.dequeue_buffer_and_render(renderer, &elements, &cursor_data, bbox.size, scale) {
+            if cast.dequeue_buffer_and_render(
+                renderer,
+                &elements,
+                &cursor_data,
+                bbox.size,
+                scale,
+                capture_color.as_ref(),
+            ) {
                 cast.record_frame_time(target_presentation_time);
             }
         }

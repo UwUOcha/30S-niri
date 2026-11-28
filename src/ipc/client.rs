@@ -601,6 +601,11 @@ fn print_output(output: Output) -> anyhow::Result<()> {
         vrr_enabled,
         logical,
         max_bpc,
+        hdr_supported,
+        hdr_enabled,
+        hdr_mode,
+        max_luminance,
+        sdr_max_luminance,
     } = output;
 
     let serial = serial.as_deref().unwrap_or("Unknown");
@@ -650,6 +655,28 @@ fn print_output(output: Output) -> anyhow::Result<()> {
         println!("  Variable refresh rate: supported, {enabled}");
     } else {
         println!("  Variable refresh rate: not supported");
+    }
+
+    if hdr_supported {
+        let state = if hdr_enabled { "enabled" } else { "disabled" };
+        let mode = match hdr_mode {
+            niri_ipc::HdrMode::Off => "off",
+            niri_ipc::HdrMode::Auto => "auto",
+            niri_ipc::HdrMode::On => "on",
+        };
+        if hdr_enabled {
+            let peak = max_luminance
+                .map(|n| format!(", peak: {n:.0} cd/m²"))
+                .unwrap_or_default();
+            let sdr = sdr_max_luminance
+                .map(|n| format!(", SDR white: {n:.0} cd/m²"))
+                .unwrap_or_default();
+            println!("  HDR: supported, {state} (mode: {mode}{peak}{sdr})");
+        } else {
+            println!("  HDR: supported, {state} (mode: {mode})");
+        }
+    } else {
+        println!("  HDR: not supported");
     }
 
     if let Some((width, height)) = physical_size {

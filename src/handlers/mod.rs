@@ -75,6 +75,7 @@ use crate::input::click_grab::ClickGrab;
 use crate::layout::workspace::WorkspaceId;
 use crate::layout::{ActivateWindow, LayoutElement};
 use crate::niri::{DndIcon, NewClient, State};
+use crate::protocols::color_management::{ColorManagementHandler, ColorManagementManagerState};
 use crate::protocols::ext_workspace::{self, ExtWorkspaceHandler, ExtWorkspaceManagerState};
 use crate::protocols::foreign_toplevel::{
     self, ForeignToplevelHandler, ForeignToplevelManagerState,
@@ -736,13 +737,28 @@ impl GammaControlHandler for State {
     }
 
     fn set_gamma(&mut self, output: &Output, ramp: Option<Vec<u16>>) -> Option<()> {
-        match self.backend.tty().set_gamma(output, ramp) {
+        let white_balance = crate::color::white_balance_from_gamma_ramp(ramp.as_deref());
+        let needs_redraw = if let Some(state) = self.niri.output_state.get_mut(output) {
+            let changed = state.color_state.gamma_white_balance != white_balance;
+            state.color_state.gamma_white_balance = white_balance;
+            changed && state.color_state.hdr_active
+        } else {
+            false
+        };
+
+        let res = match self.backend.tty().set_gamma(output, ramp) {
             Ok(()) => Some(()),
             Err(err) => {
                 warn!("error setting gamma for output {}: {err:?}", output.name());
                 None
             }
+        };
+
+        if needs_redraw {
+            self.niri.queue_redraw(output);
         }
+
+        res
     }
 }
 
@@ -853,3 +869,41 @@ impl OutputManagementHandler for State {
 }
 
 impl MutterX11InteropHandler for State {}
+
+impl ColorManagementHandler for State {
+    fn color_management_state(&mut self) -> &mut ColorManagementManagerState {
+        &mut self.niri.color_management_state
+    }
+
+    fn output_image_description(
+        &self,
+        output: &Output,
+    ) -> Option<Arc<crate::color::ImageDescription>> {
+        self.niri
+            .output_state
+            .get(output)
+            .map(|s| s.color_state.output_image_desc.clone())
+    }
+
+    fn preferred_image_description_for_surface(
+        &self,
+        surface: &WlSurface,
+    ) -> Arc<crate::color::ImageDescription> {
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let output = self
+            .niri
+            .output_for_root(&root)
+            .or_else(|| self.niri.layout.active_output());
+        if let Some(output) = output {
+            if let Some(state) = self.niri.output_state.get(output) {
+                return state.color_state.preferred_image_desc.clone();
+            }
+        }
+        Arc::new(crate::color::ImageDescription::sdr_default(
+            crate::color::TransferFunction::Gamma22,
+        ))
+    }
+}

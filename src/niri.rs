@@ -157,6 +157,7 @@ use crate::input::{
     TabletData,
 };
 use crate::ipc::server::IpcServer;
+use crate::color::{OutputColorState, SdrEotf};
 use crate::layer::mapped::LayerSurfaceRenderElement;
 use crate::layer::MappedLayer;
 use crate::layout::tile::TileRenderElement;
@@ -165,6 +166,8 @@ use crate::layout::{
     HitType, Layout, LayoutElement as _, LayoutElementRenderElement, MonitorRenderElement,
 };
 use crate::niri_render_elements;
+use crate::protocols::color_management::ColorManagementManagerState;
+use crate::protocols::color_representation::ColorRepresentationManagerState;
 use crate::protocols::ext_workspace::{self, ExtWorkspaceManagerState};
 use crate::protocols::foreign_toplevel::{self, ForeignToplevelManagerState};
 use crate::protocols::gamma_control::GammaControlManagerState;
@@ -178,10 +181,13 @@ use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::surface::push_elements_from_surface_tree;
 use crate::render_helpers::texture::TextureBuffer;
+use crate::render_helpers::framebuffer_effect::{
+    begin_backdrop_halos, without_backdrop_halo, BackdropHaloElement,
+};
 use crate::render_helpers::xray::{Xray, XrayPos};
 use crate::render_helpers::{
-    encompassing_geo, render_to_encompassing_texture, render_to_shm, render_to_texture,
-    render_to_vec, shaders, CaptureBuffer, RenderCtx, RenderTarget,
+    encompassing_geo, render_to_encompassing_texture, render_to_shm, render_to_texture_tonemapped,
+    render_to_vec_tonemapped, shaders, CaptureBuffer, RenderCtx, RenderTarget,
 };
 #[cfg(feature = "xdp-gnome-screencast")]
 use crate::screencasting::Screencasting;
@@ -357,6 +363,8 @@ pub struct Niri {
     pub tearing_control_state: TearingControlState,
     pub security_context_state: SecurityContextState,
     pub gamma_control_manager_state: GammaControlManagerState,
+    pub color_management_state: ColorManagementManagerState,
+    pub color_representation_state: ColorRepresentationManagerState,
     pub activation_state: XdgActivationState,
     pub mutter_x11_interop_state: MutterX11InteropManagerState,
     pub fifo_manager_state: FifoManagerState,
@@ -533,6 +541,10 @@ pub struct OutputState {
     pub frame_clock: FrameClock,
     pub redraw_state: RedrawState,
     pub on_demand_vrr_enabled: bool,
+    pub color_state: OutputColorState,
+    pub hdr_exit_timer: Option<RegistrationToken>,
+    pub hdr_override: Option<bool>,
+    pub finalize_frame_index: u32,
     // After the last redraw, some ongoing animations still remain.
     pub unfinished_animations_remain: bool,
     /// Last sequence received in a vblank event.
@@ -2113,6 +2125,11 @@ impl State {
 
         self.backend.on_output_config_changed(&mut self.niri);
 
+        let outputs: Vec<Output> = self.niri.global_space.outputs().cloned().collect();
+        for output in outputs {
+            self.niri.refresh_output_hdr(&mut self.backend, &output);
+        }
+
         self.niri.reposition_outputs(None);
 
         if let Some(touch) = self.niri.seat.get_touch() {
@@ -2167,6 +2184,7 @@ impl State {
     }
 
     pub fn apply_transient_output_config(&mut self, name: &str, action: niri_ipc::OutputAction) {
+        let clear_hdr_override = matches!(action, niri_ipc::OutputAction::Hdr { .. });
         self.modify_output_config(name, move |config| match action {
             niri_ipc::OutputAction::Off => config.off = true,
             niri_ipc::OutputAction::On => config.off = false,
@@ -2238,7 +2256,38 @@ impl State {
                 }
             }
             niri_ipc::OutputAction::MaxBpc { max_bpc } => config.max_bpc = Some(MaxBpc(max_bpc)),
+            niri_ipc::OutputAction::Hdr { mode } => {
+                config.hdr = niri_config::output::HdrModeConfig(mode);
+            }
+            niri_ipc::OutputAction::SdrMaxLuminance { nits } => {
+                let clamped = (nits as f64).clamp(10.0, 1000.0);
+                config.sdr_max_luminance = Some(FloatOrInt(clamped));
+            }
+            niri_ipc::OutputAction::MaxLuminance { nits } => {
+                let clamped = (nits as f64).clamp(1.0, 10000.0);
+                config.max_luminance = Some(FloatOrInt(clamped));
+            }
         });
+
+        if clear_hdr_override {
+            let matching_outputs: Vec<Output> = self
+                .niri
+                .global_space
+                .outputs()
+                .filter(|o| {
+                    o.name() == name
+                        || o.user_data()
+                            .get::<OutputName>()
+                            .is_some_and(|on| on.matches(name))
+                })
+                .cloned()
+                .collect();
+            for output in matching_outputs {
+                if let Some(state) = self.niri.output_state.get_mut(&output) {
+                    state.hdr_override = None;
+                }
+            }
+        }
 
         self.reload_output_config();
     }
@@ -2753,6 +2802,9 @@ impl Niri {
             GammaControlManagerState::new::<State, _>(&display_handle, move |client| {
                 is_tty && !client.get_data::<ClientState>().unwrap().restricted
             });
+        let color_management_state = ColorManagementManagerState::new::<State>(&display_handle);
+        let color_representation_state =
+            ColorRepresentationManagerState::new::<State>(&display_handle);
         let activation_state = XdgActivationState::new::<State>(&display_handle);
         event_loop
             .insert_source(
@@ -2998,6 +3050,8 @@ impl Niri {
             tearing_control_state,
             security_context_state,
             gamma_control_manager_state,
+            color_management_state,
+            color_representation_state,
             activation_state,
             mutter_x11_interop_state,
             fifo_manager_state,
@@ -3322,6 +3376,10 @@ impl Niri {
             global,
             redraw_state: RedrawState::Idle,
             on_demand_vrr_enabled: false,
+            color_state: OutputColorState::new_sdr(SdrEotf::default(), 8),
+            hdr_exit_timer: None,
+            hdr_override: None,
+            finalize_frame_index: 0,
             unfinished_animations_remain: false,
             frame_clock: FrameClock::new(refresh_interval, vrr),
             last_drm_sequence: None,
@@ -3365,8 +3423,12 @@ impl Niri {
         self.global_space.unmap_output(output);
         self.reposition_outputs(None);
         self.gamma_control_manager_state.output_removed(output);
+        self.color_management_state.output_removed(output);
 
         let state = self.output_state.remove(output).unwrap();
+        if let Some(token) = state.hdr_exit_timer {
+            self.event_loop.remove(token);
+        }
 
         match state.redraw_state {
             RedrawState::Idle => (),
@@ -4919,6 +4981,32 @@ impl Niri {
             push
         };
 
+        // Non-xray blur behind windows and layer surfaces above them takes its halo (the pixels
+        // just outside the blurred area) from the backdrop only. Otherwise neighboring windows
+        // and focus rings bleed into the blurred edges and make them ripple on focus changes.
+        // Collect those elements here and place their backdrop captures right below the windows.
+        let target = ctx.target;
+        let collect_halos = Cell::new(true);
+        let halos = RefCell::new(Vec::new());
+        begin_backdrop_halos();
+        let push: &mut dyn FnMut(OutputRenderElements<R>) = &mut |elem| {
+            if collect_halos.get() {
+                if let Some(halo) = BackdropHaloElement::for_element(&elem, target, output_scale) {
+                    halos.borrow_mut().push(halo);
+                }
+            }
+            push(elem);
+        };
+        macro_rules! push_backdrop_halos {
+            () => {{
+                collect_halos.set(false);
+                let halos = std::mem::take(&mut *halos.borrow_mut());
+                for halo in halos {
+                    push(halo.into());
+                }
+            }};
+        }
+
         // The pointer goes on the top.
         if include_pointer && self.pointer_visibility.is_visible() {
             self.render_pointer(ctx.renderer, output, &mut |elem| push(elem.into()));
@@ -5124,12 +5212,16 @@ impl Niri {
         // When rendering above the top layer, we put the regular monitor elements first.
         // Otherwise, we will render all layer-shell pop-ups and the top layer on top.
         if mon.render_above_top_layer() {
-            self.layout
-                .render_interactive_move_for_output(ctx.r(), output, &mut |elem| push(elem.into()));
+            without_backdrop_halo(|| {
+                self.layout.render_interactive_move_for_output(ctx.r(), output, &mut |elem| {
+                    push(elem.into())
+                })
+            });
 
             mon.render_insert_hint_between_workspaces(ctx.renderer, &mut |elem| push(elem.into()));
 
             mon.render_workspaces(ctx.r(), focus_ring, &mut |elem| push(elem.into()));
+            push_backdrop_halos!();
 
             // Draw only the background layer, matching fill_xray_elements(). The idea is that with
             // transparent fullscreen backdrop, the fullscreen window having or not having xray
@@ -5145,8 +5237,11 @@ impl Niri {
             push_popups_from_layer!(Layer::Top);
             push_normal_from_layer!(Layer::Top);
 
-            self.layout
-                .render_interactive_move_for_output(ctx.r(), output, &mut |elem| push(elem.into()));
+            without_backdrop_halo(|| {
+                self.layout.render_interactive_move_for_output(ctx.r(), output, &mut |elem| {
+                    push(elem.into())
+                })
+            });
 
             mon.render_insert_hint_between_workspaces(ctx.renderer, &mut |elem| push(elem.into()));
 
@@ -5169,6 +5264,7 @@ impl Niri {
             }
 
             mon.render_workspaces(ctx.r(), focus_ring, &mut |elem| push(elem.into()));
+            push_backdrop_halos!();
 
             for (ws, geo) in mon.workspaces_with_render_geo() {
                 // The render element namespace. This will be set to the workspace index for
@@ -5467,6 +5563,7 @@ impl Niri {
         }
 
         self.refresh_on_demand_vrr(backend, output);
+        self.refresh_output_hdr(backend, output);
 
         // Send the frame callbacks.
         //
@@ -5635,6 +5732,321 @@ impl Niri {
             });
 
         backend.set_output_on_demand_vrr(self, output, current);
+    }
+
+    pub fn toggle_output_hdr(&mut self, backend: &mut Backend, output: &Output) {
+        let Some(state) = self.output_state.get_mut(output) else {
+            return;
+        };
+        let next = !state.color_state.hdr_active;
+        state.hdr_override = Some(next);
+        if let Some(token) = state.hdr_exit_timer.take() {
+            self.event_loop.remove(token);
+        }
+        self.refresh_output_hdr(backend, output);
+    }
+
+    /// Returns `true` if any surface in `mapped`'s surface tree has a non-default
+    /// `wp-color-management-v1` or `wp-color-representation-v1` state.
+    pub fn mapped_has_color_managed_surfaces(mapped: &Mapped) -> bool {
+        let mut found = false;
+        mapped.window.with_surfaces(|_surface, states| {
+            if found {
+                return;
+            }
+            let cs = crate::protocols::color_representation::get_surface_color_state(states);
+            if cs.needs_color_pipeline() {
+                found = true;
+            }
+        });
+        found
+    }
+
+    /// Returns `true` if any visible window or layer surface on `output` has a non-default
+    /// `wp-color-management-v1` or `wp-color-representation-v1` state.
+    pub fn output_has_color_managed_surfaces(&self, output: &Output) -> bool {
+        let mut found = false;
+
+        if self.layout.any_rendered_tile(output, |tile| {
+            tile.resize_snapshot_is_color_managed() || Self::mapped_has_color_managed_surfaces(tile.window())
+        }) {
+            return true;
+        }
+
+        let layer_map = layer_map_for_output(output);
+        for layer in layer_map.layers() {
+            layer.with_surfaces(|_surface, states| {
+                if found {
+                    return;
+                }
+                let cs = crate::protocols::color_representation::get_surface_color_state(states);
+                if cs.needs_color_pipeline() {
+                    found = true;
+                }
+            });
+            if found {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Returns the SDR `OutputColorState` to use when capturing `output` (screenshots,
+    /// screencopy, screencasts, screen transitions) so captures run through the same linear FP16
+    /// pipeline as the live screen whenever HDR, `linear-compositing`, or color-managed surfaces
+    /// are active, or `None` when the output uses the non-linear SDR fast path.
+    pub fn capture_color_state_for_output(&self, output: &Output) -> Option<OutputColorState> {
+        let live = &self.output_state.get(output)?.color_state;
+        let use_linear = live.hdr_active
+            || live.linear_compositing
+            || live.adjusts_sdr_saturation()
+            || self.output_has_color_managed_surfaces(output);
+        if !use_linear {
+            return None;
+        }
+        let mut sdr = OutputColorState::new_sdr(live.sdr_eotf, 8);
+        sdr.sdr_saturation = live.sdr_saturation;
+        sdr.dithering = live.dithering;
+        sdr.linear_compositing = live.linear_compositing;
+        Some(sdr)
+    }
+
+    /// Same as [`Self::capture_color_state_for_output`] for single-window captures.
+    pub fn capture_color_state_for_window(
+        &self,
+        output: &Output,
+        mapped: &Mapped,
+    ) -> Option<OutputColorState> {
+        let live = self.output_state.get(output).map(|s| &s.color_state);
+        let use_linear = live.is_some_and(|c| c.hdr_active || c.linear_compositing || c.adjusts_sdr_saturation())
+            || Self::mapped_has_color_managed_surfaces(mapped);
+        if !use_linear {
+            return None;
+        }
+        let mut sdr = OutputColorState::new_sdr(
+            live.map(|c| c.sdr_eotf).unwrap_or_default(),
+            8,
+        );
+        if let Some(live) = live {
+            sdr.sdr_saturation = live.sdr_saturation;
+            sdr.dithering = live.dithering;
+            sdr.linear_compositing = live.linear_compositing;
+        }
+        Some(sdr)
+    }
+
+    /// Evaluates Auto-HDR, window rules, manual overrides, and dynamic HDR static metadata
+    /// passthrough for `output`, applying any transitions cleanly with anti-flap exit debounce.
+    pub fn refresh_output_hdr(&mut self, backend: &mut Backend, output: &Output) {
+        let _span = tracy_client::span!("Niri::refresh_output_hdr");
+
+        let Some(name) = output.user_data().get::<OutputName>() else {
+            return;
+        };
+        let (hdr_mode, auto_trigger) = self
+            .config
+            .borrow()
+            .outputs
+            .find(name)
+            .map(|o| (o.hdr.0, o.hdr_auto_trigger))
+            .unwrap_or_default();
+
+        let Some(output_state) = self.output_state.get(output) else {
+            return;
+        };
+        let hdr_override = output_state.hdr_override;
+        let currently_hdr = output_state.color_state.hdr_active;
+
+        let find_window_hdr_desc = |mapped: &crate::window::Mapped| -> Option<Arc<crate::color::ImageDescription>> {
+            let mut found: Option<Arc<crate::color::ImageDescription>> = None;
+            mapped.window.with_surfaces(|_surface, states| {
+                if found.is_some() {
+                    return;
+                }
+                let cs = crate::protocols::color_representation::get_surface_color_state(states);
+                if let Some(desc) = cs.image_description.filter(|d| d.is_hdr_content()) {
+                    found = Some(desc);
+                }
+            });
+            found
+        };
+
+        let mon = self.layout.monitor_for_output(output);
+        let fullscreen_window = mon.and_then(|m| m.fullscreen_window_above_top_layer());
+        let fullscreen_hdr_desc = fullscreen_window.and_then(find_window_hdr_desc);
+
+        let mut want_hdr = false;
+        let mut passthrough_desc: Option<Arc<crate::color::ImageDescription>> = None;
+
+        if let Some(forced) = hdr_override {
+            want_hdr = forced;
+            if forced {
+                passthrough_desc = fullscreen_hdr_desc.clone();
+            }
+        } else {
+            match hdr_mode {
+                niri_ipc::HdrMode::Off => {
+                    want_hdr = false;
+                }
+                niri_ipc::HdrMode::On => {
+                    want_hdr = true;
+                    passthrough_desc = fullscreen_hdr_desc.clone();
+                }
+                niri_ipc::HdrMode::Auto => {
+                    // 1. Check fullscreen window (supports both explicit `hdr` window-rules
+                    //    for game HDR toggle unlocking and protocol-signaled HDR content like mpv).
+                    if let Some(mapped) = fullscreen_window {
+                        match mapped.rules().hdr {
+                            Some(niri_config::window_rule::HdrRule::Off) => {}
+                            Some(
+                                niri_config::window_rule::HdrRule::FullscreenOnly
+                                | niri_config::window_rule::HdrRule::On,
+                            ) => {
+                                want_hdr = true;
+                                passthrough_desc = fullscreen_hdr_desc.clone();
+                            }
+                            None | Some(niri_config::window_rule::HdrRule::Auto) => {
+                                if let Some(desc) = fullscreen_hdr_desc.clone() {
+                                    want_hdr = true;
+                                    passthrough_desc = Some(desc);
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Check non-fullscreen windows with `hdr true` / `hdr "on"` rule,
+                    //    or any visible HDR surface when `hdr-auto-trigger "any"`.
+                    if !want_hdr {
+                        for mapped in self.layout.windows_for_output(output) {
+                            let rule = mapped.rules().hdr;
+                            if rule == Some(niri_config::window_rule::HdrRule::Off) {
+                                continue;
+                            }
+                            let mut visible = false;
+                            let mut hdr_desc = None;
+                            mapped.window.with_surfaces(|surface, states| {
+                                if surface_primary_scanout_output(surface, states).as_ref()
+                                    == Some(output)
+                                {
+                                    visible = true;
+                                    if hdr_desc.is_none() {
+                                        let cs = crate::protocols::color_representation::get_surface_color_state(states);
+                                        if let Some(d) = cs.image_description.filter(|d| d.is_hdr_content()) {
+                                            hdr_desc = Some(d);
+                                        }
+                                    }
+                                }
+                            });
+                            if !visible {
+                                continue;
+                            }
+                            if rule == Some(niri_config::window_rule::HdrRule::On) {
+                                want_hdr = true;
+                                passthrough_desc = hdr_desc;
+                                break;
+                            }
+                            if auto_trigger == niri_ipc::HdrAutoTrigger::Any {
+                                if let Some(d) = hdr_desc {
+                                    want_hdr = true;
+                                    passthrough_desc = Some(d);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Anti-flap debounce:
+        // - Entering HDR is always immediate.
+        // - Leaving HDR when no fullscreen window remains (exited fullscreen, closed player,
+        //   switched workspace, or explicit mode=off/override=false) is also immediate.
+        // - Leaving HDR while a fullscreen window is still active on this output (e.g. mpv
+        //   switching tracks in a playlist or a game recreating its swapchain) waits 250 ms
+        //   before dropping back to SDR to avoid display blanking / mode flapping.
+        if want_hdr {
+            if let Some(token) = self.output_state.get_mut(output).and_then(|s| s.hdr_exit_timer.take()) {
+                self.event_loop.remove(token);
+            }
+        } else if currently_hdr
+            && hdr_mode == niri_ipc::HdrMode::Auto
+            && hdr_override.is_none()
+            && fullscreen_window.is_some()
+        {
+            let state = self.output_state.get_mut(output).unwrap();
+            if state.hdr_exit_timer.is_none() {
+                let output_clone = output.clone();
+                let token = self
+                    .event_loop
+                    .insert_source(
+                        Timer::from_duration(Duration::from_millis(250)),
+                        move |_, _, state| {
+                            if let Some(os) = state.niri.output_state.get_mut(&output_clone) {
+                                os.hdr_exit_timer = None;
+                            }
+                            state.niri.apply_hdr_after_debounce(&mut state.backend, &output_clone);
+                            TimeoutAction::Drop
+                        },
+                    )
+                    .unwrap();
+                state.hdr_exit_timer = Some(token);
+            }
+            return;
+        } else if let Some(token) = self
+            .output_state
+            .get_mut(output)
+            .and_then(|s| s.hdr_exit_timer.take())
+        {
+            self.event_loop.remove(token);
+        }
+
+        let passthrough_meta = passthrough_desc.and_then(|desc| {
+            self.output_state
+                .get(output)
+                .and_then(|s| s.color_state.metadata_from_surface(&desc))
+        });
+
+        backend.apply_output_hdr(self, output, want_hdr, passthrough_meta);
+    }
+
+    fn apply_hdr_after_debounce(&mut self, backend: &mut Backend, output: &Output) {
+        if !self.output_exists(output) {
+            return;
+        }
+        // Re-check whether HDR is still unneeded after the debounce period; if still false,
+        // force the transition to SDR now.
+        let mon = self.layout.monitor_for_output(output);
+        let fullscreen_still_hdr = mon
+            .and_then(|m| m.fullscreen_window_above_top_layer())
+            .is_some_and(|mapped| {
+                if matches!(
+                    mapped.rules().hdr,
+                    Some(
+                        niri_config::window_rule::HdrRule::FullscreenOnly
+                            | niri_config::window_rule::HdrRule::On
+                    )
+                ) {
+                    return true;
+                }
+                let mut hdr = false;
+                mapped.window.with_surfaces(|_surface, states| {
+                    if !hdr {
+                        let cs = crate::protocols::color_representation::get_surface_color_state(states);
+                        if cs.is_hdr() {
+                            hdr = true;
+                        }
+                    }
+                });
+                hdr
+            });
+
+        if fullscreen_still_hdr {
+            self.refresh_output_hdr(backend, output);
+        } else {
+            backend.apply_output_hdr(self, output, false, None);
+        }
     }
 
     pub fn output_allows_tearing(&self, output: &Output) -> bool {
@@ -6308,22 +6720,32 @@ impl Niri {
 
         let mut screencopy_state = mem::take(&mut self.screencopy_state);
 
+        let capture_color = self.capture_color_state_for_output(output);
         screencopy_state.with_queues_mut(|queue| {
             let (damage_tracker, screencopy) = queue.split();
             if let Some(screencopy) = screencopy {
                 if screencopy.output() == output {
-                    let ctx = RenderCtx {
-                        renderer,
-                        target: RenderTarget::ScreenCapture,
-                        xray: None,
-                    };
                     let offset = screencopy.region_loc().upscale(-1);
                     let mut elements = Vec::new();
-                    self.render(ctx, output, screencopy.overlay_cursor(), &mut |elem| {
-                        let elem =
-                            RelocateRenderElement::from_element(elem, offset, Relocate::Relative);
-                        elements.push(elem);
-                    });
+                    crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
+                        renderer,
+                        capture_color.as_ref(),
+                        |renderer| {
+                            let ctx = RenderCtx {
+                                renderer,
+                                target: RenderTarget::ScreenCapture,
+                                xray: None,
+                            };
+                            self.render(ctx, output, screencopy.overlay_cursor(), &mut |elem| {
+                                let elem = RelocateRenderElement::from_element(
+                                    elem,
+                                    offset,
+                                    Relocate::Relative,
+                                );
+                                elements.push(elem);
+                            });
+                        },
+                    );
 
                     let (damages, states) = Self::damage_screencopy_internal(
                         output,
@@ -6345,10 +6767,13 @@ impl Niri {
 
                         screencopy.damage(damages);
 
-                        let render_result =
-                            screencopy
-                                .buffer()
-                                .render(renderer, damage_tracker, &elements, states);
+                        let render_result = screencopy.buffer().render_tonemapped(
+                            renderer,
+                            damage_tracker,
+                            &elements,
+                            states,
+                            capture_color.as_ref(),
+                        );
                         match render_result {
                             Ok(sync) => {
                                 queue.pop().submit_after_sync(false, sync, &self.event_loop);
@@ -6387,17 +6812,25 @@ impl Niri {
 
         self.update_render_elements(Some(output));
 
-        let ctx = RenderCtx {
-            renderer,
-            target: RenderTarget::ScreenCapture,
-            xray: None,
-        };
+        let capture_color = self.capture_color_state_for_output(output);
         let offset = screencopy.region_loc().upscale(-1);
         let mut elements = Vec::new();
-        self.render(ctx, output, screencopy.overlay_cursor(), &mut |elem| {
-            let elem = RelocateRenderElement::from_element(elem, offset, Relocate::Relative);
-            elements.push(elem);
-        });
+        crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
+            renderer,
+            capture_color.as_ref(),
+            |renderer| {
+                let ctx = RenderCtx {
+                    renderer,
+                    target: RenderTarget::ScreenCapture,
+                    xray: None,
+                };
+                self.render(ctx, output, screencopy.overlay_cursor(), &mut |elem| {
+                    let elem =
+                        RelocateRenderElement::from_element(elem, offset, Relocate::Relative);
+                    elements.push(elem);
+                });
+            },
+        );
 
         let Some(damage_tracker) = self.screencopy_state.damage_tracker(manager) else {
             error!("screencopy queue must not be deleted as long as frames exist");
@@ -6406,9 +6839,13 @@ impl Niri {
 
         let (_damages, states) =
             Self::damage_screencopy_internal(output, &elements, damage_tracker, &screencopy);
-        let res = screencopy
-            .buffer()
-            .render(renderer, damage_tracker, &elements, states);
+        let res = screencopy.buffer().render_tonemapped(
+            renderer,
+            damage_tracker,
+            &elements,
+            states,
+            capture_color.as_ref(),
+        );
         let res = res.map(|sync| screencopy.submit_after_sync(false, sync, &self.event_loop));
 
         if res.is_err() {
@@ -6432,6 +6869,7 @@ impl Niri {
         elements: &[impl RenderElement<GlesRenderer>],
         states: RenderElementStates,
         target_presentation_time: Duration,
+        capture_color: Option<&OutputColorState>,
     ) -> bool {
         let frame = s.pending_frame.take().unwrap();
         let buffer = frame.buffer();
@@ -6441,7 +6879,13 @@ impl Niri {
             return false;
         };
 
-        let res = capture_buffer.render(renderer, &mut s.damage_tracker, elements, states);
+        let res = capture_buffer.render_tonemapped(
+            renderer,
+            &mut s.damage_tracker,
+            elements,
+            states,
+            capture_color,
+        );
         match res {
             Ok(sync) => {
                 image_copy_capture_impl::frame_success_after_sync(
@@ -6501,18 +6945,25 @@ impl Niri {
             reset_damage_tracker_if_changed(&mut s.damage_tracker, size, scale, transform);
 
             let draw_cursor = s.session.draw_cursor();
+            let capture_color = self.capture_color_state_for_output(output);
             let cached = &mut cached_elements[usize::from(draw_cursor)];
             let elements = cached.get_or_insert_with(|| {
-                let ctx = RenderCtx {
-                    renderer: &mut *renderer,
-                    target: RenderTarget::ScreenCapture,
-                    xray: None,
-                };
-                let mut elements = Vec::new();
-                self.render(ctx, output, draw_cursor, &mut |elem| {
-                    elements.push(elem);
-                });
-                elements
+                crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
+                    &mut *renderer,
+                    capture_color.as_ref(),
+                    |renderer| {
+                        let ctx = RenderCtx {
+                            renderer,
+                            target: RenderTarget::ScreenCapture,
+                            xray: None,
+                        };
+                        let mut elements = Vec::new();
+                        self.render(ctx, output, draw_cursor, &mut |elem| {
+                            elements.push(elem);
+                        });
+                        elements
+                    },
+                )
             });
 
             let (damage, states) = s.damage_tracker.damage_output(1, elements).unwrap();
@@ -6541,6 +6992,7 @@ impl Niri {
                 elements,
                 states,
                 target_presentation_time,
+                capture_color.as_ref(),
             ) {
                 // Report full damage next time.
                 s.damage_tracker = OutputDamageTracker::new(size, scale, transform);
@@ -6602,15 +7054,22 @@ impl Niri {
                 }
             }
 
-            let ctx = RenderCtx {
+            let capture_color = self.capture_color_state_for_window(output, mapped);
+            crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
                 renderer,
-                // Consistent with outputs and wlr-screencopy.
-                target: RenderTarget::ScreenCapture,
-                xray: None,
-            };
-            mapped.render_for_screen_cast(ctx, scale, &mut |elem| {
-                elements.push(WindowCaptureRenderElement::Window(elem));
-            });
+                capture_color.as_ref(),
+                |renderer| {
+                    let ctx = RenderCtx {
+                        renderer,
+                        // Consistent with outputs and wlr-screencopy.
+                        target: RenderTarget::ScreenCapture,
+                        xray: None,
+                    };
+                    mapped.render_for_screen_cast(ctx, scale, &mut |elem| {
+                        elements.push(WindowCaptureRenderElement::Window(elem));
+                    });
+                },
+            );
 
             let (damage, states) = s.damage_tracker.damage_output(1, &elements).unwrap();
             let Some(damage) = damage else {
@@ -6637,6 +7096,7 @@ impl Niri {
                 &elements,
                 states,
                 target_presentation_time,
+                capture_color.as_ref(),
             ) {
                 // Report full damage next time.
                 s.damage_tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
@@ -6978,22 +7438,31 @@ impl Niri {
                 RenderTarget::Screencast,
                 RenderTarget::ScreenCapture,
             ];
+            let capture_color = self.capture_color_state_for_output(&output);
             let screenshot = targets.map(|target| {
-                let ctx = RenderCtx {
-                    renderer,
-                    target,
-                    xray: None,
-                };
-                let elements = self.render_to_vec(ctx, &output, false);
+                let elements =
+                    crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
+                        renderer,
+                        capture_color.as_ref(),
+                        |renderer| {
+                            let ctx = RenderCtx {
+                                renderer,
+                                target,
+                                xray: None,
+                            };
+                            self.render_to_vec(ctx, &output, false)
+                        },
+                    );
                 let elements = elements.iter().rev();
 
-                let res = render_to_texture(
+                let res = render_to_texture_tonemapped(
                     renderer,
                     size,
                     scale,
                     Transform::Normal,
                     Fourcc::Abgr8888,
                     elements,
+                    capture_color.as_ref(),
                 );
                 if let Err(err) = &res {
                     warn!("error rendering output {}: {err:?}", output.name());
@@ -7061,20 +7530,29 @@ impl Niri {
         let size = transform.transform_size(size);
 
         let scale = Scale::from(output.current_scale().fractional_scale());
-        let ctx = RenderCtx {
-            renderer,
-            target: RenderTarget::ScreenCapture,
-            xray: None,
-        };
-        let elements = self.render_to_vec(ctx, output, include_pointer);
+        let capture_color = self.capture_color_state_for_output(output);
+        let elements =
+            crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
+                renderer,
+                capture_color.as_ref(),
+                |renderer| {
+                    let ctx = RenderCtx {
+                        renderer,
+                        target: RenderTarget::ScreenCapture,
+                        xray: None,
+                    };
+                    self.render_to_vec(ctx, output, include_pointer)
+                },
+            );
         let elements = elements.iter().rev();
-        let pixels = render_to_vec(
+        let pixels = render_to_vec_tonemapped(
             renderer,
             size,
             scale,
             Transform::Normal,
             Fourcc::Abgr8888,
             elements,
+            capture_color.as_ref(),
         )?;
 
         self.save_screenshot(size, pixels, write_to_disk, path)
@@ -7122,18 +7600,25 @@ impl Niri {
         }
         let pointer_count = elements.len();
 
-        let ctx = RenderCtx {
+        let capture_color = self.capture_color_state_for_window(output, mapped);
+        crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
             renderer,
-            target,
-            xray: None,
-        };
-        mapped.render(
-            ctx,
-            mapped.window.geometry().loc.to_f64(),
-            scale,
-            alpha,
-            XrayPos::default(),
-            &mut |elem| elements.push(elem.into()),
+            capture_color.as_ref(),
+            |renderer| {
+                let ctx = RenderCtx {
+                    renderer,
+                    target,
+                    xray: None,
+                };
+                mapped.render(
+                    ctx,
+                    mapped.window.geometry().loc.to_f64(),
+                    scale,
+                    alpha,
+                    XrayPos::default(),
+                    &mut |elem| elements.push(elem.into()),
+                );
+            },
         );
 
         // The pointer is not included in encompassing_geo because we don't want it to expand the
@@ -7142,13 +7627,14 @@ impl Niri {
         let elements = elements.iter().rev().map(|elem| {
             RelocateRenderElement::from_element(elem, geo.loc.upscale(-1), Relocate::Relative)
         });
-        let pixels = render_to_vec(
+        let pixels = render_to_vec_tonemapped(
             renderer,
             geo.size,
             scale,
             Transform::Normal,
             Fourcc::Abgr8888,
             elements,
+            capture_color.as_ref(),
         )?;
 
         self.save_screenshot(geo.size, pixels, write_to_disk, path)
@@ -7300,20 +7786,29 @@ impl Niri {
             let size = transform.transform_size(size);
 
             let scale = output.current_scale().fractional_scale();
-            let ctx = RenderCtx {
-                renderer,
-                target: RenderTarget::ScreenCapture,
-                xray: None,
-            };
-            let elements = self.render_to_vec(ctx, output, include_pointer);
+            let capture_color = self.capture_color_state_for_output(output);
+            let elements =
+                crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
+                    renderer,
+                    capture_color.as_ref(),
+                    |renderer| {
+                        let ctx = RenderCtx {
+                            renderer,
+                            target: RenderTarget::ScreenCapture,
+                            xray: None,
+                        };
+                        self.render_to_vec(ctx, output, include_pointer)
+                    },
+                );
 
-            let (texture, _sync) = render_to_texture(
+            let (texture, _sync) = render_to_texture_tonemapped(
                 renderer,
                 size,
                 Scale::from(scale),
                 Transform::Normal,
                 Fourcc::Abgr8888,
                 elements.iter().rev(),
+                capture_color.as_ref(),
             )
             .context("error rendering")?;
 
@@ -7862,22 +8357,31 @@ impl Niri {
                     RenderTarget::Screencast,
                     RenderTarget::ScreenCapture,
                 ];
+                let capture_color = self.capture_color_state_for_output(&output);
                 let textures = targets.map(|target| {
-                    let ctx = RenderCtx {
-                        renderer,
-                        target,
-                        xray: None,
-                    };
-                    let elements = self.render_to_vec(ctx, &output, false);
+                    let elements =
+                        crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
+                            renderer,
+                            capture_color.as_ref(),
+                            |renderer| {
+                                let ctx = RenderCtx {
+                                    renderer,
+                                    target,
+                                    xray: None,
+                                };
+                                self.render_to_vec(ctx, &output, false)
+                            },
+                        );
                     let elements = elements.iter().rev();
 
-                    let res = render_to_texture(
+                    let res = render_to_texture_tonemapped(
                         renderer,
                         size,
                         scale,
                         transform,
                         Fourcc::Abgr8888,
                         elements,
+                        capture_color.as_ref(),
                     );
 
                     if let Err(err) = &res {
@@ -8143,6 +8647,7 @@ niri_render_elements! {
         WindowMruUi = WindowMruUiRenderElement<R>,
         ExitConfirmDialog = ExitConfirmDialogRenderElement,
         Texture = PrimaryGpuTextureRenderElement,
+        BackdropHalo = BackdropHaloElement,
         // Used for the CPU-rendered panels.
         RelocatedMemoryBuffer = RelocateRenderElement<MemoryRenderBufferRenderElement<R>>,
     }

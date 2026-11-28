@@ -209,6 +209,8 @@ pub enum Action {
     PowerOffMonitors {},
     /// Power on all monitors via DPMS.
     PowerOnMonitors {},
+    /// Toggle HDR on the focused output (cycles HDR on/off override).
+    ToggleOutputHdr {},
     /// Spawn a command.
     Spawn {
         /// Command to spawn.
@@ -1372,6 +1374,102 @@ pub enum OutputAction {
         #[cfg_attr(feature = "clap", arg())]
         max_bpc: MaxBpc,
     },
+    /// Set the HDR mode (`off`, `auto`, or `on`).
+    Hdr {
+        /// HDR mode to set.
+        #[cfg_attr(feature = "clap", arg())]
+        mode: HdrMode,
+    },
+    /// Set target SDR paper white luminance in HDR mode (cd/m²).
+    SdrMaxLuminance {
+        /// Target SDR white level in cd/m² (e.g. 100 for OLED comfort, 203 BT.2408 standard).
+        #[cfg_attr(feature = "clap", arg())]
+        nits: f32,
+    },
+    /// Set display peak luminance override (cd/m²).
+    MaxLuminance {
+        /// Peak luminance in cd/m² (e.g. 1000).
+        #[cfg_attr(feature = "clap", arg())]
+        nits: f32,
+    },
+}
+
+/// Output HDR operating mode.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum HdrMode {
+    /// Never enable HDR on this output.
+    #[default]
+    Off,
+    /// Automatically switch to HDR when HDR content or an HDR window rule is active.
+    Auto,
+    /// Always keep HDR enabled on this output (when supported by hardware).
+    On,
+}
+
+impl std::str::FromStr for HdrMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "off" | "false" => Ok(Self::Off),
+            "auto" => Ok(Self::Auto),
+            "on" | "true" => Ok(Self::On),
+            _ => Err("expected `off`, `auto`, or `on`"),
+        }
+    }
+}
+
+/// When `hdr "auto"` triggers HDR mode.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum HdrAutoTrigger {
+    /// Switch to HDR only when an HDR surface is fullscreen (recommended for desktop + mpv/games).
+    #[default]
+    Fullscreen,
+    /// Switch to HDR whenever any visible surface on the output requests HDR.
+    Any,
+}
+
+impl std::str::FromStr for HdrAutoTrigger {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "fullscreen" => Ok(Self::Fullscreen),
+            "any" => Ok(Self::Any),
+            _ => Err("expected `fullscreen` or `any`"),
+        }
+    }
+}
+
+/// Transfer function used when decoding untagged SDR content.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum SdrEotf {
+    /// Pure power 2.2 curve (recommended for OLED — avoids washed-out darks).
+    #[default]
+    Gamma22,
+    /// IEC 61966-2-1 two-piece sRGB curve.
+    Srgb,
+}
+
+impl std::str::FromStr for SdrEotf {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "gamma22" | "gamma-2.2" => Ok(Self::Gamma22),
+            "srgb" => Ok(Self::Srgb),
+            _ => Err("expected `gamma22` or `srgb`"),
+        }
+    }
 }
 
 /// Output mode to set.
@@ -1506,6 +1604,21 @@ pub struct Output {
     pub logical: Option<LogicalOutput>,
     /// Maximum bits per channel (bit depth), if known.
     pub max_bpc: Option<u8>,
+    /// Whether the output supports HDR10 (BT.2020 + ST 2084 PQ).
+    #[serde(default)]
+    pub hdr_supported: bool,
+    /// Whether HDR output is currently active on the wire.
+    #[serde(default)]
+    pub hdr_enabled: bool,
+    /// Configured HDR mode (`off`, `auto`, or `on`).
+    #[serde(default)]
+    pub hdr_mode: HdrMode,
+    /// Effective display peak luminance in cd/m² (from config override or EDID).
+    #[serde(default)]
+    pub max_luminance: Option<f32>,
+    /// Effective SDR paper white luminance in cd/m² when HDR is active.
+    #[serde(default)]
+    pub sdr_max_luminance: Option<f32>,
 }
 
 /// Output mode.

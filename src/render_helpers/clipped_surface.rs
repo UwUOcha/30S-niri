@@ -10,10 +10,12 @@ use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions}
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
+use super::color_pipeline::surface_color_uniforms;
 use super::damage::ExtraDamage;
 use super::renderer::{AsGlesFrame as _, NiriRenderer};
 use super::shaders::{mat3_uniform, Shaders};
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
+use crate::color::{OutputColorState, SurfaceColorState, SurfaceShaderColorParams};
 
 #[derive(Debug)]
 pub struct ClippedSurfaceRenderElement<R: NiriRenderer> {
@@ -152,6 +154,27 @@ impl<R: NiriRenderer> ClippedSurfaceRenderElement<R> {
             ),
         ]
     }
+
+    fn override_program_for_frame(&self, frame: &mut GlesFrame<'_, '_>) {
+        if let Some(output_color) = frame
+            .color_context()
+            .and_then(|c| c.downcast_ref::<OutputColorState>())
+            .cloned()
+        {
+            if let Some(color_prog) = Shaders::get_from_frame(frame).color_clipped_surface.clone() {
+                let surface_color = self
+                    .inner
+                    .color_data()
+                    .and_then(|d| d.downcast_ref::<SurfaceColorState>());
+                let params = SurfaceShaderColorParams::compute(surface_color, &output_color);
+                let mut uniforms = self.compute_uniforms();
+                uniforms.extend(surface_color_uniforms(&params));
+                frame.override_default_tex_program(color_prog, uniforms);
+                return;
+            }
+        }
+        frame.override_default_tex_program(self.program.clone(), self.compute_uniforms());
+    }
 }
 
 impl<R: NiriRenderer> Element for ClippedSurfaceRenderElement<R> {
@@ -238,7 +261,7 @@ impl RenderElement<GlesRenderer> for ClippedSurfaceRenderElement<GlesRenderer> {
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), GlesError> {
-        frame.override_default_tex_program(self.program.clone(), self.compute_uniforms());
+        self.override_program_for_frame(frame);
         RenderElement::<GlesRenderer>::draw(
             &self.inner,
             frame,
@@ -271,9 +294,7 @@ impl<'render> RenderElement<TtyRenderer<'render>>
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), TtyRendererError<'render>> {
-        frame
-            .as_gles_frame()
-            .override_default_tex_program(self.program.clone(), self.compute_uniforms());
+        self.override_program_for_frame(frame.as_gles_frame());
         RenderElement::draw(&self.inner, frame, src, dst, damage, opaque_regions, cache)?;
         frame.as_gles_frame().clear_tex_program_override();
         Ok(())

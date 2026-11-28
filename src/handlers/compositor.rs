@@ -500,6 +500,7 @@ impl CompositorHandler for State {
         self.niri
             .root_surface
             .retain(|k, v| k != surface && v != surface);
+        self.niri.color_management_state.surface_destroyed(surface);
 
         // The object destruction order is not guaranteed to follow the logical role order. So for
         // example when a client disconnects unexpectedly, WlSurface::destroyed() may be called

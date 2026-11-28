@@ -4,17 +4,19 @@ use std::rc::Rc;
 
 use glam::{Mat3, Vec2};
 use niri_config::CornerRadius;
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::{Element, Id, RenderElement};
 use smithay::backend::renderer::gles::{
     GlesError, GlesFrame, GlesRenderer, GlesTexProgram, Uniform,
 };
 use smithay::backend::renderer::utils::{CommitCounter, OpaqueRegions};
-use smithay::backend::renderer::Color32F;
+use smithay::backend::renderer::{Color32F, Texture as _};
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
-use crate::render_helpers::background_effect::RenderParams;
+use crate::color::OutputColorState;
+use crate::render_helpers::background_effect::{PostprocessParams, RenderParams};
 use crate::render_helpers::effect_buffer::EffectBuffer;
 use crate::render_helpers::renderer::AsGlesFrame as _;
 use crate::render_helpers::shaders::{mat3_uniform, Shaders};
@@ -77,8 +79,7 @@ pub struct XrayElement {
     corner_radius: CornerRadius,
     scale: f32,
     blur: bool,
-    noise: f32,
-    saturation: f32,
+    postprocess: PostprocessParams,
     bg_color: Color32F,
     program: Option<GlesTexProgram>,
 }
@@ -99,8 +100,7 @@ impl Xray {
         params: RenderParams,
         xray_pos: XrayPos,
         blur: bool,
-        noise: f32,
-        saturation: f32,
+        postprocess: PostprocessParams,
         push: &mut dyn FnMut(XrayElement),
     ) {
         let program = Shaders::get(ctx.renderer).postprocess_and_clip.clone();
@@ -197,8 +197,7 @@ impl Xray {
                     corner_radius,
                     scale: params.scale as f32,
                     blur,
-                    noise,
-                    saturation,
+                    postprocess,
                     bg_color: *bg_color,
                     program: program.clone(),
                 };
@@ -247,8 +246,7 @@ impl Xray {
                 corner_radius: corner_radius.scaled_by(zoom as f32),
                 scale: params.scale as f32,
                 blur,
-                noise,
-                saturation,
+                postprocess,
                 bg_color: self.backdrop_color,
                 program: program.clone(),
             };
@@ -258,15 +256,33 @@ impl Xray {
 }
 
 impl XrayElement {
-    fn compute_uniforms(&self) -> [Uniform<'static>; 7] {
+    fn compute_uniforms(
+        &self,
+        output_color: Option<&OutputColorState>,
+        linear_input: bool,
+        linear_output: bool,
+    ) -> [Uniform<'static>; 13] {
+        let bg_color = match output_color {
+            Some(out) => out.srgb_color_to_linear_scene(self.bg_color),
+            None => self.bg_color,
+        };
         [
             Uniform::new("niri_scale", self.scale),
             Uniform::new("geo_size", <[f32; 2]>::from(self.clip_geo_size)),
             Uniform::new("corner_radius", <[f32; 4]>::from(self.corner_radius)),
             mat3_uniform("input_to_geo", self.input_to_clip_geo),
-            Uniform::new("noise", self.noise),
-            Uniform::new("saturation", self.saturation),
-            Uniform::new("bg_color", self.bg_color.components()),
+            Uniform::new("noise", self.postprocess.noise),
+            Uniform::new("saturation", self.postprocess.saturation),
+            Uniform::new("brightness", self.postprocess.brightness),
+            Uniform::new("contrast", self.postprocess.contrast),
+            Uniform::new("vibrancy", self.postprocess.vibrancy),
+            Uniform::new("vibrancy_darkness", self.postprocess.vibrancy_darkness),
+            Uniform::new("niri_linear_input", if linear_input { 1.0f32 } else { 0.0 }),
+            Uniform::new(
+                "niri_linear_output",
+                if linear_output { 1.0f32 } else { 0.0 },
+            ),
+            Uniform::new("bg_color", bg_color.components()),
         ]
     }
 }
@@ -338,7 +354,15 @@ impl RenderElement<GlesRenderer> for XrayElement {
             damage
         };
 
-        let uniforms = self.program.is_some().then(|| self.compute_uniforms());
+        let linear_input = texture.format() == Some(Fourcc::Abgr16161616f);
+        let linear_output = frame.is_color_pipeline_active();
+        let output_color = frame
+            .color_context()
+            .and_then(|c| c.downcast_ref::<OutputColorState>());
+        let uniforms = self
+            .program
+            .is_some()
+            .then(|| self.compute_uniforms(output_color, linear_input, linear_output));
         let uniforms = uniforms.as_ref().map_or(&[][..], |x| &x[..]);
 
         frame.render_texture_from_to(

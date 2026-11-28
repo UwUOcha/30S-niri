@@ -1696,6 +1696,25 @@ impl<W: LayoutElement> Layout<W> {
         moving_window.chain(mon_windows)
     }
 
+    /// Match the workspace culling of Monitor::render_workspaces. Moving columns
+    /// and floating tiles render even when their destination workspace is off-screen.
+    pub fn any_rendered_tile(&self, output: &Output, mut matches: impl FnMut(&Tile<W>) -> bool) -> bool {
+        if self.interactive_move.as_ref().and_then(|m| m.moving())
+            .is_some_and(|m| m.output == *output && matches(&m.tile)) {
+            return true;
+        }
+        let Some(mon) = self.monitor_for_output(output) else { return false };
+        let bounds = Rectangle::from_size(mon.view_size());
+        mon.workspaces_with_render_geo_cull(false).any(|(ws, geo)| {
+            let visible = geo.intersection(bounds).is_some();
+            ws.floating().tiles().any(|tile|
+                ((visible && ws.is_floating_visible()) || tile.is_moving_between_workspaces()) && matches(tile))
+            || ws.scrolling().columns().any(|col|
+                (visible || col.is_moving_between_workspaces()) && col.tiles_in_render_order()
+                    .any(|(tile, _, shown)| (shown || tile.alpha_animation.is_some()) && matches(tile)))
+        })
+    }
+
     pub fn windows_for_output_mut(&mut self, output: &Output) -> impl Iterator<Item = &mut W> + '_ {
         let MonitorSet::Normal { monitors, .. } = &mut self.monitor_set else {
             panic!()

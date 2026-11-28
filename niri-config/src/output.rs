@@ -5,7 +5,9 @@ use knuffel::decode::Context;
 use knuffel::errors::DecodeError;
 use knuffel::traits::ErrorSpan;
 use knuffel::Decode;
-use niri_ipc::{ConfiguredMode, HSyncPolarity, Transform, VSyncPolarity};
+use niri_ipc::{
+    ConfiguredMode, HSyncPolarity, HdrAutoTrigger, HdrMode, SdrEotf, Transform, VSyncPolarity,
+};
 
 use crate::gestures::HotCorners;
 use crate::{Color, FloatOrInt, LayoutPart};
@@ -67,6 +69,28 @@ pub struct Output {
     pub modeline: Option<Modeline>,
     #[knuffel(child)]
     pub variable_refresh_rate: Option<Vrr>,
+    #[knuffel(child, unwrap(argument), default)]
+    pub hdr: HdrModeConfig,
+    #[knuffel(child, unwrap(argument, str), default)]
+    pub hdr_auto_trigger: HdrAutoTrigger,
+    #[knuffel(child, unwrap(argument))]
+    pub max_luminance: Option<FloatOrInt<1, 10000>>,
+    #[knuffel(child, unwrap(argument))]
+    pub min_luminance: Option<FloatOrInt<0, 100>>,
+    #[knuffel(child, unwrap(argument))]
+    pub max_frame_average_luminance: Option<FloatOrInt<1, 10000>>,
+    #[knuffel(child, unwrap(argument))]
+    pub sdr_max_luminance: Option<FloatOrInt<10, 1000>>,
+    #[knuffel(child, unwrap(argument))]
+    pub sdr_min_luminance: Option<FloatOrInt<0, 50>>,
+    #[knuffel(child, unwrap(argument, str), default)]
+    pub sdr_eotf: SdrEotf,
+    #[knuffel(child, unwrap(argument))]
+    pub sdr_saturation: Option<FloatOrInt<0, 2>>,
+    #[knuffel(child, unwrap(argument))]
+    pub dithering: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
+    pub linear_compositing: Option<bool>,
     #[knuffel(child)]
     pub drm_lease: bool,
     #[knuffel(child)]
@@ -110,6 +134,17 @@ impl Default for Output {
             mode: None,
             modeline: None,
             variable_refresh_rate: None,
+            hdr: HdrModeConfig::default(),
+            hdr_auto_trigger: HdrAutoTrigger::default(),
+            max_luminance: None,
+            min_luminance: None,
+            max_frame_average_luminance: None,
+            sdr_max_luminance: None,
+            sdr_min_luminance: None,
+            sdr_eotf: SdrEotf::default(),
+            sdr_saturation: None,
+            dithering: None,
+            linear_compositing: None,
             background_color: None,
             backdrop_color: None,
             hot_corners: None,
@@ -136,6 +171,38 @@ pub struct Position {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MaxBpc(pub niri_ipc::MaxBpc);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HdrModeConfig(pub HdrMode);
+
+impl<S: ErrorSpan> knuffel::DecodeScalar<S> for HdrModeConfig {
+    fn type_check(
+        type_name: &Option<knuffel::span::Spanned<knuffel::ast::TypeName, S>>,
+        ctx: &mut Context<S>,
+    ) {
+        if let Some(type_name) = &type_name {
+            ctx.emit_error(DecodeError::unexpected(
+                type_name,
+                "type name",
+                "no type name expected for this node",
+            ));
+        }
+    }
+
+    fn raw_decode(
+        value: &knuffel::span::Spanned<knuffel::ast::Literal, S>,
+        _ctx: &mut Context<S>,
+    ) -> Result<Self, DecodeError<S>> {
+        const ERROR: &str = "expected `\"off\"`, `\"auto\"`, `\"on\"`, `true`, or `false`";
+        match &**value {
+            knuffel::ast::Literal::Bool(b) => Ok(Self(if *b { HdrMode::On } else { HdrMode::Off })),
+            knuffel::ast::Literal::String(s) => HdrMode::from_str(s)
+                .map(Self)
+                .map_err(|_| DecodeError::conversion(value, ERROR)),
+            _ => Err(DecodeError::conversion(value, ERROR)),
+        }
+    }
+}
 
 #[derive(knuffel::Decode, Debug, Clone, PartialEq, Default)]
 pub struct Vrr {

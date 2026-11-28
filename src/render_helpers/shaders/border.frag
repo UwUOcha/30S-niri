@@ -22,6 +22,8 @@ uniform mat3 input_to_geo;
 uniform vec2 geo_size;
 uniform vec4 outer_radius;
 uniform float border_width;
+uniform float niri_linear_output;
+uniform mat3 niri_srgb_to_target;
 
 vec4 premul_rect(vec4 color) {
     color.rgb *= color.a;
@@ -227,6 +229,16 @@ void main() {
     }
 
     color = color * niri_alpha;
+
+    if (niri_linear_output > 0.5 && color.a > 0.0) {
+        vec3 unpremul = clamp(color.rgb / color.a, 0.0, 1.0);
+        vec3 lin = vec3(
+            unpremul.r > 0.0 ? pow(unpremul.r, 2.2) : 0.0,
+            unpremul.g > 0.0 ? pow(unpremul.g, 2.2) : 0.0,
+            unpremul.b > 0.0 ? pow(unpremul.b, 2.2) : 0.0
+        );
+        color.rgb = max(niri_srgb_to_target * lin, vec3(0.0)) * color.a;
+    }
 
 #if defined(DEBUG_FLAGS)
     if (niri_tint == 1.0)

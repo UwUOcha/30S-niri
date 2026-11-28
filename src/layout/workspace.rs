@@ -30,6 +30,7 @@ use super::{
 use crate::animation::Clock;
 use crate::layout::RenderLayer;
 use crate::niri_render_elements;
+use crate::render_helpers::framebuffer_effect::without_backdrop_halo;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::shadow::ShadowRenderElement;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
@@ -1707,14 +1708,18 @@ impl<W: LayoutElement> Workspace<W> {
 
         let view_rect = Rectangle::from_size(self.view_size);
         let floating_focus_ring = focus_ring && self.floating_is_active();
-        self.floating.render(
-            ctx,
-            xray_pos,
-            view_rect,
-            floating_focus_ring,
-            layer,
-            &mut |elem| push(elem.into()),
-        );
+        // Floating windows are always above the tiled ones, so their blur halo keeps whatever
+        // is below them instead of only the wallpaper.
+        without_backdrop_halo(|| {
+            self.floating.render(
+                ctx,
+                xray_pos,
+                view_rect,
+                floating_focus_ring,
+                layer,
+                &mut |elem| push(elem.into()),
+            )
+        });
     }
 
     pub fn render_shadow<R: NiriRenderer>(

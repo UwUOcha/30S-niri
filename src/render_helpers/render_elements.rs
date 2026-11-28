@@ -100,6 +100,12 @@ macro_rules! niri_render_elements {
                 }
             }
 
+            fn framebuffer_effect_margin(&self, scale: smithay::utils::Scale<f64>) -> i32 {
+                match self {
+                    $($name::$variant(elem) => elem.framebuffer_effect_margin(scale)),+
+                }
+            }
+
             fn presentation_mode(&self) -> smithay::backend::renderer::PresentationMode {
                 match self {
                     $($name::$variant(elem) => elem.presentation_mode()),+
