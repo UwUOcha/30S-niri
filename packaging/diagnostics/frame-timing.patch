@@ -1,0 +1,381 @@
+diff --git a/niri-config/src/debug.rs b/niri-config/src/debug.rs
+index 17ffd162..c63cbf14 100644
+--- a/niri-config/src/debug.rs
++++ b/niri-config/src/debug.rs
+@@ -31,6 +31,8 @@ pub struct Debug {
+     pub keep_previous_frame_buffer: bool,
+     pub disable_keep_previous_frame_buffer: bool,
+     pub force_tearing: bool,
++    pub disable_blur_halo: bool,
++    pub log_frame_timing: bool,
+ }
+ 
+ #[derive(knuffel::Decode, Debug, Default, PartialEq)]
+@@ -89,6 +91,10 @@ pub struct DebugPart {
+     pub disable_keep_previous_frame_buffer: Option<Flag>,
+     #[knuffel(child)]
+     pub force_tearing: Option<Flag>,
++    #[knuffel(child)]
++    pub disable_blur_halo: Option<Flag>,
++    #[knuffel(child)]
++    pub log_frame_timing: Option<Flag>,
+ }
+ 
+ impl MergeWith<DebugPart> for Debug {
+@@ -119,6 +125,8 @@ impl MergeWith<DebugPart> for Debug {
+             keep_previous_frame_buffer,
+             disable_keep_previous_frame_buffer,
+             force_tearing,
++            disable_blur_halo,
++            log_frame_timing,
+         );
+ 
+         merge_clone_opt!((self, part), preview_render, render_drm_device);
+diff --git a/niri-config/src/lib.rs b/niri-config/src/lib.rs
+index 8d788ef8..5cc7a52e 100644
+--- a/niri-config/src/lib.rs
++++ b/niri-config/src/lib.rs
+@@ -2968,6 +2968,8 @@ mod tests {
+                 keep_previous_frame_buffer: false,
+                 disable_keep_previous_frame_buffer: false,
+                 force_tearing: false,
++                disable_blur_halo: false,
++                log_frame_timing: false,
+             },
+             workspaces: [
+                 Workspace {
+diff --git a/src/backend/tty.rs b/src/backend/tty.rs
+index 1ecdf6ae..269e1a50 100644
+--- a/src/backend/tty.rs
++++ b/src/backend/tty.rs
+@@ -87,7 +87,9 @@ use crate::render_helpers::color_pipeline::{
+ use crate::render_helpers::debug::draw_damage;
+ use crate::render_helpers::renderer::AsGlesRenderer;
+ use crate::render_helpers::{resources, shaders, RenderCtx, RenderTarget};
+-use crate::utils::{get_monotonic_time, is_laptop_panel, logical_output, PanelOrientation};
++use crate::utils::{
++    frame_timing, get_monotonic_time, is_laptop_panel, logical_output, PanelOrientation,
++};
+ 
+ // When copying from rendering Nvidia dGPU to target iGPU,
+ // it only understands X/Abgr and not X/Argb.
+@@ -1930,6 +1932,15 @@ impl Tty {
+ 
+                 feedback.presented::<_, smithay::utils::Monotonic>(time, refresh, seq, flags);
+ 
++                if niri.config.borrow().debug.log_frame_timing {
++                    frame_timing::log(frame_timing::Event::Presented {
++                        output: name.clone(),
++                        target: target_presentation_time,
++                        presented: time,
++                        handled: now,
++                    });
++                }
++
+                 if !presentation_time.is_zero() {
+                     let misprediction_s =
+                         presentation_time.as_secs_f64() - target_presentation_time.as_secs_f64();
+@@ -1986,6 +1997,7 @@ impl Tty {
+         // `wp_commit_timer_v1` commits due. Release them before this vblank's redraw instead of
+         // racing their wake-up timer against it: if the redraw won, the commit would miss this
+         // frame and its frame callback would go out a refresh late.
++        // (Field access rather than Niri::recheck_commit_timers(): output_state borrows niri.)
+         if !niri.commit_timer_surfaces.is_empty() {
+             niri.commit_timers_dirty = true;
+         }
+@@ -2033,6 +2045,8 @@ impl Tty {
+         target_presentation_time: Duration,
+     ) -> RenderResult {
+         let span = tracy_client::span!("Tty::render");
++        let timing_start = get_monotonic_time();
++        let log_timing = self.config.borrow().debug.log_frame_timing;
+ 
+         let mut rv = RenderResult::Skipped;
+ 
+@@ -2172,6 +2186,8 @@ impl Tty {
+         // Hand them over to the DRM.
+         let drm_compositor = &mut surface.compositor;
+         let linear_scene = &mut surface.linear_scene;
++        let mut damage_px: u64 = 0;
++        let damage_px_ref = &mut damage_px;
+         match drm_compositor.render_frame_with::<_, _, _>(
+             &mut renderer,
+             &elements,
+@@ -2179,7 +2195,7 @@ impl Tty {
+             flags,
+             presentation_mode,
+             |renderer, damage_tracker, dmabuf, age, elements, clear_color| {
+-                if use_linear_pipeline {
++                let res = if use_linear_pipeline {
+                     // Use static TPDF IGN spatial dithering (frame_index = 0) so dark desktop UI
+                     // never shimmers temporally on high-refresh OLED panels.
+                     linear_scene.render_and_finalize(
+@@ -2198,7 +2214,14 @@ impl Tty {
+                         .bind(dmabuf)
+                         .map_err(smithay::backend::renderer::damage::Error::Rendering)?;
+                     damage_tracker.render_output(renderer, &mut fb, age, elements, clear_color)
++                };
++                if let Ok(Some(damage)) = res.as_ref().map(|res| res.damage) {
++                    *damage_px_ref = damage
++                        .iter()
++                        .map(|r| r.size.w.max(0) as u64 * r.size.h.max(0) as u64)
++                        .sum();
+                 }
++                res
+             },
+         ) {
+             Ok(res) => {
+@@ -2209,7 +2232,7 @@ impl Tty {
+                         .debug
+                         .wait_for_frame_completion_before_queueing;
+                 if needs_sync {
+-                    if let PrimaryPlaneElement::Swapchain(element) = res.primary_element {
++                    if let PrimaryPlaneElement::Swapchain(element) = &res.primary_element {
+                         let _span = tracy_client::span!("wait for completion");
+                         if let Err(err) = element.sync.wait() {
+                             warn!("error waiting for frame completion: {err:?}");
+@@ -2217,6 +2240,17 @@ impl Tty {
+                     }
+                 }
+ 
++                let timing = log_timing.then(|| {
++                    let (kind, fence) = match &res.primary_element {
++                        PrimaryPlaneElement::Swapchain(element) if damage_px > 0 => {
++                            ("render", element.sync.export())
++                        }
++                        PrimaryPlaneElement::Swapchain(_) => ("cursor", None),
++                        PrimaryPlaneElement::Element(_) => ("scanout", None),
++                    };
++                    (kind, fence)
++                });
++
+                 niri.update_primary_scanout_output(output, &res.states);
+                 if let Some(dmabuf_feedback) = surface.dmabuf_feedback.as_ref() {
+                     niri.send_dmabuf_feedbacks(output, dmabuf_feedback, &res.states);
+@@ -2257,6 +2291,18 @@ impl Tty {
+                             // Put the Tracy frame back since we are expecting a VBlank.
+                             surface.vblank_frame = vblank_frame;
+ 
++                            if let Some((kind, fence)) = timing {
++                                frame_timing::log(frame_timing::Event::Render {
++                                    output: surface.name.connector.clone(),
++                                    target: target_presentation_time,
++                                    start: timing_start,
++                                    queued: get_monotonic_time(),
++                                    fence,
++                                    kind,
++                                    damage_px,
++                                });
++                            }
++
+                             return RenderResult::Submitted;
+                         }
+                         Err(err) => {
+diff --git a/src/niri.rs b/src/niri.rs
+index fb41f802..9f907b83 100644
+--- a/src/niri.rs
++++ b/src/niri.rs
+@@ -184,7 +184,8 @@ use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderEleme
+ use crate::render_helpers::surface::push_elements_from_surface_tree;
+ use crate::render_helpers::texture::TextureBuffer;
+ use crate::render_helpers::framebuffer_effect::{
+-    begin_backdrop_halos, without_backdrop_halo, BackdropHaloElement,
++    begin_backdrop_halos, set_backdrop_halo_disabled, without_backdrop_halo,
++    BackdropHaloElement,
+ };
+ use crate::render_helpers::xray::{Xray, XrayPos};
+ use crate::render_helpers::{
+@@ -5117,6 +5118,7 @@ impl Niri {
+         let target = ctx.target;
+         let collect_halos = Cell::new(true);
+         let halos = RefCell::new(Vec::new());
++        set_backdrop_halo_disabled(self.config.borrow().debug.disable_blur_halo);
+         begin_backdrop_halos();
+         let push: &mut dyn FnMut(OutputRenderElements<R>) = &mut |elem| {
+             if collect_halos.get() {
+diff --git a/src/render_helpers/framebuffer_effect.rs b/src/render_helpers/framebuffer_effect.rs
+index bb37c429..82a76a18 100644
+--- a/src/render_helpers/framebuffer_effect.rs
++++ b/src/render_helpers/framebuffer_effect.rs
+@@ -108,6 +108,14 @@ thread_local! {
+ 
+     /// Nesting depth of [`without_backdrop_halo`].
+     static HALO_SUPPRESSED: Cell<u32> = const { Cell::new(0) };
++
++    /// Set by `debug { disable-blur-halo }`: every blur takes its halo from the live framebuffer.
++    static HALO_DISABLED: Cell<bool> = const { Cell::new(false) };
++}
++
++/// Turns backdrop halo captures off for the following render passes (`debug { disable-blur-halo }`).
++pub fn set_backdrop_halo_disabled(disabled: bool) {
++    HALO_DISABLED.set(disabled);
+ }
+ 
+ /// Renders effects created inside `f` with their halo taken from the live framebuffer.
+@@ -153,7 +161,7 @@ impl BackdropHaloElement {
+         target: RenderTarget,
+         scale: Scale<f64>,
+     ) -> Option<Self> {
+-        if !elem.is_framebuffer_effect() {
++        if HALO_DISABLED.get() || !elem.is_framebuffer_effect() {
+             return None;
+         }
+         let margin = elem.framebuffer_effect_margin(scale);
+@@ -236,7 +244,7 @@ impl FramebufferEffect {
+     ) -> FramebufferEffectElement {
+         let mut elem = self.render(ns, params, blur_options, postprocess);
+ 
+-        let suppressed = HALO_SUPPRESSED.get() > 0;
++        let suppressed = HALO_SUPPRESSED.get() > 0 || HALO_DISABLED.get();
+         if let Some(opts) = blur_options.filter(|opts| opts.offset > 0.0 && !suppressed) {
+             let slot = self
+                 .halos
+diff --git a/src/utils/mod.rs b/src/utils/mod.rs
+index f9c3522f..9990eaab 100644
+--- a/src/utils/mod.rs
++++ b/src/utils/mod.rs
+@@ -37,6 +37,7 @@ use wayland_backend::server::Credentials;
+ use crate::handlers::KdeDecorationsModeState;
+ use crate::niri::ClientState;
+ 
++pub mod frame_timing;
+ pub mod id;
+ pub mod region;
+ pub mod scale;
+diff --git a/src/utils/frame_timing.rs b/src/utils/frame_timing.rs
+new file mode 100644
+index 00000000..299aeb16
+--- /dev/null
++++ b/src/utils/frame_timing.rs
+@@ -0,0 +1,131 @@
++//! Per-frame timing log for diagnosing stutter (`debug { log-frame-timing }`).
++//!
++//! Lines go to `$XDG_RUNTIME_DIR/niri-frame-timing.csv`. All times are milliseconds relative to
++//! the frame's target presentation time (negative = before it):
++//!
++//! `R,output,target,start,queued,gpu_done,kind,damage_px` for a frame handed to KMS. `gpu_done`
++//! is when the render fence signaled (empty without a fence).
++//!
++//! `P,output,target,presented,handled` once its page flip completed: `presented` is the vblank
++//! timestamp, `handled` when niri processed the event.
++//!
++//! A worker thread waits on the fences and writes the file, so the render path only sends a
++//! message.
++
++use std::fs::OpenOptions;
++use std::io::{BufWriter, Write as _};
++use std::os::fd::{AsRawFd as _, OwnedFd};
++use std::sync::mpsc::{self, Sender};
++use std::sync::OnceLock;
++use std::thread;
++use std::time::Duration;
++
++use super::get_monotonic_time;
++
++pub enum Event {
++    Render {
++        output: String,
++        target: Duration,
++        start: Duration,
++        queued: Duration,
++        fence: Option<OwnedFd>,
++        kind: &'static str,
++        damage_px: u64,
++    },
++    Presented {
++        output: String,
++        target: Duration,
++        presented: Duration,
++        handled: Duration,
++    },
++}
++
++static SENDER: OnceLock<Option<Sender<Event>>> = OnceLock::new();
++
++pub fn log(event: Event) {
++    let sender = SENDER.get_or_init(spawn_worker);
++    if let Some(sender) = sender {
++        let _ = sender.send(event);
++    }
++}
++
++fn rel(t: Duration, target: Duration) -> f64 {
++    (t.as_secs_f64() - target.as_secs_f64()) * 1000.
++}
++
++fn spawn_worker() -> Option<Sender<Event>> {
++    let dir = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
++    let path = std::path::Path::new(&dir).join("niri-frame-timing.csv");
++    let file = match OpenOptions::new().create(true).append(true).open(&path) {
++        Ok(file) => file,
++        Err(err) => {
++            warn!("error opening {path:?} for frame timing: {err:?}");
++            return None;
++        }
++    };
++    info!("logging frame timing to {path:?}");
++
++    let (tx, rx) = mpsc::channel::<Event>();
++    let res = thread::Builder::new()
++        .name("frame-timing".to_owned())
++        .spawn(move || {
++            let mut out = BufWriter::new(file);
++            let _ = writeln!(out, "# R,output,target,start,queued,gpu_done,kind,damage_px");
++            let _ = writeln!(out, "# P,output,target,presented,handled");
++            while let Ok(event) = rx.recv() {
++                match event {
++                    Event::Render {
++                        output,
++                        target,
++                        start,
++                        queued,
++                        fence,
++                        kind,
++                        damage_px,
++                    } => {
++                        let gpu_done = fence.map(|fence| {
++                            let mut pfd = libc::pollfd {
++                                fd: fence.as_raw_fd(),
++                                events: libc::POLLIN,
++                                revents: 0,
++                            };
++                            // SAFETY: pfd points to one valid pollfd for the duration of the call.
++                            unsafe { libc::poll(&mut pfd, 1, 1000) };
++                            get_monotonic_time()
++                        });
++                        let gpu = gpu_done.map_or(String::new(), |t| format!("{:.3}", rel(t, target)));
++                        let _ = writeln!(
++                            out,
++                            "R,{output},{:.3},{:.3},{:.3},{gpu},{kind},{damage_px}",
++                            target.as_secs_f64() * 1000.,
++                            rel(start, target),
++                            rel(queued, target),
++                        );
++                    }
++                    Event::Presented {
++                        output,
++                        target,
++                        presented,
++                        handled,
++                    } => {
++                        let _ = writeln!(
++                            out,
++                            "P,{output},{:.3},{:.3},{:.3}",
++                            target.as_secs_f64() * 1000.,
++                            rel(presented, target),
++                            rel(handled, target),
++                        );
++                    }
++                }
++                let _ = out.flush();
++            }
++        });
++
++    match res {
++        Ok(_) => Some(tx),
++        Err(err) => {
++            warn!("error spawning frame timing thread: {err:?}");
++            None
++        }
++    }
++}

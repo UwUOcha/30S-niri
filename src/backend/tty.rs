@@ -1982,6 +1982,14 @@ impl Tty {
 
         output_state.frame_clock.presented(presentation_time);
 
+        // A vblank moves the next presentation time on by a refresh, which may make pending
+        // `wp_commit_timer_v1` commits due. Release them before this vblank's redraw instead of
+        // racing their wake-up timer against it: if the redraw won, the commit would miss this
+        // frame and its frame callback would go out a refresh late.
+        if !niri.commit_timer_surfaces.is_empty() {
+            niri.commit_timers_dirty = true;
+        }
+
         if redraw_needed || output_state.unfinished_animations_remain {
             let vblank_frame = tracy_client::Client::running()
                 .unwrap()

@@ -4457,15 +4457,16 @@ impl Niri {
             while let Some(parent) = get_parent(&root) {
                 root = parent;
             }
-            let (due, lead) = match self
+            let (due, lead, vrr) = match self
                 .output_for_root(&root)
                 .and_then(|output| self.output_state.get(output))
             {
                 Some(state) => (
                     state.frame_clock.next_presentation_time(),
                     state.frame_clock.refresh_interval().unwrap_or_default(),
+                    state.frame_clock.vrr(),
                 ),
-                None => (now, Duration::ZERO),
+                None => (now, Duration::ZERO, false),
             };
 
             let (signaled, remaining) = with_states(&surface, |states| {
@@ -4487,11 +4488,22 @@ impl Niri {
             }
 
             if let Some(timestamp) = remaining {
-                // Never wake up at or before now: with VRR an idle output presents "now", so
-                // waking ahead of the timestamp would release nothing and spin.
                 let mut wake = timestamp.saturating_sub(lead);
                 if wake <= now {
-                    wake = timestamp;
+                    // The timestamp falls after the upcoming vblank (`due`), but possibly only just
+                    // before the one after it. Wake up once `due` passes: the next presentation time
+                    // then moves on by a refresh and may satisfy the timestamp, so the frame starts
+                    // right after that vblank. Waking at the timestamp itself would start that frame
+                    // a fraction of a millisecond before its vblank and present it a refresh late.
+                    //
+                    // Never wake up at or before now: with VRR an idle output presents "now", so
+                    // waking at `due` would release nothing and spin.
+                    let due_ahead = if vrr {
+                        due > now + Duration::from_micros(100)
+                    } else {
+                        due > now
+                    };
+                    wake = if due_ahead { due.min(timestamp) } else { timestamp };
                 }
                 next_wake = Some(next_wake.map_or(wake, |w| w.min(wake)));
                 self.commit_timer_surfaces.push(weak);
@@ -5768,6 +5780,11 @@ impl Niri {
 
         // We waited for the timer, now we can send frame callbacks again.
         output_state.frame_callback_sequence = output_state.frame_callback_sequence.wrapping_add(1);
+
+        // See the matching check in the TTY backend's on_vblank().
+        if !self.commit_timer_surfaces.is_empty() {
+            self.commit_timers_dirty = true;
+        }
 
         match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
             RedrawState::WaitingForEstimatedVBlank(_) => (),
