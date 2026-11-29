@@ -4,18 +4,17 @@ pub mod math;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use glam::{Mat3, Vec3};
-use smithay::backend::renderer::element::scanout_color::{PlaneColorTransform, PlaneEotf};
-use smithay::backend::renderer::Color32F;
-
 pub use drm::{
     HdrStaticMetadataInfo, HDMI_EOTF_BT_2100_HLG, HDMI_EOTF_SMPTE_ST2084,
     HDMI_EOTF_TRADITIONAL_GAMMA_SDR,
 };
+use glam::{Mat3, Vec3};
 pub use math::{
     bradford_adaptation_matrix, bt2390_eetf, gamma22_eotf, gamma22_oetf, pq_eotf, pq_oetf,
     rgb_to_rgb_matrix, srgb_eotf, srgb_oetf, Chromaticity, Primaries, PQ_MAX_NITS,
 };
+use smithay::backend::renderer::element::scanout_color::{PlaneColorTransform, PlaneEotf};
+use smithay::backend::renderer::Color32F;
 
 /// ITU-R BT.2408 standard SDR reference white in HDR environments (cd/m²).
 pub const BT2408_REFERENCE_WHITE_NITS: f32 = 203.0;
@@ -284,10 +283,7 @@ impl ImageDescription {
         ) {
             return true;
         }
-        if matches!(
-            self.tf,
-            TransferFunction::St2084Pq | TransferFunction::Hlg
-        ) {
+        if matches!(self.tf, TransferFunction::St2084Pq | TransferFunction::Hlg) {
             return true;
         }
         if self.tf.allows_extended_range() {
@@ -655,14 +651,15 @@ impl OutputColorState {
 
     /// Reference luminance corresponding to `1.0` in the linear FP16 scene buffer.
     ///
-    /// - In HDR mode: `sdr_max_luminance` (e.g. 100 nits), so SDR UI/blur/borders sit cleanly
-    ///   in `[0, 1]` while 1000-nit HDR highlights reach `10.0` (well within FP16's 65504 max
-    ///   and with ~40× finer precision than 10-bit PQ across darks).
-    /// - In SDR mode: `BT2408_REFERENCE_WHITE_NITS` (203 nits), so SDR windows sit at `[0, 1]`
-    ///   and HDR windows dragged onto an SDR monitor tone-map cleanly to `1.0`.
+    /// - In HDR mode: `sdr_max_luminance` (e.g. 100 nits), so SDR UI/blur/borders sit cleanly in
+    ///   `[0, 1]` while 1000-nit HDR highlights reach `10.0` (well within FP16's 65504 max and with
+    ///   ~40× finer precision than 10-bit PQ across darks).
+    /// - In SDR mode: `BT2408_REFERENCE_WHITE_NITS` (203 nits), so SDR windows sit at `[0, 1]` and
+    ///   HDR windows dragged onto an SDR monitor tone-map cleanly to `1.0`.
     pub fn scene_white_nits(&self) -> f32 {
         if self.hdr_active {
-            self.sdr_max_luminance.clamp(10.0, self.max_luminance.max(10.0))
+            self.sdr_max_luminance
+                .clamp(10.0, self.max_luminance.max(10.0))
         } else {
             BT2408_REFERENCE_WHITE_NITS
         }
@@ -707,9 +704,10 @@ impl OutputColorState {
     /// visible colorimetry/HDR parameters change. Returns `true` if descriptions changed.
     pub fn rebuild_image_descriptions(&mut self) -> bool {
         let new_output = if self.hdr_active {
-            let ref_lum = self
-                .sdr_max_luminance
-                .clamp(self.min_luminance + 1.0, self.max_luminance.max(self.min_luminance + 1.0));
+            let ref_lum = self.sdr_max_luminance.clamp(
+                self.min_luminance + 1.0,
+                self.max_luminance.max(self.min_luminance + 1.0),
+            );
             ImageDescription {
                 id: self.output_image_desc.id,
                 primaries: Primaries::BT2020,
@@ -907,7 +905,9 @@ impl OutputColorState {
                         scene_white
                     };
                     match self.sdr_source_tf(desc.tf) {
-                        TransferFunction::ExtLinear => (desc.primaries, None, ref_nits / scene_white, 0.0),
+                        TransferFunction::ExtLinear => {
+                            (desc.primaries, None, ref_nits / scene_white, 0.0)
+                        }
                         TransferFunction::Bt1886 => {
                             let white = ref_nits.max(sdr_min + 1.0);
                             (
@@ -977,7 +977,8 @@ impl OutputColorState {
         if self.hdr_active {
             desc.tf == TransferFunction::St2084Pq && !self.hdr_mapping(desc).1
         } else {
-            !desc.is_hdr_content() && self.sdr_source_tf(desc.tf) == self.sdr_eotf.transfer_function()
+            !desc.is_hdr_content()
+                && self.sdr_source_tf(desc.tf) == self.sdr_eotf.transfer_function()
         }
     }
 
@@ -986,7 +987,10 @@ impl OutputColorState {
     }
 
     fn sdr_source_tf(&self, tf: TransferFunction) -> TransferFunction {
-        if !self.hdr_active && tf == TransferFunction::CompoundPower24 && self.sdr_eotf == SdrEotf::Gamma22 {
+        if !self.hdr_active
+            && tf == TransferFunction::CompoundPower24
+            && self.sdr_eotf == SdrEotf::Gamma22
+        {
             TransferFunction::Gamma22
         } else {
             tf
@@ -1174,7 +1178,8 @@ impl SurfaceShaderColorParams {
     }
 }
 
-/// GPU shader uniforms for the Output Finalize pass (linear FP16 scene → wire encoding + TPDF dithering).
+/// GPU shader uniforms for the Output Finalize pass (linear FP16 scene → wire encoding + TPDF
+/// dithering).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FinalizeShaderColorParams {
     /// Output transfer function ID: `0` = Gamma22, `3` = ST2084 PQ, `5` = sRGB piecewise.
@@ -1183,7 +1188,8 @@ pub struct FinalizeShaderColorParams {
     pub scene_white_nits: f32,
     /// Panel peak clamp in cd/m² (in HDR mode).
     pub dst_max_nits: f32,
-    /// Quantization step `1.0 / ((1 << output_bpc) - 1)` for TPDF dithering (`0.0` disables dithering).
+    /// Quantization step `1.0 / ((1 << output_bpc) - 1)` for TPDF dithering (`0.0` disables
+    /// dithering).
     pub dither_step: f32,
     /// Linear RGB white-balance multiplier (night light in HDR).
     pub white_balance: [f32; 3],
@@ -1276,7 +1282,11 @@ mod tests {
         let params = SurfaceShaderColorParams::compute(Some(&surface), &output);
         let flags = params.dst_params[3] as u32;
         assert_eq!(flags & 1, 1, "must be marked HDR");
-        assert_eq!(flags & 2, 0, "bare PQ on HDR output must NOT double tone-map");
+        assert_eq!(
+            flags & 2,
+            0,
+            "bare PQ on HDR output must NOT double tone-map"
+        );
         assert!(output.surface_allows_direct_scanout(Some(&surface)));
     }
 
@@ -1314,7 +1324,11 @@ mod tests {
         let params = SurfaceShaderColorParams::compute(Some(&surface), &output);
         let flags = params.dst_params[3] as u32;
         assert_eq!(flags & 1, 1);
-        assert_eq!(flags & 2, 2, "4000-nit mastering on 1000-nit display must enable BT.2390");
+        assert_eq!(
+            flags & 2,
+            2,
+            "4000-nit mastering on 1000-nit display must enable BT.2390"
+        );
         assert_eq!(params.src_luminance[1], 4000.0);
         assert!(!output.surface_allows_direct_scanout(Some(&surface)));
     }
@@ -1390,7 +1404,11 @@ mod tests {
         let flags = params.dst_params[3] as u32;
         assert_eq!(flags & 1, 1);
         assert_eq!(flags & 2, 2, "HDR on SDR output must tone-map");
-        assert_eq!(flags & 4, 4, "BT.2020 on sRGB output must enable soft gamut compression");
+        assert_eq!(
+            flags & 4,
+            4,
+            "BT.2020 on sRGB output must enable soft gamut compression"
+        );
         assert!(!output.surface_allows_direct_scanout(Some(&surface)));
     }
 
@@ -1457,12 +1475,17 @@ mod tests {
             image_description: Some(Arc::new(desc)),
             ..Default::default()
         };
-        assert_ne!(SurfaceShaderColorParams::compute(Some(&surface), &hdr).dst_params[3] as u32 & 2, 0);
+        assert_ne!(
+            SurfaceShaderColorParams::compute(Some(&surface), &hdr).dst_params[3] as u32 & 2,
+            0
+        );
         assert!(!hdr.surface_allows_direct_scanout(Some(&surface)));
 
         let mut sdr = OutputColorState::new_sdr(SdrEotf::Srgb, 8);
         let gamma22 = SurfaceColorState {
-            image_description: Some(Arc::new(ImageDescription::sdr_default(TransferFunction::Gamma22))),
+            image_description: Some(Arc::new(ImageDescription::sdr_default(
+                TransferFunction::Gamma22,
+            ))),
             ..Default::default()
         };
         assert!(!sdr.surface_allows_direct_scanout(Some(&gamma22)));
@@ -1586,11 +1609,20 @@ mod tests {
         assert_eq!(t.eotf, Some(PlaneEotf::Power(2.2)));
         assert!(t.pre_matrix.is_none());
 
-        for rgb in [[0.5f32, 0.2, 0.8], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [0.1, 0.9, 0.4]] {
-            let expect = output.srgb_color_to_linear_scene(Color32F::new(rgb[0], rgb[1], rgb[2], 1.0));
+        for rgb in [
+            [0.5f32, 0.2, 0.8],
+            [1.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.1, 0.9, 0.4],
+        ] {
+            let expect =
+                output.srgb_color_to_linear_scene(Color32F::new(rgb[0], rgb[1], rgb[2], 1.0));
             let got = apply_plane_transform(&t, rgb.map(f64::from));
             for (g, e) in got.iter().zip(expect.components()) {
-                assert!((g - f64::from(e)).abs() < 1e-4, "{rgb:?}: {got:?} vs {expect:?}");
+                assert!(
+                    (g - f64::from(e)).abs() < 1e-4,
+                    "{rgb:?}: {got:?} vs {expect:?}"
+                );
             }
         }
     }
@@ -1681,7 +1713,20 @@ mod tests {
         assert!((got[2] - 0.6).abs() < 1e-4);
 
         let ctm = output.crtc_ctm().unwrap();
-        assert_eq!(ctm, [1.0, 0.0, 0.0, 0.0, 0.8f32 as f64, 0.0, 0.0, 0.0, 0.6f32 as f64]);
+        assert_eq!(
+            ctm,
+            [
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.8f32 as f64,
+                0.0,
+                0.0,
+                0.0,
+                0.6f32 as f64
+            ]
+        );
         assert!((output.crtc_pq_divisor() - 10000.0 / 203.0).abs() < 1e-9);
 
         output.gamma_white_balance = [1.0; 3];

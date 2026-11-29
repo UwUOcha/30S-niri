@@ -465,8 +465,12 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn resize_snapshot_is_color_managed(&self) -> bool {
-        self.resize_animation.as_ref().is_some_and(|r|
-            r.snapshot.contents.iter().any(|b| b.buffer.is_color_managed()))
+        self.resize_animation.as_ref().is_some_and(|r| {
+            r.snapshot
+                .contents
+                .iter()
+                .any(|b| b.buffer.is_color_managed())
+        })
     }
 
     pub fn is_moving_between_workspaces(&self) -> bool {
@@ -1208,7 +1212,6 @@ impl<W: LayoutElement> Tile<W> {
 
             // If an intermediate texture cannot be rendered, draw the live surface
             // below instead of substituting an incorrectly encoded snapshot.
-
         }
 
         // If we're not resizing, render the window itself.

@@ -210,7 +210,10 @@ impl FrameClock {
             let lateness = presentation_time - scheduled;
             self.last_miss_margin = Some(self.safety_margin);
             let step = miss_margin_step(refresh_interval);
-            self.safety_margin = self.safety_margin.saturating_add(step).min(refresh_interval);
+            self.safety_margin = self
+                .safety_margin
+                .saturating_add(step)
+                .min(refresh_interval);
             self.on_time_streak = 0;
             self.fallback_frames_remaining = self.fallback_backoff;
             self.fallback_backoff = self
@@ -417,7 +420,10 @@ mod tests {
         else {
             panic!("expected Delay, got {sched:?}");
         };
-        assert_eq!(target_presentation_time, Duration::from_millis(100) + REFRESH_240HZ);
+        assert_eq!(
+            target_presentation_time,
+            Duration::from_millis(100) + REFRESH_240HZ
+        );
         let expected_lead = Duration::from_micros(800) + initial_safety_margin(REFRESH_240HZ);
         assert_eq!(delay, REFRESH_240HZ - expected_lead);
     }
@@ -563,11 +569,17 @@ mod tests {
         clock.record_render_time(Duration::from_millis(3));
         for _ in 0..(RENDER_TIME_HISTORY - 1) {
             clock.record_render_time(Duration::from_micros(800));
-            assert_eq!(clock.predicted_render_time(), Some(Duration::from_millis(3)));
+            assert_eq!(
+                clock.predicted_render_time(),
+                Some(Duration::from_millis(3))
+            );
         }
         // Once pushed out of the window, prediction drops to 800us.
         clock.record_render_time(Duration::from_micros(800));
-        assert_eq!(clock.predicted_render_time(), Some(Duration::from_micros(800)));
+        assert_eq!(
+            clock.predicted_render_time(),
+            Some(Duration::from_micros(800))
+        );
 
         // Sustained on-time streak tightens safety_margin down toward MIN_SAFETY_MARGIN.
         let start_margin = clock.safety_margin();

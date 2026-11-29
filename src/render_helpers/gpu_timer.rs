@@ -270,7 +270,10 @@ impl GpuRenderTimer {
             let mut disjoint: ffi::types::GLint = 0;
             gl.GetIntegerv(ffi::GPU_DISJOINT_EXT, &mut disjoint);
             if disjoint != 0 {
-                debug!("GPU timer disjoint detected, discarding {} pending samples", pending.len());
+                debug!(
+                    "GPU timer disjoint detected, discarding {} pending samples",
+                    pending.len()
+                );
                 pending.clear();
                 while gl.GetError() != ffi::NO_ERROR {}
                 return;
@@ -394,7 +397,9 @@ mod tests {
     use smithay::backend::egl::native::EGLSurfacelessDisplay;
     use smithay::backend::egl::{EGLContext, EGLDisplay};
     use smithay::backend::renderer::gles::GlesTexture;
-    use smithay::backend::renderer::{Bind as _, Color32F, Frame as _, Offscreen as _, Renderer as _};
+    use smithay::backend::renderer::{
+        Bind as _, Color32F, Frame as _, Offscreen as _, Renderer as _,
+    };
     use smithay::utils::{Physical, Rectangle, Size, Transform};
 
     use super::*;
@@ -426,7 +431,9 @@ mod tests {
             let redraw_start = get_monotonic_time();
             let start = timer.begin(&mut renderer, redraw_start);
             if !timer.is_supported() {
-                eprintln!("skipping gpu_render_timer test: GL_EXT_disjoint_timer_query unsupported");
+                eprintln!(
+                    "skipping gpu_render_timer test: GL_EXT_disjoint_timer_query unsupported"
+                );
                 return;
             }
             let start = start.expect("timer slot available");
@@ -438,7 +445,10 @@ mod tests {
                     .render(&mut target, size, Transform::Normal)
                     .expect("start frame");
                 frame
-                    .clear(Color32F::new(0.2, 0.4, 0.6, 1.0), &[Rectangle::from_size(size)])
+                    .clear(
+                        Color32F::new(0.2, 0.4, 0.6, 1.0),
+                        &[Rectangle::from_size(size)],
+                    )
                     .expect("clear");
                 let _sync = frame.finish().expect("finish frame");
             }
@@ -456,11 +466,12 @@ mod tests {
         }
 
         assert_eq!(samples.len(), frames);
-        assert!(samples.iter().all(|&d| d > Duration::ZERO && d < MAX_VALID_GPU_DURATION));
+        assert!(samples
+            .iter()
+            .all(|&d| d > Duration::ZERO && d < MAX_VALID_GPU_DURATION));
         assert!(!timer.has_pending());
 
         timer.cleanup(&mut renderer);
         assert!(!timer.is_supported());
     }
 }
-

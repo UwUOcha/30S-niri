@@ -73,7 +73,9 @@ impl FocusRing {
         let color = if is_urgent {
             self.config.urgent_color
         } else if is_view_locked && is_active {
-            self.config.view_lock_color.unwrap_or(self.config.active_color)
+            self.config
+                .view_lock_color
+                .unwrap_or(self.config.active_color)
         } else if is_active {
             self.config.active_color
         } else {
@@ -89,7 +91,9 @@ impl FocusRing {
         let gradient = if is_urgent {
             self.config.urgent_gradient
         } else if is_view_locked && is_active {
-            self.config.view_lock_gradient.or(self.config.active_gradient)
+            self.config
+                .view_lock_gradient
+                .or(self.config.active_gradient)
         } else if is_active {
             self.config.active_gradient
         } else {

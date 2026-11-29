@@ -209,22 +209,24 @@ impl BackgroundEffect {
             .options
             .noise
             .unwrap_or(if blur { self.blur_config.noise } else { 0. }) as f32;
-        let saturation = self
-            .options
-            .saturation
-            .unwrap_or(if blur { self.blur_config.saturation } else { 1. }) as f32;
-        let brightness = self
-            .options
-            .brightness
-            .unwrap_or(if blur { self.blur_config.brightness } else { 1. }) as f32;
-        let contrast = self
-            .options
-            .contrast
-            .unwrap_or(if blur { self.blur_config.contrast } else { 1. }) as f32;
-        let vibrancy = self
-            .options
-            .vibrancy
-            .unwrap_or(if blur { self.blur_config.vibrancy } else { 0. }) as f32;
+        let saturation = self.options.saturation.unwrap_or(if blur {
+            self.blur_config.saturation
+        } else {
+            1.
+        }) as f32;
+        let brightness = self.options.brightness.unwrap_or(if blur {
+            self.blur_config.brightness
+        } else {
+            1.
+        }) as f32;
+        let contrast =
+            self.options
+                .contrast
+                .unwrap_or(if blur { self.blur_config.contrast } else { 1. }) as f32;
+        let vibrancy =
+            self.options
+                .vibrancy
+                .unwrap_or(if blur { self.blur_config.vibrancy } else { 0. }) as f32;
         let vibrancy_darkness = self.options.vibrancy_darkness.unwrap_or(if blur {
             self.blur_config.vibrancy_darkness
         } else {
@@ -246,14 +248,9 @@ impl BackgroundEffect {
             };
 
             push(damage.into());
-            xray.render(
-                ctx,
-                params,
-                xray_pos,
-                blur,
-                postprocess,
-                &mut |elem| push(elem.into()),
-            );
+            xray.render(ctx, params, xray_pos, blur, postprocess, &mut |elem| {
+                push(elem.into())
+            });
         } else {
             // Render non-xray effect.
             let elem =

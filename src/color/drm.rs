@@ -129,7 +129,8 @@ mod tests {
 
     #[test]
     fn hdr_metadata_bt2020_abi_layout() {
-        let meta = HdrStaticMetadataInfo::pq_bt2020(Primaries::BT2020, 0.0001, 1000.0, 1000.0, 400.0);
+        let meta =
+            HdrStaticMetadataInfo::pq_bt2020(Primaries::BT2020, 0.0001, 1000.0, 1000.0, 400.0);
         let blob = meta.to_drm_blob_struct();
         assert_eq!(blob.metadata_type, 0);
         let info = unsafe { blob.__bindgen_anon_1.hdmi_metadata_type1 };

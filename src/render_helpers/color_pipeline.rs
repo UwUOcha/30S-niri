@@ -15,7 +15,9 @@ use smithay::backend::renderer::gles::{
     GlesRenderer, GlesTarget, GlesTexProgram, GlesTexture, Uniform,
 };
 use smithay::backend::renderer::sync::SyncPoint;
-use smithay::backend::renderer::{Bind as _, Color32F, ContextId, Frame as _, Offscreen as _, Renderer as _};
+use smithay::backend::renderer::{
+    Bind as _, Color32F, ContextId, Frame as _, Offscreen as _, Renderer as _,
+};
 use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as ContentType;
 use smithay::utils::{Buffer, Physical, Rectangle, Size, Transform};
 use smithay::wayland::compositor::SurfaceData;
@@ -34,7 +36,10 @@ use crate::color::{
 #[derive(Default)]
 struct ScanoutColorPolicy(RefCell<Option<OutputColorState>>);
 
-pub fn set_scanout_color_policy(renderer: &mut GlesRenderer, output_color: Option<OutputColorState>) {
+pub fn set_scanout_color_policy(
+    renderer: &mut GlesRenderer,
+    output_color: Option<OutputColorState>,
+) {
     let slot = renderer
         .egl_context()
         .user_data()
@@ -114,7 +119,10 @@ pub fn surface_plane_color_transform(
     renderer: &GlesRenderer,
     surface_color: Option<&SurfaceColorState>,
 ) -> Option<PlaneColorTransform> {
-    let slot = renderer.egl_context().user_data().get::<ScanoutColorPolicy>()?;
+    let slot = renderer
+        .egl_context()
+        .user_data()
+        .get::<ScanoutColorPolicy>()?;
     let output_color = slot.0.borrow();
     output_color
         .as_ref()?
@@ -126,7 +134,11 @@ pub fn surface_allows_direct_scanout(
     renderer: &GlesRenderer,
     surface_color: Option<&SurfaceColorState>,
 ) -> bool {
-    if let Some(slot) = renderer.egl_context().user_data().get::<ScanoutColorPolicy>() {
+    if let Some(slot) = renderer
+        .egl_context()
+        .user_data()
+        .get::<ScanoutColorPolicy>()
+    {
         if let Some(output_color) = slot.0.borrow().as_ref() {
             return output_color.surface_allows_direct_scanout(surface_color);
         }
@@ -140,9 +152,18 @@ pub fn surface_color_uniforms(params: &SurfaceShaderColorParams) -> Vec<Uniform<
         Uniform::new("cm_src_tf_power", params.src_tf_power),
         Uniform::new("cm_alpha_mode", params.alpha_mode as f32),
         Uniform::new("cm_limited_range", params.limited_range as f32),
-        mat3_uniform("cm_gamut_matrix", Mat3::from_cols_array(&params.gamut_matrix)),
-        mat3_uniform("cm_target_to_lms", Mat3::from_cols_array(&params.target_to_lms)),
-        mat3_uniform("cm_lms_to_target", Mat3::from_cols_array(&params.lms_to_target)),
+        mat3_uniform(
+            "cm_gamut_matrix",
+            Mat3::from_cols_array(&params.gamut_matrix),
+        ),
+        mat3_uniform(
+            "cm_target_to_lms",
+            Mat3::from_cols_array(&params.target_to_lms),
+        ),
+        mat3_uniform(
+            "cm_lms_to_target",
+            Mat3::from_cols_array(&params.lms_to_target),
+        ),
         Uniform::new("cm_target_luma", params.target_luma_weights),
         Uniform::new("cm_src_luma", params.src_luma_weights),
         Uniform::new("cm_src_lum", params.src_luminance),
@@ -426,8 +447,8 @@ impl LinearSceneBuffer {
         self.damage_history.truncate(MAX_DAMAGE_HISTORY);
 
         // Compute the swapchain-buffer damage needed for Output Finalize:
-        // - If the swapchain slot has never been written or is older than our history (or if
-        //   the scene was just recreated / color mode switched), finalize the entire output.
+        // - If the swapchain slot has never been written or is older than our history (or if the
+        //   scene was just recreated / color mode switched), finalize the entire output.
         // - Otherwise union the damage from the last `swapchain_age` frames.
         let finalize_damage_output_space: Vec<Rectangle<i32, Physical>> =
             if scene_age == 0 || swapchain_age == 0 || swapchain_age > self.damage_history.len() {
@@ -653,14 +674,7 @@ pub fn render_output_with_states_tonemapped_to_sdr(
         .and_then(|s| s.color_finalize.clone());
     let Some(finalize_program) = finalize_program else {
         let res = damage_tracker
-            .render_output_with_states(
-                renderer,
-                target,
-                0,
-                elements,
-                Color32F::TRANSPARENT,
-                states,
-            )
+            .render_output_with_states(renderer, target, 0, elements, Color32F::TRANSPARENT, states)
             .context("error rendering elements")?;
         return Ok(res.sync);
     };
@@ -840,7 +854,9 @@ mod tests {
                 .render(&mut scene_fb, size, Transform::Normal)
                 .unwrap();
             frame.clear(Color32F::BLACK, &[rect]).unwrap();
-            frame.draw_solid(left, &[half_damage], Color32F::BLACK).unwrap();
+            frame
+                .draw_solid(left, &[half_damage], Color32F::BLACK)
+                .unwrap();
             frame.draw_solid(right, &[half_damage], white).unwrap();
             let _ = frame.finish().unwrap();
         });
@@ -897,9 +913,9 @@ mod tests {
             }
         }
 
-        // 3. Verify 1000-nit PQ BT.2020 texture WITHOUT mastering metadata:
-        //    (a) On 1000-nit HDR output -> 1:1 optical passthrough (~192), NO double tone-mapping!
-        //    (b) On SDR sRGB capture -> BT.2390 tone-mapped bright SDR white (>= 235)!
+        // 3. Verify 1000-nit PQ BT.2020 texture WITHOUT mastering metadata: (a) On 1000-nit HDR
+        //    output -> 1:1 optical passthrough (~192), NO double tone-mapping! (b) On SDR sRGB
+        //    capture -> BT.2390 tone-mapped bright SDR white (>= 235)!
         let pq_1000_byte = (pq_oetf(1000.0) * 255.0).round() as u8; // ~192
         let mut src_bytes = vec![0u8; 16 * 16 * 4];
         for px in src_bytes.chunks_exact_mut(4) {
@@ -931,32 +947,28 @@ mod tests {
             dithering: false,
             ..hdr_output.clone()
         };
-        with_linear_color_pipeline(
-            &mut renderer,
-            Arc::new(hdr_no_dither.clone()),
-            |renderer| {
-                let mut scene_fb = renderer.bind(&mut scene_tex).unwrap();
-                let mut frame = renderer
-                    .render(&mut scene_fb, size, Transform::Normal)
-                    .unwrap();
-                frame.set_surface_color_data(Some(Arc::new(pq_surface_state.clone())));
-                frame
-                    .render_texture_from_to(
-                        &pq_src_tex,
-                        Rectangle::from_size(buf_size.to_f64()),
-                        rect,
-                        &[rect],
-                        &[rect],
-                        Transform::Normal,
-                        1.0,
-                        None,
-                        &[],
-                    )
-                    .unwrap();
-                frame.set_surface_color_data(None);
-                let _ = frame.finish().unwrap();
-            },
-        );
+        with_linear_color_pipeline(&mut renderer, Arc::new(hdr_no_dither.clone()), |renderer| {
+            let mut scene_fb = renderer.bind(&mut scene_tex).unwrap();
+            let mut frame = renderer
+                .render(&mut scene_fb, size, Transform::Normal)
+                .unwrap();
+            frame.set_surface_color_data(Some(Arc::new(pq_surface_state.clone())));
+            frame
+                .render_texture_from_to(
+                    &pq_src_tex,
+                    Rectangle::from_size(buf_size.to_f64()),
+                    rect,
+                    &[rect],
+                    &[rect],
+                    Transform::Normal,
+                    1.0,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            frame.set_surface_color_data(None);
+            let _ = frame.finish().unwrap();
+        });
         let fin_hdr = FinalizeShaderColorParams::from_output(&hdr_no_dither, 0);
         let fin_hdr_u = finalize_color_uniforms(&fin_hdr);
         {
@@ -996,32 +1008,28 @@ mod tests {
             dithering: false,
             ..sdr_output
         };
-        with_linear_color_pipeline(
-            &mut renderer,
-            Arc::new(sdr_no_dither.clone()),
-            |renderer| {
-                let mut scene_fb = renderer.bind(&mut scene_tex).unwrap();
-                let mut frame = renderer
-                    .render(&mut scene_fb, size, Transform::Normal)
-                    .unwrap();
-                frame.set_surface_color_data(Some(Arc::new(pq_surface_state)));
-                frame
-                    .render_texture_from_to(
-                        &pq_src_tex,
-                        Rectangle::from_size(buf_size.to_f64()),
-                        rect,
-                        &[rect],
-                        &[rect],
-                        Transform::Normal,
-                        1.0,
-                        None,
-                        &[],
-                    )
-                    .unwrap();
-                frame.set_surface_color_data(None);
-                let _ = frame.finish().unwrap();
-            },
-        );
+        with_linear_color_pipeline(&mut renderer, Arc::new(sdr_no_dither.clone()), |renderer| {
+            let mut scene_fb = renderer.bind(&mut scene_tex).unwrap();
+            let mut frame = renderer
+                .render(&mut scene_fb, size, Transform::Normal)
+                .unwrap();
+            frame.set_surface_color_data(Some(Arc::new(pq_surface_state)));
+            frame
+                .render_texture_from_to(
+                    &pq_src_tex,
+                    Rectangle::from_size(buf_size.to_f64()),
+                    rect,
+                    &[rect],
+                    &[rect],
+                    Transform::Normal,
+                    1.0,
+                    None,
+                    &[],
+                )
+                .unwrap();
+            frame.set_surface_color_data(None);
+            let _ = frame.finish().unwrap();
+        });
         let fin_sdr = FinalizeShaderColorParams::from_output(&sdr_no_dither, 0);
         let fin_sdr_u = finalize_color_uniforms(&fin_sdr);
         {
@@ -1055,8 +1063,8 @@ mod tests {
             );
         }
 
-        // 4. Verify native-gamut SDR linear-compositing round-trip preserves vivid native
-        //    colors 1:1 (zero gamut clamp) and keeps pure OLED black exact [0, 0, 0] with dither.
+        // 4. Verify native-gamut SDR linear-compositing round-trip preserves vivid native colors
+        //    1:1 (zero gamut clamp) and keeps pure OLED black exact [0, 0, 0] with dither.
         let sdr_linear_output = OutputColorState {
             linear_compositing: true,
             dithering: true,
@@ -1072,7 +1080,9 @@ mod tests {
                     .render(&mut scene_fb, size, Transform::Normal)
                     .unwrap();
                 frame.clear(Color32F::BLACK, &[rect]).unwrap();
-                frame.draw_solid(left, &[half_damage], Color32F::BLACK).unwrap();
+                frame
+                    .draw_solid(left, &[half_damage], Color32F::BLACK)
+                    .unwrap();
                 frame.draw_solid(right, &[half_damage], vivid_in).unwrap();
                 let _ = frame.finish().unwrap();
             },
@@ -1103,7 +1113,11 @@ mod tests {
                 .copy_framebuffer(&out_fb, buf_rect, Fourcc::Abgr8888)
                 .unwrap();
             let pixels = renderer.map_texture(&mapping).unwrap();
-            assert_eq!(&pixels[0..3], &[0, 0, 0], "SDR linear-compositing black must stay 0");
+            assert_eq!(
+                &pixels[0..3],
+                &[0, 0, 0],
+                "SDR linear-compositing black must stay 0"
+            );
             let sample = (8 * 16 + 12) * 4;
             assert!(
                 (pixels[sample] as i32 - 230).abs() <= 2
@@ -1139,7 +1153,9 @@ mod tests {
                         .render(&mut scene_fb, size, Transform::Normal)
                         .unwrap();
                     frame.clear(Color32F::BLACK, &[rect]).unwrap();
-                    frame.draw_solid(left, &[half_damage], Color32F::BLACK).unwrap();
+                    frame
+                        .draw_solid(left, &[half_damage], Color32F::BLACK)
+                        .unwrap();
                     frame.draw_solid(right, &[half_damage], mid_blue).unwrap();
                     let _ = frame.finish().unwrap();
                 }
@@ -1155,7 +1171,10 @@ mod tests {
                         "corner_radius",
                         [0.0f32, 0.0, 0.0, 0.0],
                     ),
-                    crate::render_helpers::shaders::mat3_uniform("input_to_geo", glam::Mat3::IDENTITY),
+                    crate::render_helpers::shaders::mat3_uniform(
+                        "input_to_geo",
+                        glam::Mat3::IDENTITY,
+                    ),
                     smithay::backend::renderer::gles::Uniform::new("noise", 0.02f32),
                     smithay::backend::renderer::gles::Uniform::new("saturation", 1.0f32),
                     smithay::backend::renderer::gles::Uniform::new("brightness", 0.85f32),
@@ -1321,9 +1340,7 @@ mod tests {
             let _ = frame.finish().unwrap();
         });
 
-        let mut out_tex: GlesTexture = renderer
-            .create_buffer(Fourcc::Abgr8888, buf_size)
-            .unwrap();
+        let mut out_tex: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, buf_size).unwrap();
         let fin_uniforms =
             finalize_color_uniforms(&FinalizeShaderColorParams::from_output(&hdr_output, 0));
         let mut out_fb = renderer.bind(&mut out_tex).unwrap();

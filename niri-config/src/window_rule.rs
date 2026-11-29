@@ -242,7 +242,8 @@ impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for HdrRule {
         val: &knuffel::span::Spanned<knuffel::ast::Literal, S>,
         _ctx: &mut knuffel::decode::Context<S>,
     ) -> Result<HdrRule, DecodeError<S>> {
-        const ERROR: &str = "expected `true`, `false`, `\"auto\"`, `\"on\"`, `\"off\"`, or `\"fullscreen-only\"`";
+        const ERROR: &str =
+            "expected `true`, `false`, `\"auto\"`, `\"on\"`, `\"off\"`, or `\"fullscreen-only\"`";
         match &**val {
             knuffel::ast::Literal::Bool(b) => Ok(if *b { HdrRule::On } else { HdrRule::Off }),
             knuffel::ast::Literal::String(s) => match &s[..] {

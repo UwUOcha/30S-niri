@@ -53,10 +53,8 @@ struct ColorSurfaceExistsMarker(Mutex<bool>);
 pub trait ColorManagementHandler {
     fn color_management_state(&mut self) -> &mut ColorManagementManagerState;
     fn output_image_description(&self, output: &Output) -> Option<Arc<ImageDescription>>;
-    fn preferred_image_description_for_surface(
-        &self,
-        surface: &WlSurface,
-    ) -> Arc<ImageDescription>;
+    fn preferred_image_description_for_surface(&self, surface: &WlSurface)
+        -> Arc<ImageDescription>;
 }
 
 pub struct ColorManagementManagerState {
@@ -861,7 +859,9 @@ where
     ) {
         match request {
             wp_color_management_surface_feedback_v1::Request::Destroy => {}
-            wp_color_management_surface_feedback_v1::Request::GetPreferred { image_description }
+            wp_color_management_surface_feedback_v1::Request::GetPreferred {
+                image_description,
+            }
             | wp_color_management_surface_feedback_v1::Request::GetPreferredParametric {
                 image_description,
             } => {

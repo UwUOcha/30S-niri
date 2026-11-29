@@ -5148,7 +5148,10 @@ fn free_view_scroll_still_snaps_fullscreen_and_pan_view_works() {
             Op::CompleteAnimations,
         ],
     );
-    assert_eq!(layout.active_workspace().unwrap().scrolling().view_pos(), 0.);
+    assert_eq!(
+        layout.active_workspace().unwrap().scrolling().view_pos(),
+        0.
+    );
 }
 
 #[test]
@@ -5252,16 +5255,20 @@ fn view_lock_decouples_focus_and_allows_free_pan() {
     );
 
     let initial_view_pos = layout.active_workspace().unwrap().scrolling().view_pos();
-    assert_eq!(layout.active_workspace().unwrap().active_window().unwrap().id(), &1);
+    assert_eq!(
+        layout
+            .active_workspace()
+            .unwrap()
+            .active_window()
+            .unwrap()
+            .id(),
+        &1
+    );
 
     // Lock view: focusing window 3 must NOT move the camera.
     check_ops_on_layout(
         &mut layout,
-        [
-            Op::LockViewLock,
-            Op::FocusWindow(3),
-            Op::CompleteAnimations,
-        ],
+        [Op::LockViewLock, Op::FocusWindow(3), Op::CompleteAnimations],
     );
     let ws = layout.active_workspace().unwrap();
     assert!(ws.scrolling().view_lock());
@@ -5429,7 +5436,10 @@ fn randomized_gaps_and_presets_stay_within_bounds() {
         .unwrap()
         .size()
         .h;
-    assert!((300..=360).contains(&h1), "preset height {h1} outside [300, 360]");
+    assert!(
+        (300..=360).contains(&h1),
+        "preset height {h1} outside [300, 360]"
+    );
 
     check_ops_on_layout(&mut layout, [Op::Communicate(3), Op::CompleteAnimations]);
     let h2 = layout
@@ -5490,7 +5500,8 @@ fn center_first_column_centers_with_optional_jitter_and_respects_view_lock() {
             < 1e-6
     );
 
-    // With jitter enabled, the first window opens within [centered - max_jitter, centered + max_jitter].
+    // With jitter enabled, the first window opens within [centered - max_jitter, centered +
+    // max_jitter].
     options.layout.center_first_column.jitter = 0.04;
     let mut saw_offset = false;
     for _ in 0..20 {

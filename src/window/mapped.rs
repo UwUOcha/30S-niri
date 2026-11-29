@@ -29,8 +29,8 @@ use crate::layout::{
 };
 use crate::niri_render_elements;
 use crate::render_helpers::background_effect::BackgroundEffectElement;
-use crate::render_helpers::framebuffer_effect::without_backdrop_halo;
 use crate::render_helpers::border::BorderRenderElement;
+use crate::render_helpers::framebuffer_effect::without_backdrop_halo;
 use crate::render_helpers::offscreen::OffscreenData;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::snapshot::RenderSnapshot;

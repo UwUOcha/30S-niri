@@ -1101,8 +1101,10 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             self.scale,
             self.options.clone(),
         );
-        self.data
-            .insert(idx, ColumnData::new(&column, self.options.layout.gaps.sample()));
+        self.data.insert(
+            idx,
+            ColumnData::new(&column, self.options.layout.gaps.sample()),
+        );
         self.columns.insert(idx, column);
 
         if !was_empty && idx <= self.active_column_idx {
@@ -2732,10 +2734,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                 let gaps = self.options.layout.gaps.nominal();
                 if column_index == 0 || column_index == self.columns.len() {
                     let size = Size::from((300., self.working_area.size.h - gaps * 2.));
-                    let mut loc = Point::from((
-                        self.column_x(column_index),
-                        self.working_area.loc.y + gaps,
-                    ));
+                    let mut loc =
+                        Point::from((self.column_x(column_index), self.working_area.loc.y + gaps));
                     if column_index == 0 && !self.columns.is_empty() {
                         loc.x -= size.w + gaps;
                     }
@@ -4789,7 +4789,11 @@ impl<W: LayoutElement> Column<W> {
 
         self.data.insert(
             idx,
-            TileData::new(&tile, WindowHeight::auto_1(), self.options.layout.gaps.sample()),
+            TileData::new(
+                &tile,
+                WindowHeight::auto_1(),
+                self.options.layout.gaps.sample(),
+            ),
         );
         self.tiles.insert(idx, tile);
         self.update_tile_sizes(true);

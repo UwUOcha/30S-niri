@@ -132,6 +132,7 @@ use crate::a11y::A11y;
 use crate::animation::Clock;
 use crate::backend::tty::SurfaceDmabufFeedback;
 use crate::backend::{Backend, Headless, RenderResult, Tty, Winit};
+use crate::color::{OutputColorState, SdrEotf};
 use crate::cursor::{CursorManager, CursorTextureCache, RenderCursor, XCursor};
 #[cfg(feature = "dbus")]
 use crate::dbus::freedesktop_locale1::Locale1ToNiri;
@@ -159,7 +160,6 @@ use crate::input::{
     TabletData,
 };
 use crate::ipc::server::IpcServer;
-use crate::color::{OutputColorState, SdrEotf};
 use crate::layer::mapped::LayerSurfaceRenderElement;
 use crate::layer::MappedLayer;
 use crate::layout::tile::TileRenderElement;
@@ -178,14 +178,14 @@ use crate::protocols::output_management::OutputManagementManagerState;
 use crate::protocols::screencopy::{Screencopy, ScreencopyManagerState};
 use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::debug::push_opaque_regions;
+use crate::render_helpers::framebuffer_effect::{
+    begin_backdrop_halos, without_backdrop_halo, BackdropHaloElement,
+};
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::surface::push_elements_from_surface_tree;
 use crate::render_helpers::texture::TextureBuffer;
-use crate::render_helpers::framebuffer_effect::{
-    begin_backdrop_halos, without_backdrop_halo, BackdropHaloElement,
-};
 use crate::render_helpers::xray::{Xray, XrayPos};
 use crate::render_helpers::{
     encompassing_geo, render_to_encompassing_texture, render_to_shm, render_to_texture_tonemapped,
@@ -4630,10 +4630,11 @@ impl Niri {
                 let mut wake = timestamp.saturating_sub(lead);
                 if wake <= now {
                     // The timestamp falls after the upcoming vblank (`due`), but possibly only just
-                    // before the one after it. Wake up once `due` passes: the next presentation time
-                    // then moves on by a refresh and may satisfy the timestamp, so the frame starts
-                    // right after that vblank. Waking at the timestamp itself would start that frame
-                    // a fraction of a millisecond before its vblank and present it a refresh late.
+                    // before the one after it. Wake up once `due` passes: the next presentation
+                    // time then moves on by a refresh and may satisfy the timestamp, so the frame
+                    // starts right after that vblank. Waking at the timestamp itself would start
+                    // that frame a fraction of a millisecond before its vblank and present it a
+                    // refresh late.
                     //
                     // Never wake up at or before now: with VRR an idle output presents "now", so
                     // waking at `due` would release nothing and spin.
@@ -4642,7 +4643,11 @@ impl Niri {
                     } else {
                         due > now
                     };
-                    wake = if due_ahead { due.min(timestamp) } else { timestamp };
+                    wake = if due_ahead {
+                        due.min(timestamp)
+                    } else {
+                        timestamp
+                    };
                 }
                 next_wake = Some(next_wake.map_or(wake, |w| w.min(wake)));
                 self.commit_timer_surfaces.push(weak);
@@ -5481,9 +5486,10 @@ impl Niri {
         // Otherwise, we will render all layer-shell pop-ups and the top layer on top.
         if mon.render_above_top_layer() {
             without_backdrop_halo(|| {
-                self.layout.render_interactive_move_for_output(ctx.r(), output, &mut |elem| {
-                    push(elem.into())
-                })
+                self.layout
+                    .render_interactive_move_for_output(ctx.r(), output, &mut |elem| {
+                        push(elem.into())
+                    })
             });
 
             mon.render_insert_hint_between_workspaces(ctx.renderer, &mut |elem| push(elem.into()));
@@ -5506,9 +5512,10 @@ impl Niri {
             push_normal_from_layer!(Layer::Top);
 
             without_backdrop_halo(|| {
-                self.layout.render_interactive_move_for_output(ctx.r(), output, &mut |elem| {
-                    push(elem.into())
-                })
+                self.layout
+                    .render_interactive_move_for_output(ctx.r(), output, &mut |elem| {
+                        push(elem.into())
+                    })
             });
 
             mon.render_insert_hint_between_workspaces(ctx.renderer, &mut |elem| push(elem.into()));
@@ -6056,7 +6063,8 @@ impl Niri {
         let mut found = false;
 
         if self.layout.any_rendered_tile(output, |tile| {
-            tile.resize_snapshot_is_color_managed() || Self::mapped_has_color_managed_surfaces(tile.window())
+            tile.resize_snapshot_is_color_managed()
+                || Self::mapped_has_color_managed_surfaces(tile.window())
         }) {
             return true;
         }
@@ -6107,15 +6115,13 @@ impl Niri {
         mapped: &Mapped,
     ) -> Option<OutputColorState> {
         let live = self.output_state.get(output).map(|s| &s.color_state);
-        let use_linear = live.is_some_and(|c| c.hdr_active || c.linear_compositing || c.adjusts_sdr_saturation())
+        let use_linear = live
+            .is_some_and(|c| c.hdr_active || c.linear_compositing || c.adjusts_sdr_saturation())
             || Self::mapped_has_color_managed_surfaces(mapped);
         if !use_linear {
             return None;
         }
-        let mut sdr = OutputColorState::new_sdr(
-            live.map(|c| c.sdr_eotf).unwrap_or_default(),
-            8,
-        );
+        let mut sdr = OutputColorState::new_sdr(live.map(|c| c.sdr_eotf).unwrap_or_default(), 8);
         if let Some(live) = live {
             sdr.sdr_saturation = live.sdr_saturation;
             sdr.dithering = live.dithering;
@@ -6146,19 +6152,21 @@ impl Niri {
         let hdr_override = output_state.hdr_override;
         let currently_hdr = output_state.color_state.hdr_active;
 
-        let find_window_hdr_desc = |mapped: &crate::window::Mapped| -> Option<Arc<crate::color::ImageDescription>> {
-            let mut found: Option<Arc<crate::color::ImageDescription>> = None;
-            mapped.window.with_surfaces(|_surface, states| {
-                if found.is_some() {
-                    return;
-                }
-                let cs = crate::protocols::color_representation::get_surface_color_state(states);
-                if let Some(desc) = cs.image_description.filter(|d| d.is_hdr_content()) {
-                    found = Some(desc);
-                }
-            });
-            found
-        };
+        let find_window_hdr_desc =
+            |mapped: &crate::window::Mapped| -> Option<Arc<crate::color::ImageDescription>> {
+                let mut found: Option<Arc<crate::color::ImageDescription>> = None;
+                mapped.window.with_surfaces(|_surface, states| {
+                    if found.is_some() {
+                        return;
+                    }
+                    let cs =
+                        crate::protocols::color_representation::get_surface_color_state(states);
+                    if let Some(desc) = cs.image_description.filter(|d| d.is_hdr_content()) {
+                        found = Some(desc);
+                    }
+                });
+                found
+            };
 
         let mon = self.layout.monitor_for_output(output);
         let fullscreen_window = mon.and_then(|m| m.fullscreen_window_above_top_layer());
@@ -6182,8 +6190,8 @@ impl Niri {
                     passthrough_desc = fullscreen_hdr_desc.clone();
                 }
                 niri_ipc::HdrMode::Auto => {
-                    // 1. Check fullscreen window (supports both explicit `hdr` window-rules
-                    //    for game HDR toggle unlocking and protocol-signaled HDR content like mpv).
+                    // 1. Check fullscreen window (supports both explicit `hdr` window-rules for
+                    //    game HDR toggle unlocking and protocol-signaled HDR content like mpv).
                     if let Some(mapped) = fullscreen_window {
                         match mapped.rules().hdr {
                             Some(niri_config::window_rule::HdrRule::Off) => {}
@@ -6203,8 +6211,8 @@ impl Niri {
                         }
                     }
 
-                    // 2. Check non-fullscreen windows with `hdr true` / `hdr "on"` rule,
-                    //    or any visible HDR surface when `hdr-auto-trigger "any"`.
+                    // 2. Check non-fullscreen windows with `hdr true` / `hdr "on"` rule, or any
+                    //    visible HDR surface when `hdr-auto-trigger "any"`.
                     if !want_hdr {
                         for mapped in self.layout.windows_for_output(output) {
                             let rule = mapped.rules().hdr;
@@ -6252,10 +6260,14 @@ impl Niri {
         // - Leaving HDR when no fullscreen window remains (exited fullscreen, closed player,
         //   switched workspace, or explicit mode=off/override=false) is also immediate.
         // - Leaving HDR while a fullscreen window is still active on this output (e.g. mpv
-        //   switching tracks in a playlist or a game recreating its swapchain) waits 250 ms
-        //   before dropping back to SDR to avoid display blanking / mode flapping.
+        //   switching tracks in a playlist or a game recreating its swapchain) waits 250 ms before
+        //   dropping back to SDR to avoid display blanking / mode flapping.
         if want_hdr {
-            if let Some(token) = self.output_state.get_mut(output).and_then(|s| s.hdr_exit_timer.take()) {
+            if let Some(token) = self
+                .output_state
+                .get_mut(output)
+                .and_then(|s| s.hdr_exit_timer.take())
+            {
                 self.event_loop.remove(token);
             }
         } else if currently_hdr
@@ -6274,7 +6286,9 @@ impl Niri {
                             if let Some(os) = state.niri.output_state.get_mut(&output_clone) {
                                 os.hdr_exit_timer = None;
                             }
-                            state.niri.apply_hdr_after_debounce(&mut state.backend, &output_clone);
+                            state
+                                .niri
+                                .apply_hdr_after_debounce(&mut state.backend, &output_clone);
                             TimeoutAction::Drop
                         },
                     )
@@ -6321,7 +6335,8 @@ impl Niri {
                 let mut hdr = false;
                 mapped.window.with_surfaces(|_surface, states| {
                     if !hdr {
-                        let cs = crate::protocols::color_representation::get_surface_color_state(states);
+                        let cs =
+                            crate::protocols::color_representation::get_surface_color_state(states);
                         if cs.is_hdr() {
                             hdr = true;
                         }
@@ -7828,19 +7843,18 @@ impl Niri {
 
         let scale = Scale::from(output.current_scale().fractional_scale());
         let capture_color = self.capture_color_state_for_output(output);
-        let elements =
-            crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
-                renderer,
-                capture_color.as_ref(),
-                |renderer| {
-                    let ctx = RenderCtx {
-                        renderer,
-                        target: RenderTarget::ScreenCapture,
-                        xray: None,
-                    };
-                    self.render_to_vec(ctx, output, include_pointer)
-                },
-            );
+        let elements = crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
+            renderer,
+            capture_color.as_ref(),
+            |renderer| {
+                let ctx = RenderCtx {
+                    renderer,
+                    target: RenderTarget::ScreenCapture,
+                    xray: None,
+                };
+                self.render_to_vec(ctx, output, include_pointer)
+            },
+        );
         let elements = elements.iter().rev();
         let pixels = render_to_vec_tonemapped(
             renderer,

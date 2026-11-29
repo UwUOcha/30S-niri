@@ -3377,7 +3377,10 @@ mod tests {
             cfg.window_rules[0].hdr,
             Some(crate::window_rule::HdrRule::FullscreenOnly)
         );
-        assert_eq!(cfg.window_rules[0].background_effect.vibrancy.map(|v| v.0), Some(0.3));
+        assert_eq!(
+            cfg.window_rules[0].background_effect.vibrancy.map(|v| v.0),
+            Some(0.3)
+        );
         assert_eq!(
             cfg.window_rules[0]
                 .background_effect
@@ -3385,8 +3388,17 @@ mod tests {
                 .map(|v| v.0),
             Some(0.15)
         );
-        assert_eq!(cfg.window_rules[0].background_effect.brightness.map(|v| v.0), Some(0.9));
-        assert_eq!(cfg.window_rules[0].background_effect.contrast.map(|v| v.0), Some(1.1));
+        assert_eq!(
+            cfg.window_rules[0]
+                .background_effect
+                .brightness
+                .map(|v| v.0),
+            Some(0.9)
+        );
+        assert_eq!(
+            cfg.window_rules[0].background_effect.contrast.map(|v| v.0),
+            Some(1.1)
+        );
         assert_eq!(
             cfg.window_rules[1].hdr,
             Some(crate::window_rule::HdrRule::On)

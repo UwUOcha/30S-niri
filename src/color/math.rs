@@ -209,7 +209,8 @@ impl Primaries {
         );
         let to_lms = m1 * adapt * rgb_to_xyz;
         let from_lms = to_lms.inverse();
-        let to_mat3 = |m: DMat3| Mat3::from_cols(m.x_axis.as_vec3(), m.y_axis.as_vec3(), m.z_axis.as_vec3());
+        let to_mat3 =
+            |m: DMat3| Mat3::from_cols(m.x_axis.as_vec3(), m.y_axis.as_vec3(), m.z_axis.as_vec3());
         (to_mat3(to_lms), to_mat3(from_lms))
     }
 }
@@ -266,11 +267,7 @@ pub fn rgb_to_rgb_matrix(src: Primaries, dst: Primaries, adapt_white: bool) -> M
     };
 
     let m = dst_to_xyz.inverse() * adapt * src_to_xyz;
-    Mat3::from_cols(
-        m.x_axis.as_vec3(),
-        m.y_axis.as_vec3(),
-        m.z_axis.as_vec3(),
-    )
+    Mat3::from_cols(m.x_axis.as_vec3(), m.y_axis.as_vec3(), m.z_axis.as_vec3())
 }
 
 // --- Reference EOTF / OETF & Tone Mapping (f64) ---
@@ -295,7 +292,8 @@ pub fn pq_eotf(e: f64) -> f64 {
     (num / den).powf(1.0 / PQ_M1) * PQ_MAX_NITS
 }
 
-/// SMPTE ST 2084 PQ inverse EOTF (OETF): absolute optical luminance in cd/m² `[0, 10000]` → electrical `[0, 1]`.
+/// SMPTE ST 2084 PQ inverse EOTF (OETF): absolute optical luminance in cd/m² `[0, 10000]` →
+/// electrical `[0, 1]`.
 #[inline]
 pub fn pq_oetf(nits: f64) -> f64 {
     let y = (nits / PQ_MAX_NITS).clamp(0.0, 1.0);
@@ -432,7 +430,9 @@ mod tests {
 
     #[test]
     fn pq_roundtrip_precision() {
-        for &nits in &[0.0, 0.005, 0.1, 1.0, 18.0, 100.0, 203.0, 400.0, 1000.0, 4000.0, 10000.0] {
+        for &nits in &[
+            0.0, 0.005, 0.1, 1.0, 18.0, 100.0, 203.0, 400.0, 1000.0, 4000.0, 10000.0,
+        ] {
             let e = pq_oetf(nits);
             let back = pq_eotf(e);
             assert!(
@@ -459,7 +459,10 @@ mod tests {
         for step in 1..=100 {
             let l = (step as f64 / 100.0) * 4000.0;
             let mapped = bt2390_eetf(l, 0.0, 4000.0, 0.0, 1000.0);
-            assert!(mapped >= prev - 1e-6, "non-monotonic at {l}: {mapped} < {prev}");
+            assert!(
+                mapped >= prev - 1e-6,
+                "non-monotonic at {l}: {mapped} < {prev}"
+            );
             assert!(mapped <= 1000.0 + 1e-3, "exceeded peak at {l}: {mapped}");
             prev = mapped;
         }

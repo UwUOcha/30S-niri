@@ -21,11 +21,11 @@ use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::Fourcc;
+use smithay::backend::drm::colorop::DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE;
 use smithay::backend::drm::compositor::{
     DrmCompositor, FrameError, FrameFlags, PrimaryPlaneElement,
 };
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
-use smithay::backend::drm::colorop::DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE;
 use smithay::backend::drm::{
     CrtcColor, DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType,
     VrrSupport,
@@ -1702,7 +1702,11 @@ impl Tty {
         info!(
             "output {connector_name}: KMS color pipeline HDR {} (CRTC PQ encode: {}, CTM: {}, \
              primary plane pipelines: {}, FP16 render modifiers: {})",
-            if kms_hdr_supported { "available" } else { "unavailable" },
+            if kms_hdr_supported {
+                "available"
+            } else {
+                "unavailable"
+            },
             crtc_color_caps.pq_encode,
             crtc_color_caps.ctm,
             compositor.primary_plane_has_color_pipeline(),
@@ -2186,9 +2190,8 @@ impl Tty {
         // HDR always needs the linear pipeline: the direct path cannot encode PQ, so a failure
         // there keeps the previous frame until `apply_output_hdr` falls back to SDR. SDR extras
         // are optional and degrade to the direct path when the pipeline is unusable.
-        let linear_available =
-            shaders::Shaders::get(&mut renderer).has_color_pipeline()
-                && !surface.linear_scene.is_unavailable();
+        let linear_available = shaders::Shaders::get(&mut renderer).has_color_pipeline()
+            && !surface.linear_scene.is_unavailable();
         if output_color.kms_color_pipeline && !linear_available {
             // Without the color programs the FP16 scene would be filled with unconverted
             // buffers; drop back to SDR like a failed Output Finalize pass does.
@@ -2311,8 +2314,13 @@ impl Tty {
                         Arc::new(output_color.clone()),
                     );
                     let res = match renderer.bind(dmabuf) {
-                        Ok(mut fb) => damage_tracker
-                            .render_output(renderer, &mut fb, age, elements, clear_color),
+                        Ok(mut fb) => damage_tracker.render_output(
+                            renderer,
+                            &mut fb,
+                            age,
+                            elements,
+                            clear_color,
+                        ),
                         Err(err) => Err(smithay::backend::renderer::damage::Error::Rendering(err)),
                     };
                     renderer.as_gles_renderer().clear_color_pipeline();
@@ -2369,7 +2377,9 @@ impl Tty {
                 if !res.is_empty {
                     let gpu_ended = if did_gpu_composite {
                         gpu_frame_start.as_ref().is_some_and(|start| {
-                            surface.gpu_timer.end_gpu(renderer.as_gles_renderer(), start)
+                            surface
+                                .gpu_timer
+                                .end_gpu(renderer.as_gles_renderer(), start)
                         })
                     } else {
                         false
@@ -2921,11 +2931,12 @@ impl Tty {
         color.dithering = dithering;
         color.linear_compositing = linear_compositing;
         color.output_bpc = output_bpc;
-        color.gamma_white_balance = white_balance_from_gamma_ramp(surface.last_gamma_ramp.as_deref());
+        color.gamma_white_balance =
+            white_balance_from_gamma_ramp(surface.last_gamma_ramp.as_deref());
         // The display re-evaluates its HDR mode (blanking on many monitors and TVs) whenever the
-        // infoframe changes, so content metadata is only passed through when HDR turns on. While HDR
-        // stays active (a fullscreen video on an output that was already in HDR, SDR white or night
-        // light changes) the metadata sent at that point is kept.
+        // infoframe changes, so content metadata is only passed through when HDR turns on. While
+        // HDR stays active (a fullscreen video on an output that was already in HDR, SDR white or
+        // night light changes) the metadata sent at that point is kept.
         color.passthrough_hdr_metadata = if !target_hdr {
             None
         } else if surface.applied_hdr_active {
@@ -3010,7 +3021,9 @@ impl Tty {
                                     .replace(NonZeroU64::new(new_blob_id).unwrap())
                                     .filter(|old| old.get() != new_blob_id)
                                 {
-                                    if let Err(err) = device.drm.destroy_property_blob(old_blob.get()) {
+                                    if let Err(err) =
+                                        device.drm.destroy_property_blob(old_blob.get())
+                                    {
                                         warn!("error destroying previous HDR_OUTPUT_METADATA blob: {err:?}");
                                     }
                                 }
@@ -3020,12 +3033,14 @@ impl Tty {
                                     "GPU"
                                 };
                                 if !surface.applied_hdr_active {
-                                    // Clear hardware CRTC gamma LUT while HDR is active so it does not
-                                    // distort PQ wire encoding; white balance moves to the CRTC CTM
-                                    // or the Output Finalize pass.
+                                    // Clear hardware CRTC gamma LUT while HDR is active so it does
+                                    // not distort PQ wire encoding; white balance moves to the CRTC
+                                    // CTM or the Output Finalize pass.
                                     if let Some(gamma_props) = surface.gamma_props.as_ref() {
                                         if let Err(err) = gamma_props.clear_temporary(&device.drm) {
-                                            debug!("failed to clear gamma LUT entering HDR: {err:?}");
+                                            debug!(
+                                                "failed to clear gamma LUT entering HDR: {err:?}"
+                                            );
                                         } else {
                                             surface.gamma_suspended_for_hdr = true;
                                         }
@@ -4410,11 +4425,7 @@ impl<'a> ConnectorProperties<'a> {
 
     fn get_max_bpc(&self) -> Option<u8> {
         if let Ok((info, value)) = self.find(c"max bpc") {
-            if let Some(v) = info
-                .value_type()
-                .convert_value(*value)
-                .as_unsigned_range()
-            {
+            if let Some(v) = info.value_type().convert_value(*value).as_unsigned_range() {
                 return Some(v as u8);
             }
         }
@@ -4441,7 +4452,8 @@ impl<'a> ConnectorProperties<'a> {
                 bail!("max-bpc {target} outside valid range of [{min}, {max}]");
             }
 
-            let property::Value::UnsignedRange(cur) = info.value_type().convert_value(*value) else {
+            let property::Value::UnsignedRange(cur) = info.value_type().convert_value(*value)
+            else {
                 bail!("wrong property type")
             };
 
@@ -4600,7 +4612,10 @@ fn is_nvidia_drm(fd: &DrmDeviceFd) -> bool {
 /// The kernel requires the atomic cap first; `DrmDevice::new` sets it again, which is harmless.
 fn enable_plane_color_pipeline_cap(fd: &DrmDeviceFd) -> bool {
     use smithay::reexports::drm::{ClientCapability, Device as _};
-    if fd.set_client_capability(ClientCapability::Atomic, true).is_err() {
+    if fd
+        .set_client_capability(ClientCapability::Atomic, true)
+        .is_err()
+    {
         return false;
     }
     match drm_ffi::set_capability(fd.as_fd(), DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE, true) {

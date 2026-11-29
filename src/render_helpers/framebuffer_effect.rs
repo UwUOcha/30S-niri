@@ -161,8 +161,10 @@ impl BackdropHaloElement {
             return None;
         }
 
-        let slot = BACKDROP_HALOS
-            .with_borrow(|map| map.get(&(elem.id().clone(), target)).and_then(Weak::upgrade))?;
+        let slot = BACKDROP_HALOS.with_borrow(|map| {
+            map.get(&(elem.id().clone(), target))
+                .and_then(Weak::upgrade)
+        })?;
 
         let (id, commit, pad) = {
             let mut slot = slot.borrow_mut();
@@ -1018,7 +1020,9 @@ impl RenderElement<GlesRenderer> for BackdropHaloElement {
         };
         drop(guard);
 
-        let cached_fbo = Resources::get(frame).map(|r| r.borrow().blit_fbo).unwrap_or(0);
+        let cached_fbo = Resources::get(frame)
+            .map(|r| r.borrow().blit_fbo)
+            .unwrap_or(0);
 
         frame.with_context(|gl| unsafe {
             #[cfg(debug_assertions)]
@@ -1257,9 +1261,7 @@ mod tests {
             Kind::Unspecified,
         );
 
-        let mut out_tex: GlesTexture = renderer
-            .create_buffer(Fourcc::Abgr8888, buf_size)
-            .unwrap();
+        let mut out_tex: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, buf_size).unwrap();
         let mut scene_tex: GlesTexture = renderer
             .create_buffer(Fourcc::Abgr16161616f, buf_size)
             .unwrap();
@@ -1395,8 +1397,8 @@ mod tests {
                 for x in 300..570 {
                     let i = (y * w + x) * 4;
                     for c in 0..3 {
-                        max_interior_diff =
-                            max_interior_diff.max((frame[i + c] as i32 - frames[0][i + c] as i32).abs());
+                        max_interior_diff = max_interior_diff
+                            .max((frame[i + c] as i32 - frames[0][i + c] as i32).abs());
                     }
                 }
             }
@@ -1689,7 +1691,10 @@ mod tests {
             HaloElem::Blur(fb_effect.render(
                 None,
                 RenderParams {
-                    geometry: Rectangle::new(Point::from((300.0, 100.0)), Size::from((200.0, 200.0))),
+                    geometry: Rectangle::new(
+                        Point::from((300.0, 100.0)),
+                        Size::from((200.0, 200.0)),
+                    ),
                     subregion: None,
                     clip: None,
                     scale: 1.0,
@@ -1780,9 +1785,7 @@ mod tests {
         let halo = BackdropHaloElement::for_element(&elem, RenderTarget::Output, scale);
         assert_eq!(halo.is_some(), backdrop_halo);
 
-        let mut out_tex: GlesTexture = renderer
-            .create_buffer(Fourcc::Abgr8888, buf_size)
-            .unwrap();
+        let mut out_tex: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, buf_size).unwrap();
         let mut out_fb = renderer.bind(&mut out_tex).unwrap();
         let mut frame = renderer
             .render(&mut out_fb, out_size, Transform::Normal)
@@ -1823,7 +1826,12 @@ mod tests {
             .unwrap();
         let pixels = renderer.map_texture(&mapping).unwrap();
         let idx = (100 * out_size.w as usize + 151) * 4;
-        [pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]]
+        [
+            pixels[idx],
+            pixels[idx + 1],
+            pixels[idx + 2],
+            pixels[idx + 3],
+        ]
     }
 
     #[test]

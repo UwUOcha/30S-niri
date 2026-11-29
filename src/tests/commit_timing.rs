@@ -241,7 +241,10 @@ fn future_commit_timer_holds_the_commit_and_arms_a_wakeup() {
             .current()
             .buffer_scale
     });
-    assert_eq!(scale, 1, "the timed commit must not be applied before its timestamp");
+    assert_eq!(
+        scale, 1,
+        "the timed commit must not be applied before its timestamp"
+    );
 }
 
 #[test]
@@ -255,7 +258,10 @@ fn past_commit_timer_releases_the_commit_immediately() {
     let surface = compositor.create_surface(&c.qh, ());
     let timer = manager.get_timer(&surface, &c.qh, ());
 
-    set_timestamp(&timer, get_monotonic_time().saturating_sub(Duration::from_secs(1)));
+    set_timestamp(
+        &timer,
+        get_monotonic_time().saturating_sub(Duration::from_secs(1)),
+    );
     surface.commit();
     c.roundtrip(&mut f);
 

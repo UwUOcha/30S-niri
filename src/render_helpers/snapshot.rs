@@ -37,12 +37,24 @@ impl SnapshotCache {
         if let Some((_, image)) = entries.iter().find(|(k, _)| *k == key) {
             return Some(image.clone());
         }
-        let format = if key.scene.is_some() { Fourcc::Abgr16161616f } else { Fourcc::Abgr8888 };
-        let elements: Vec<_> = contents.iter()
+        let format = if key.scene.is_some() {
+            Fourcc::Abgr16161616f
+        } else {
+            Fourcc::Abgr8888
+        };
+        let elements: Vec<_> = contents
+            .iter()
             .map(|b| b.to_render_element(Point::default(), key.scale, 1., Kind::Unspecified))
             .collect();
-        let (texture, _, geo) = render_to_encompassing_texture(renderer, key.scale, Transform::Normal, format, &elements)
-            .map_err(|err| warn!("error rendering snapshot: {err:?}")).ok()?;
+        let (texture, _, geo) = render_to_encompassing_texture(
+            renderer,
+            key.scale,
+            Transform::Normal,
+            format,
+            &elements,
+        )
+        .map_err(|err| warn!("error rendering snapshot: {err:?}"))
+        .ok()?;
         let image = (texture, geo);
         // Display and SDR capture can alternate during one animation.
         if entries.len() == 2 {
@@ -102,15 +114,23 @@ where
     ) -> Option<SnapshotImage> {
         let key = CacheKey {
             context: ctx.renderer.context_id(),
-            scene: ctx.renderer.color_context()
+            scene: ctx
+                .renderer
+                .color_context()
                 .and_then(|c| c.downcast_ref::<crate::color::OutputColorState>())
                 .map(super::color_pipeline::LinearSceneKey::from_output),
             scale,
         };
         if ctx.target.should_block_out(self.block_out_from) {
-            self.blocked_out_texture.render(ctx.renderer, key, &self.blocked_out_contents)
-        } else if let Some(contents) = self.contents_with_blocked_out_bg.as_ref().filter(|_| ctx.target != RenderTarget::Output) {
-            self.texture_with_blocked_out_bg.render(ctx.renderer, key, contents)
+            self.blocked_out_texture
+                .render(ctx.renderer, key, &self.blocked_out_contents)
+        } else if let Some(contents) = self
+            .contents_with_blocked_out_bg
+            .as_ref()
+            .filter(|_| ctx.target != RenderTarget::Output)
+        {
+            self.texture_with_blocked_out_bg
+                .render(ctx.renderer, key, contents)
         } else {
             self.texture.render(ctx.renderer, key, &self.contents)
         }

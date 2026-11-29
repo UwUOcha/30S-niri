@@ -288,9 +288,9 @@ impl<S: knuffel::traits::ErrorSpan> knuffel::Decode<S> for Gaps {
         }
 
         let mut iter_args = node.arguments.iter();
-        let first = iter_args.next().ok_or_else(|| {
-            DecodeError::missing(node, "additional argument `gaps` is required")
-        })?;
+        let first = iter_args
+            .next()
+            .ok_or_else(|| DecodeError::missing(node, "additional argument `gaps` is required"))?;
         let min: FloatOrInt<0, 65535> = knuffel::traits::DecodeScalar::decode(first, ctx)?;
 
         let max = if let Some(second) = iter_args.next() {
