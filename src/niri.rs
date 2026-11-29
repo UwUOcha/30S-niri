@@ -1299,22 +1299,6 @@ impl State {
         self.move_cursor_to_focused_tile(focused)
     }
 
-    /// Warps the cursor after a workspace switch.
-    ///
-    /// A workspace switch is not an explicit window focus change, so `center-xy-always` is
-    /// downgraded to `center-xy`: the cursor stays in place when it is already over the newly
-    /// focused window.
-    pub fn maybe_warp_cursor_after_workspace_switch(&mut self, centered: bool) -> bool {
-        let focused = match self.niri.config.borrow().input.warp_mouse_to_focus {
-            None => return false,
-            Some(inner) => match inner.mode {
-                None if !centered => CenterCoords::Separately,
-                _ => CenterCoords::Both,
-            },
-        };
-        self.move_cursor_to_focused_tile(focused)
-    }
-
     pub fn refresh_pointer_contents(&mut self) {
         // Don't move the mouse pointer while the user is interacting with the tablet, as it causes
         // unwanted jumps for the client.

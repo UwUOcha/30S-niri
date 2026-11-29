@@ -1731,7 +1731,6 @@ impl State {
             }
             Action::FocusWorkspaceDown => {
                 self.niri.layout.switch_workspace_down();
-                self.maybe_warp_cursor_after_workspace_switch(false);
                 self.niri.layer_shell_on_demand_focus = None;
                 // FIXME: granular
                 self.niri.queue_redraw_all();
@@ -1740,7 +1739,6 @@ impl State {
                 if let Some(output) = self.niri.output_under_cursor() {
                     if let Some(mon) = self.niri.layout.monitor_for_output_mut(&output) {
                         mon.switch_workspace_down();
-                        self.maybe_warp_cursor_after_workspace_switch(false);
                         self.niri.layer_shell_on_demand_focus = None;
                         self.niri.queue_redraw(&output);
                     }
@@ -1748,7 +1746,6 @@ impl State {
             }
             Action::FocusWorkspaceUp => {
                 self.niri.layout.switch_workspace_up();
-                self.maybe_warp_cursor_after_workspace_switch(false);
                 self.niri.layer_shell_on_demand_focus = None;
                 // FIXME: granular
                 self.niri.queue_redraw_all();
@@ -1757,7 +1754,6 @@ impl State {
                 if let Some(output) = self.niri.output_under_cursor() {
                     if let Some(mon) = self.niri.layout.monitor_for_output_mut(&output) {
                         mon.switch_workspace_up();
-                        self.maybe_warp_cursor_after_workspace_switch(false);
                         self.niri.layer_shell_on_demand_focus = None;
                         self.niri.queue_redraw(&output);
                     }
@@ -1771,8 +1767,10 @@ impl State {
                 if let Some(output) = output {
                     self.niri.layout.focus_output(&output);
                     self.niri.layout.switch_workspace(index);
-                    if !self.maybe_warp_cursor_after_workspace_switch(true)
-                        && self.niri.output_under_cursor().as_ref() != Some(&output)
+                    // Only move the cursor when the workspace lives on another output, so that
+                    // the cursor follows the focused monitor.
+                    if self.niri.output_under_cursor().as_ref() != Some(&output)
+                        && !self.maybe_warp_cursor_to_focus_centered()
                     {
                         self.move_cursor_to_output(&output);
                     }
@@ -1783,7 +1781,6 @@ impl State {
                     } else {
                         self.niri.layout.switch_workspace(index);
                     }
-                    self.maybe_warp_cursor_after_workspace_switch(false);
                 }
                 self.niri.layer_shell_on_demand_focus = None;
 
@@ -1792,7 +1789,6 @@ impl State {
             }
             Action::FocusWorkspacePrevious => {
                 self.niri.layout.switch_workspace_previous();
-                self.maybe_warp_cursor_after_workspace_switch(false);
                 self.niri.layer_shell_on_demand_focus = None;
                 // FIXME: granular
                 self.niri.queue_redraw_all();
