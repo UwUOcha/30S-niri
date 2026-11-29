@@ -2922,7 +2922,17 @@ impl Tty {
         color.linear_compositing = linear_compositing;
         color.output_bpc = output_bpc;
         color.gamma_white_balance = white_balance_from_gamma_ramp(surface.last_gamma_ramp.as_deref());
-        color.passthrough_hdr_metadata = if target_hdr { passthrough_meta } else { None };
+        // The display re-evaluates its HDR mode (blanking on many monitors and TVs) whenever the
+        // infoframe changes, so content metadata is only passed through when HDR turns on. While HDR
+        // stays active (a fullscreen video on an output that was already in HDR, SDR white or night
+        // light changes) the metadata sent at that point is kept.
+        color.passthrough_hdr_metadata = if !target_hdr {
+            None
+        } else if surface.applied_hdr_active {
+            output_state.color_state.passthrough_hdr_metadata
+        } else {
+            passthrough_meta
+        };
 
         let desired_drm_meta = color.drm_hdr_metadata();
 
@@ -2947,8 +2957,19 @@ impl Tty {
         if needs_drm_update {
             if target_hdr {
                 let meta = desired_drm_meta.unwrap();
-                let drm_struct = meta.to_drm_blob_struct();
-                match device.drm.create_property_blob(&drm_struct) {
+                let metadata_changed =
+                    !surface.applied_hdr_active || surface.applied_hdr_metadata != Some(meta);
+                // Keep the connector state as is when only the CRTC color changes.
+                let reused_blob = surface
+                    .hdr_metadata_blob
+                    .filter(|_| !metadata_changed)
+                    .map(|blob| property::Value::Blob(blob.get()));
+                let blob_created = reused_blob.is_none();
+                let blob = match reused_blob {
+                    Some(blob) => Ok(blob),
+                    None => device.drm.create_property_blob(&meta.to_drm_blob_struct()),
+                };
+                match blob {
                     Ok(property::Value::Blob(new_blob_id)) => {
                         let mut result = None;
                         if want_kms {
@@ -2984,8 +3005,10 @@ impl Tty {
 
                         match result {
                             Ok((needs_modeset, kms)) => {
-                                if let Some(old_blob) =
-                                    surface.hdr_metadata_blob.replace(NonZeroU64::new(new_blob_id).unwrap())
+                                if let Some(old_blob) = surface
+                                    .hdr_metadata_blob
+                                    .replace(NonZeroU64::new(new_blob_id).unwrap())
+                                    .filter(|old| old.get() != new_blob_id)
                                 {
                                     if let Err(err) = device.drm.destroy_property_blob(old_blob.get()) {
                                         warn!("error destroying previous HDR_OUTPUT_METADATA blob: {err:?}");
@@ -3021,6 +3044,16 @@ impl Tty {
                                         "output {}: HDR encoding moved to {}",
                                         surface.name.connector, encoding
                                     );
+                                } else if needs_modeset {
+                                    warn!(
+                                        "output {}: HDR output update needs a modeset (metadata changed: {metadata_changed})",
+                                        surface.name.connector
+                                    );
+                                } else {
+                                    debug!(
+                                        "output {}: HDR output updated (metadata changed: {metadata_changed}, SDR white {:.0} cd/m²)",
+                                        surface.name.connector, sdr_max_luminance
+                                    );
                                 }
                                 surface.applied_hdr_active = true;
                                 surface.applied_hdr_metadata = Some(meta);
@@ -3038,7 +3071,9 @@ impl Tty {
                                     "output {}: failed to enable HDR via atomic DRM commit: {err:?}",
                                     surface.name.connector
                                 );
-                                let _ = device.drm.destroy_property_blob(new_blob_id);
+                                if blob_created {
+                                    let _ = device.drm.destroy_property_blob(new_blob_id);
+                                }
                             }
                         }
                     }

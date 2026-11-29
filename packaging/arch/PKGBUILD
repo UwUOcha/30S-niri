@@ -1,6 +1,6 @@
 pkgname=niri-fork
 pkgver=26.04.fork1
-pkgrel=18
+pkgrel=19
 pkgdesc='Personal fork of niri with full HDR/Auto-HDR, linear FP16 compositing, frosted-glass blur vibrancy, NVIDIA fixes, free camera, view lock, center-first-column, and OLED randomization'
 arch=('x86_64' 'x86_64_v3')
 url='https://github.com/niri-wm/niri'
