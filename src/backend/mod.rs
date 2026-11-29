@@ -101,9 +101,17 @@ impl Backend {
         niri: &mut Niri,
         output: &Output,
         target_presentation_time: Duration,
+        scheduled_target: Option<Duration>,
+        redraw_start: Duration,
     ) -> RenderResult {
         match self {
-            Backend::Tty(tty) => tty.render(niri, output, target_presentation_time),
+            Backend::Tty(tty) => tty.render(
+                niri,
+                output,
+                target_presentation_time,
+                scheduled_target,
+                redraw_start,
+            ),
             Backend::Winit(winit) => winit.render(niri, output),
             Backend::Headless(headless) => headless.render(niri, output),
         }

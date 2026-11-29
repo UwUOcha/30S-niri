@@ -85,6 +85,7 @@ use crate::render_helpers::color_pipeline::{
     LinearSceneBuffer, OverlayPlanePolicy,
 };
 use crate::render_helpers::debug::draw_damage;
+use crate::render_helpers::gpu_timer::GpuRenderTimer;
 use crate::render_helpers::renderer::AsGlesRenderer;
 use crate::render_helpers::{resources, shaders, RenderCtx, RenderTarget};
 use crate::utils::{get_monotonic_time, is_laptop_panel, logical_output, PanelOrientation};
@@ -140,10 +141,18 @@ pub type TtyFrame<'render, 'frame, 'buffer> = MultiFrame<
 
 pub type TtyRendererError<'render> = <TtyRenderer<'render> as RendererSuper>::Error;
 
+struct SubmittedFrameData {
+    presentation_feedbacks: OutputPresentationFeedback,
+    target_presentation_time: Duration,
+    scheduled_target: Option<Duration>,
+    vrr_at_submit: bool,
+    fifo_barriers: Vec<(Barrier, Client)>,
+}
+
 type GbmDrmCompositor = DrmCompositor<
     GbmAllocator<DeviceFd>,
     GbmFramebufferExporter<DeviceFd>,
-    (OutputPresentationFeedback, Duration, Vec<(Barrier, Client)>),
+    SubmittedFrameData,
     DeviceFd,
 >;
 
@@ -413,6 +422,8 @@ struct Surface {
     /// Timer to release a retired direct-scanout Wayland buffer after one refresh interval
     /// so double-buffered or idle clients never stall when `keep_previous_frame_buffer` is active.
     previous_wayland_buffer_timer: Option<RegistrationToken>,
+    /// Non-blocking GPU timestamp timer measuring compositor render duration.
+    gpu_timer: GpuRenderTimer,
     /// Tracy frame that goes from vblank to vblank.
     vblank_frame: Option<tracy_client::Frame>,
     /// Frame name for the VBlank frame.
@@ -810,6 +821,9 @@ impl Tty {
                 self.refresh_ipc_outputs(niri);
 
                 niri.notify_activity();
+                for state in niri.output_state.values_mut() {
+                    state.frame_clock.invalidate_phase();
+                }
                 niri.monitors_active = true;
                 self.set_monitors_active(true);
                 niri.queue_redraw_all();
@@ -1674,6 +1688,7 @@ impl Tty {
             gamma_props,
             pending_gamma_change: None,
             previous_wayland_buffer_timer: None,
+            gpu_timer: GpuRenderTimer::new(),
             vblank_frame: None,
             vblank_frame_name,
             time_since_presentation_plot_name,
@@ -1710,7 +1725,7 @@ impl Tty {
             return;
         };
 
-        let Some(surface) = device.surfaces.remove(&crtc) else {
+        let Some(mut surface) = device.surfaces.remove(&crtc) else {
             debug!("disconnecting connector for crtc: {crtc:?}");
 
             if let Some((conn, _)) = device
@@ -1745,6 +1760,9 @@ impl Tty {
         }
         if let Some(blob) = surface.hdr_metadata_blob {
             let _ = device.drm.destroy_property_blob(blob.get());
+        }
+        if let Ok(mut renderer) = self.gpu_manager.single_renderer(&self.primary_render_node) {
+            surface.gpu_timer.cleanup(renderer.as_gles_renderer());
         }
 
         let output = niri
@@ -1878,9 +1896,10 @@ impl Tty {
         let redraw_needed = match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
             RedrawState::WaitingForVBlank { redraw_needed } => redraw_needed,
             state @ (RedrawState::Idle
-            | RedrawState::Queued
+            | RedrawState::Queued { .. }
             | RedrawState::WaitingForEstimatedVBlank(_)
-            | RedrawState::WaitingForEstimatedVBlankAndQueued(_)) => {
+            | RedrawState::WaitingForEstimatedVBlankAndQueued(_)
+            | RedrawState::WaitingForRenderTimer { .. }) => {
                 // This is an error!() because it shouldn't happen, but on some systems it somehow
                 // does. Kernel sending rogue vblank events?
                 //
@@ -1893,7 +1912,8 @@ impl Tty {
 
                 // Remove the leftover timer.
                 if let RedrawState::WaitingForEstimatedVBlank(token)
-                | RedrawState::WaitingForEstimatedVBlankAndQueued(token) = state
+                | RedrawState::WaitingForEstimatedVBlankAndQueued(token)
+                | RedrawState::WaitingForRenderTimer { token, .. } = state
                 {
                     niri.event_loop.remove(token);
                 }
@@ -1903,8 +1923,17 @@ impl Tty {
         };
 
         // Mark the last frame as submitted.
+        let mut submitted_meta = None;
         match surface.compositor.frame_submitted() {
-            Ok((mut feedback, target_presentation_time, fifo_barriers)) => {
+            Ok(SubmittedFrameData {
+                presentation_feedbacks: mut feedback,
+                target_presentation_time,
+                scheduled_target,
+                vrr_at_submit,
+                fifo_barriers,
+            }) => {
+                submitted_meta = Some((scheduled_target, vrr_at_submit));
+
                 let refresh = match refresh_interval {
                     Some(refresh) => {
                         if output_state.frame_clock.vrr() {
@@ -1980,7 +2009,24 @@ impl Tty {
         }
         output_state.last_drm_sequence = Some(meta.sequence);
 
-        output_state.frame_clock.presented(presentation_time);
+        // Collect completed GPU render timestamps before updating the frame clock and scheduling
+        // the next frame so the just-presented frame's GPU time is already accounted for.
+        if surface.gpu_timer.has_pending() {
+            if let Ok(mut renderer) = self.gpu_manager.single_renderer(&self.primary_render_node) {
+                surface.gpu_timer.collect(renderer.as_gles_renderer(), |d| {
+                    output_state.frame_clock.record_render_time(d);
+                });
+            }
+        }
+
+        let (scheduled_target, vrr_at_submit) =
+            submitted_meta.unwrap_or((None, output_state.frame_clock.vrr()));
+        output_state.frame_clock.presented(
+            presentation_time,
+            scheduled_target,
+            vrr_at_submit,
+            presentation_mode == Some(PresentationMode::Async),
+        );
 
         // A vblank moves the next presentation time on by a refresh, which may make pending
         // `wp_commit_timer_v1` commits due. Release them before this vblank's redraw instead of
@@ -2031,6 +2077,8 @@ impl Tty {
         niri: &mut Niri,
         output: &Output,
         target_presentation_time: Duration,
+        scheduled_target: Option<Duration>,
+        redraw_start: Duration,
     ) -> RenderResult {
         let span = tracy_client::span!("Tty::render");
 
@@ -2070,6 +2118,16 @@ impl Tty {
                 return rv;
             }
         };
+
+        if surface.gpu_timer.has_pending() {
+            let output_state = niri.output_state.get_mut(output).unwrap();
+            surface.gpu_timer.collect(renderer.as_gles_renderer(), |d| {
+                output_state.frame_clock.record_render_time(d);
+            });
+        }
+        let gpu_frame_start = surface
+            .gpu_timer
+            .begin(renderer.as_gles_renderer(), redraw_start);
 
         let output_color = niri.output_state.get(output).unwrap().color_state.clone();
         // HDR always needs the linear pipeline: the direct path cannot encode PQ, so a failure
@@ -2172,6 +2230,8 @@ impl Tty {
         // Hand them over to the DRM.
         let drm_compositor = &mut surface.compositor;
         let linear_scene = &mut surface.linear_scene;
+        let mut did_gpu_composite = false;
+        let did_gpu_composite_ref = &mut did_gpu_composite;
         match drm_compositor.render_frame_with::<_, _, _>(
             &mut renderer,
             &elements,
@@ -2179,7 +2239,7 @@ impl Tty {
             flags,
             presentation_mode,
             |renderer, damage_tracker, dmabuf, age, elements, clear_color| {
-                if use_linear_pipeline {
+                let res = if use_linear_pipeline {
                     // Use static TPDF IGN spatial dithering (frame_index = 0) so dark desktop UI
                     // never shimmers temporally on high-refresh OLED panels.
                     linear_scene.render_and_finalize(
@@ -2198,10 +2258,16 @@ impl Tty {
                         .bind(dmabuf)
                         .map_err(smithay::backend::renderer::damage::Error::Rendering)?;
                     damage_tracker.render_output(renderer, &mut fb, age, elements, clear_color)
+                };
+                if res.as_ref().is_ok_and(|r| r.damage.is_some()) {
+                    *did_gpu_composite_ref = true;
                 }
+                res
             },
         ) {
             Ok(res) => {
+                let is_direct_scanout =
+                    matches!(res.primary_element, PrimaryPlaneElement::Element(_));
                 let needs_sync = res.needs_sync()
                     || self
                         .config
@@ -2209,7 +2275,7 @@ impl Tty {
                         .debug
                         .wait_for_frame_completion_before_queueing;
                 if needs_sync {
-                    if let PrimaryPlaneElement::Swapchain(element) = res.primary_element {
+                    if let PrimaryPlaneElement::Swapchain(element) = &res.primary_element {
                         let _span = tracy_client::span!("wait for completion");
                         if let Err(err) = element.sync.wait() {
                             warn!("error waiting for frame completion: {err:?}");
@@ -2223,29 +2289,54 @@ impl Tty {
                 }
 
                 if !res.is_empty {
+                    let gpu_ended = if did_gpu_composite {
+                        gpu_frame_start.as_ref().is_some_and(|start| {
+                            surface.gpu_timer.end_gpu(renderer.as_gles_renderer(), start)
+                        })
+                    } else {
+                        false
+                    };
+
                     let presentation_feedbacks =
                         niri.take_presentation_feedbacks(output, &res.states);
                     let fifo_barriers = niri.get_fifo_barriers(output);
-                    let data = (
+                    let vrr_at_submit = niri.output_state.get(output).unwrap().frame_clock.vrr();
+                    let data = SubmittedFrameData {
                         presentation_feedbacks,
                         target_presentation_time,
+                        scheduled_target,
+                        vrr_at_submit,
                         fifo_barriers,
-                    );
+                    };
 
                     match drm_compositor.queue_frame(data) {
                         Ok(()) => {
+                            let cpu_total = get_monotonic_time().saturating_sub(redraw_start);
                             let output_state = niri.output_state.get_mut(output).unwrap();
+                            if gpu_ended {
+                                surface
+                                    .gpu_timer
+                                    .commit_pending(gpu_frame_start.unwrap(), cpu_total);
+                            } else if is_direct_scanout || (did_gpu_composite && needs_sync) {
+                                // Direct scanout runs no compositor GPU shaders, and `needs_sync`
+                                // already waited for GPU completion, so `cpu_total` is complete.
+                                // Hardware-cursor-only updates are intentionally skipped so they
+                                // do not flush compositing durations out of the sliding window.
+                                output_state.frame_clock.record_render_time(cpu_total);
+                            }
+
                             let new_state = RedrawState::WaitingForVBlank {
                                 redraw_needed: false,
                             };
                             match mem::replace(&mut output_state.redraw_state, new_state) {
                                 RedrawState::Idle => unreachable!(),
-                                RedrawState::Queued => (),
+                                RedrawState::Queued { .. } => (),
                                 RedrawState::WaitingForVBlank { .. } => unreachable!(),
                                 RedrawState::WaitingForEstimatedVBlank(_) => unreachable!(),
                                 RedrawState::WaitingForEstimatedVBlankAndQueued(token) => {
                                     niri.event_loop.remove(token);
                                 }
+                                RedrawState::WaitingForRenderTimer { .. } => unreachable!(),
                             };
 
                             // We queued this frame successfully, so the current client buffers were
