@@ -25,8 +25,10 @@ use smithay::backend::drm::compositor::{
     DrmCompositor, FrameError, FrameFlags, PrimaryPlaneElement,
 };
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
+use smithay::backend::drm::colorop::DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE;
 use smithay::backend::drm::{
-    DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType, VrrSupport,
+    CrtcColor, DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType,
+    VrrSupport,
 };
 use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLContext, EGLDevice, EGLDisplay};
@@ -414,6 +416,18 @@ struct Surface {
     hdr_metadata_blob: Option<NonZeroU64>,
     applied_hdr_active: bool,
     applied_hdr_metadata: Option<HdrStaticMetadataInfo>,
+    /// HDR can run in KMS color pipeline mode (FP16 scanout, CRTC PQ encoding).
+    kms_hdr_supported: bool,
+    /// KMS color pipeline mode failed on this output; HDR uses the Output Finalize pass.
+    kms_hdr_failed: bool,
+    /// The committed HDR state uses KMS color pipeline mode.
+    applied_kms_hdr: bool,
+    /// The committed post-blending CRTC color stage.
+    applied_crtc_color: CrtcColor,
+    /// Swapchain format and modifiers outside KMS color pipeline mode.
+    sdr_format: (Fourcc, Vec<Modifier>),
+    /// FP16 modifiers the renderer can draw to, for KMS color pipeline mode.
+    fp16_modifiers: Vec<Modifier>,
     gamma_suspended_for_hdr: bool,
     last_gamma_ramp: Option<Vec<u16>>,
     gamma_props: Option<GammaProps>,
@@ -767,6 +781,8 @@ impl Tty {
                         let was_hdr = surface.applied_hdr_active;
                         surface.applied_hdr_active = false;
                         surface.applied_hdr_metadata = None;
+                        surface.applied_kms_hdr = false;
+                        surface.kms_hdr_failed = false;
                         surface.linear_scene.clear();
 
                         if let Ok(mut props) =
@@ -865,6 +881,16 @@ impl Tty {
             self.session.open(path, open_flags)
         }?;
         let device_fd = DrmDeviceFd::new(DeviceFd::from(fd));
+
+        // KMS plane color pipelines are only visible to clients that ask for them before the
+        // device's properties are read. They also replace COLOR_ENCODING / COLOR_RANGE, so only
+        // opt in where the YCbCr path through the pipeline is known to work.
+        let color_pipeline_cap = !self.config.borrow().debug.disable_kms_color_pipeline
+            && is_nvidia_drm(&device_fd)
+            && enable_plane_color_pipeline_cap(&device_fd);
+        if color_pipeline_cap {
+            debug!("enabled KMS plane color pipelines on {node}");
+        }
 
         let (drm, drm_notifier) = {
             let _span = tracy_client::span!("DrmDevice::new");
@@ -1662,6 +1688,27 @@ impl Tty {
 
         let vrr_enabled = compositor.vrr_enabled();
 
+        let sdr_format = (compositor.format(), compositor.modifiers().to_vec());
+        let fp16_modifiers: Vec<Modifier> = render_formats
+            .iter()
+            .filter(|format| format.code == Fourcc::Abgr16161616f)
+            .map(|format| format.modifier)
+            .collect();
+        let crtc_color_caps = compositor.crtc_color_caps();
+        let kms_hdr_supported = !self.config.borrow().debug.disable_kms_color_pipeline
+            && crtc_color_caps.pq_encode
+            && compositor.primary_plane_has_color_pipeline()
+            && !fp16_modifiers.is_empty();
+        info!(
+            "output {connector_name}: KMS color pipeline HDR {} (CRTC PQ encode: {}, CTM: {}, \
+             primary plane pipelines: {}, FP16 render modifiers: {})",
+            if kms_hdr_supported { "available" } else { "unavailable" },
+            crtc_color_caps.pq_encode,
+            crtc_color_caps.ctm,
+            compositor.primary_plane_has_color_pipeline(),
+            fp16_modifiers.len(),
+        );
+
         let vblank_frame_name =
             tracy_client::FrameName::new_leak(format!("vblank on {connector_name}"));
         let time_since_presentation_plot_name = tracy_client::PlotName::new_leak(format!(
@@ -1683,6 +1730,12 @@ impl Tty {
             hdr_metadata_blob: None,
             applied_hdr_active: false,
             applied_hdr_metadata: None,
+            kms_hdr_supported,
+            kms_hdr_failed: false,
+            applied_kms_hdr: false,
+            applied_crtc_color: CrtcColor::default(),
+            sdr_format,
+            fp16_modifiers,
             gamma_suspended_for_hdr: false,
             last_gamma_ramp: None,
             gamma_props,
@@ -2136,6 +2189,15 @@ impl Tty {
         let linear_available =
             shaders::Shaders::get(&mut renderer).has_color_pipeline()
                 && !surface.linear_scene.is_unavailable();
+        if output_color.kms_color_pipeline && !linear_available {
+            // Without the color programs the FP16 scene would be filled with unconverted
+            // buffers; drop back to SDR like a failed Output Finalize pass does.
+            if !surface.linear_scene.is_unavailable() {
+                warn!("color programs unavailable, cannot composite the linear HDR scene");
+                surface.linear_scene.mark_unavailable();
+            }
+            return rv;
+        }
         let use_linear_pipeline = output_color.hdr_active
             || (linear_available
                 && (output_color.linear_compositing
@@ -2228,6 +2290,7 @@ impl Tty {
         };
 
         // Hand them over to the DRM.
+        let kms_color_pipeline = output_color.kms_color_pipeline;
         let drm_compositor = &mut surface.compositor;
         let linear_scene = &mut surface.linear_scene;
         let mut did_gpu_composite = false;
@@ -2239,7 +2302,22 @@ impl Tty {
             flags,
             presentation_mode,
             |renderer, damage_tracker, dmabuf, age, elements, clear_color| {
-                let res = if use_linear_pipeline {
+                let res = if kms_color_pipeline {
+                    // The display engine encodes PQ, so the linear scene goes straight into the
+                    // FP16 swapchain buffer without an Output Finalize pass.
+                    linear_scene.clear();
+                    activate_linear_color_pipeline(
+                        renderer.as_gles_renderer(),
+                        Arc::new(output_color.clone()),
+                    );
+                    let res = match renderer.bind(dmabuf) {
+                        Ok(mut fb) => damage_tracker
+                            .render_output(renderer, &mut fb, age, elements, clear_color),
+                        Err(err) => Err(smithay::backend::renderer::damage::Error::Rendering(err)),
+                    };
+                    renderer.as_gles_renderer().clear_color_pipeline();
+                    res
+                } else if use_linear_pipeline {
                     // Use static TPDF IGN spatial dithering (frame_index = 0) so dark desktop UI
                     // never shimmers temporally on high-refresh OLED panels.
                     linear_scene.render_and_finalize(
@@ -2352,6 +2430,14 @@ impl Tty {
                         }
                         Err(err) => {
                             warn!("error queueing frame: {err}");
+                            if kms_color_pipeline {
+                                fall_back_from_kms_color_pipeline(
+                                    niri,
+                                    output,
+                                    &surface.name.connector,
+                                    &mut surface.kms_hdr_failed,
+                                );
+                            }
 
                             // This error can happen when we're trying to lock the session while on
                             // another TTY, switch to this TTY, then try to draw the first red
@@ -2370,6 +2456,14 @@ impl Tty {
             Err(err) => {
                 // Can fail if we switched to a different TTY.
                 warn!("error rendering frame: {err}");
+                if kms_color_pipeline && device.drm.is_active() {
+                    fall_back_from_kms_color_pipeline(
+                        niri,
+                        output,
+                        &surface.name.connector,
+                        &mut surface.kms_hdr_failed,
+                    );
+                }
             }
         }
 
@@ -2758,7 +2852,9 @@ impl Tty {
             .cloned()
             .unwrap_or_default();
 
-        let output_bpc: u8 = match surface.compositor.format() {
+        // The wire depth follows the SDR swapchain: KMS color pipeline mode scans out FP16 but
+        // the connector keeps its bit depth.
+        let output_bpc: u8 = match surface.sdr_format.0 {
             Fourcc::Abgr2101010
             | Fourcc::Xbgr2101010
             | Fourcc::Argb2101010
@@ -2830,10 +2926,23 @@ impl Tty {
 
         let desired_drm_meta = color.drm_hdr_metadata();
 
+        // KMS color pipeline mode: the display engine encodes PQ from the linear FP16 scene.
+        let want_kms = target_hdr && surface.kms_hdr_supported && !surface.kms_hdr_failed;
+        let desired_crtc_color = if want_kms {
+            CrtcColor {
+                pq_divisor: Some(color.crtc_pq_divisor()),
+                ctm: color.crtc_ctm(),
+            }
+        } else {
+            CrtcColor::default()
+        };
+
         let mut drm_changed = false;
         let needs_drm_update = self.session.is_active()
             && (target_hdr != surface.applied_hdr_active
-                || (target_hdr && desired_drm_meta != surface.applied_hdr_metadata));
+                || (target_hdr && desired_drm_meta != surface.applied_hdr_metadata)
+                || (target_hdr && want_kms != surface.applied_kms_hdr)
+                || desired_crtc_color != surface.applied_crtc_color);
 
         if needs_drm_update {
             if target_hdr {
@@ -2841,12 +2950,40 @@ impl Tty {
                 let drm_struct = meta.to_drm_blob_struct();
                 match device.drm.create_property_blob(&drm_struct) {
                     Ok(property::Value::Blob(new_blob_id)) => {
-                        match surface.compositor.set_hdr_properties(
-                            surface.connector,
-                            caps.colorspace_bt2020_rgb,
-                            Some(new_blob_id),
-                        ) {
-                            Ok(needs_modeset) => {
+                        let mut result = None;
+                        if want_kms {
+                            match apply_wire_encoding(
+                                surface,
+                                &device.allocator,
+                                true,
+                                caps.colorspace_bt2020_rgb,
+                                Some(new_blob_id),
+                                desired_crtc_color,
+                            ) {
+                                Ok(needs_modeset) => result = Some(Ok((needs_modeset, true))),
+                                Err(err) => {
+                                    warn!(
+                                        "output {}: KMS color pipeline HDR failed, encoding on the GPU instead: {err:?}",
+                                        surface.name.connector
+                                    );
+                                    surface.kms_hdr_failed = true;
+                                }
+                            }
+                        }
+                        let result = result.unwrap_or_else(|| {
+                            apply_wire_encoding(
+                                surface,
+                                &device.allocator,
+                                false,
+                                caps.colorspace_bt2020_rgb,
+                                Some(new_blob_id),
+                                CrtcColor::default(),
+                            )
+                            .map(|needs_modeset| (needs_modeset, false))
+                        });
+
+                        match result {
+                            Ok((needs_modeset, kms)) => {
                                 if let Some(old_blob) =
                                     surface.hdr_metadata_blob.replace(NonZeroU64::new(new_blob_id).unwrap())
                                 {
@@ -2854,9 +2991,15 @@ impl Tty {
                                         warn!("error destroying previous HDR_OUTPUT_METADATA blob: {err:?}");
                                     }
                                 }
+                                let encoding = if kms {
+                                    "display engine (KMS color pipeline)"
+                                } else {
+                                    "GPU"
+                                };
                                 if !surface.applied_hdr_active {
                                     // Clear hardware CRTC gamma LUT while HDR is active so it does not
-                                    // distort PQ wire encoding; linear white-balance runs in Output Finalize.
+                                    // distort PQ wire encoding; white balance moves to the CRTC CTM
+                                    // or the Output Finalize pass.
                                     if let Some(gamma_props) = surface.gamma_props.as_ref() {
                                         if let Err(err) = gamma_props.clear_temporary(&device.drm) {
                                             debug!("failed to clear gamma LUT entering HDR: {err:?}");
@@ -2865,16 +3008,29 @@ impl Tty {
                                         }
                                     }
                                     info!(
-                                        "output {}: HDR enabled (BT.2020 PQ, {} bpc, peak {:.0} cd/m², SDR white {:.0} cd/m², modeset={})",
+                                        "output {}: HDR enabled (BT.2020 PQ, {} bpc, peak {:.0} cd/m², SDR white {:.0} cd/m², encoding on {}, modeset={})",
                                         surface.name.connector,
                                         output_bpc,
                                         max_luminance,
                                         sdr_max_luminance,
+                                        encoding,
                                         needs_modeset,
+                                    );
+                                } else if kms != surface.applied_kms_hdr {
+                                    info!(
+                                        "output {}: HDR encoding moved to {}",
+                                        surface.name.connector, encoding
                                     );
                                 }
                                 surface.applied_hdr_active = true;
                                 surface.applied_hdr_metadata = Some(meta);
+                                surface.applied_kms_hdr = kms;
+                                surface.applied_crtc_color = if kms {
+                                    desired_crtc_color
+                                } else {
+                                    CrtcColor::default()
+                                };
+                                surface.linear_scene.clear();
                                 drm_changed = true;
                             }
                             Err(err) => {
@@ -2898,10 +3054,14 @@ impl Tty {
                 }
             } else {
                 let default_cs = caps.colorspace_default.or(Some(0));
-                match surface
-                    .compositor
-                    .set_hdr_properties(surface.connector, default_cs, Some(0))
-                {
+                match apply_wire_encoding(
+                    surface,
+                    &device.allocator,
+                    false,
+                    default_cs,
+                    Some(0),
+                    CrtcColor::default(),
+                ) {
                     Ok(needs_modeset) => {
                         if let Some(old_blob) = surface.hdr_metadata_blob.take() {
                             if let Err(err) = device.drm.destroy_property_blob(old_blob.get()) {
@@ -2924,6 +3084,8 @@ impl Tty {
                         }
                         surface.applied_hdr_active = false;
                         surface.applied_hdr_metadata = None;
+                        surface.applied_kms_hdr = false;
+                        surface.applied_crtc_color = CrtcColor::default();
                         drm_changed = true;
                     }
                     Err(err) => {
@@ -2943,6 +3105,7 @@ impl Tty {
         {
             return;
         }
+        color.kms_color_pipeline = surface.applied_hdr_active && surface.applied_kms_hdr;
         let desc_changed = color.rebuild_image_descriptions();
         let visual_changed = color != output_state.color_state;
         output_state.color_state = color;
@@ -4318,6 +4481,100 @@ fn set_connector_properties(
 fn is_vrr_capable(device: &DrmDevice, connector: connector::Handle) -> Option<bool> {
     let (_, info, value) = find_drm_property(device, connector, "vrr_capable")?;
     info.value_type().convert_value(value).as_boolean()
+}
+
+/// Switches the swapchain to the format of the wire encoding (FP16 for KMS color pipeline mode)
+/// and stages the connector and CRTC color properties for the next frame. Restores the previous
+/// format when the properties are refused.
+fn apply_wire_encoding(
+    surface: &mut Surface,
+    allocator: &GbmAllocator<DeviceFd>,
+    kms: bool,
+    colorspace: Option<u64>,
+    hdr_metadata_blob: Option<u64>,
+    crtc_color: CrtcColor,
+) -> anyhow::Result<bool> {
+    let (format, modifiers) = if kms {
+        (Fourcc::Abgr16161616f, surface.fp16_modifiers.clone())
+    } else {
+        surface.sdr_format.clone()
+    };
+    let previous_format = surface.compositor.format();
+    let previous_modifiers = surface.compositor.modifiers().to_vec();
+    if previous_format != format {
+        surface
+            .compositor
+            .set_format(allocator.clone(), format, modifiers)
+            .map_err(|err| anyhow!("error switching the swapchain to {format:?}: {err:?}"))?;
+    }
+
+    match surface.compositor.set_output_color_properties(
+        surface.connector,
+        colorspace,
+        hdr_metadata_blob,
+        crtc_color,
+    ) {
+        Ok(needs_modeset) => Ok(needs_modeset),
+        Err(err) => {
+            if surface.compositor.format() != previous_format {
+                if let Err(err) = surface.compositor.set_format(
+                    allocator.clone(),
+                    previous_format,
+                    previous_modifiers,
+                ) {
+                    warn!("error restoring the swapchain format: {err:?}");
+                }
+            }
+            Err(anyhow!("error setting output color properties: {err:?}"))
+        }
+    }
+}
+
+/// Gives up on KMS color pipeline mode for an output after a failed frame and re-applies HDR
+/// with GPU encoding.
+fn fall_back_from_kms_color_pipeline(
+    niri: &mut Niri,
+    output: &Output,
+    connector: &str,
+    kms_hdr_failed: &mut bool,
+) {
+    if *kms_hdr_failed {
+        return;
+    }
+    warn!(
+        "output {connector}: frame failed in KMS color pipeline mode, encoding HDR on the GPU from now on"
+    );
+    *kms_hdr_failed = true;
+    let output = output.clone();
+    niri.event_loop.insert_idle(move |state| {
+        if state.niri.output_state.contains_key(&output) {
+            state.niri.refresh_output_hdr(&mut state.backend, &output);
+        }
+    });
+}
+
+fn is_nvidia_drm(fd: &DrmDeviceFd) -> bool {
+    use smithay::reexports::drm::Device as _;
+    fd.get_driver()
+        .map(|driver| driver.name().to_string_lossy().contains("nvidia"))
+        .unwrap_or(false)
+}
+
+/// Opts the client into KMS plane color pipelines (`DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE`).
+///
+/// The kernel requires the atomic cap first; `DrmDevice::new` sets it again, which is harmless.
+fn enable_plane_color_pipeline_cap(fd: &DrmDeviceFd) -> bool {
+    use smithay::reexports::drm::{ClientCapability, Device as _};
+    if fd.set_client_capability(ClientCapability::Atomic, true).is_err() {
+        return false;
+    }
+    match drm_ffi::set_capability(fd.as_fd(), DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE, true) {
+        Ok(_) => true,
+        Err(err) => {
+            debug!("KMS plane color pipelines unavailable: {err}");
+            false
+        }
+    }
 }
 
 fn set_gamma_for_crtc(

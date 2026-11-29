@@ -27,6 +27,7 @@ pub struct Debug {
     pub deactivate_unfocused_windows: bool,
     pub skip_cursor_only_updates_during_vrr: bool,
     pub disable_10bit_output: bool,
+    pub disable_kms_color_pipeline: bool,
     pub nested_show_host_cursor: bool,
     pub keep_previous_frame_buffer: bool,
     pub disable_keep_previous_frame_buffer: bool,
@@ -82,6 +83,8 @@ pub struct DebugPart {
     #[knuffel(child)]
     pub disable_10bit_output: Option<Flag>,
     #[knuffel(child)]
+    pub disable_kms_color_pipeline: Option<Flag>,
+    #[knuffel(child)]
     pub nested_show_host_cursor: Option<Flag>,
     #[knuffel(child)]
     pub keep_previous_frame_buffer: Option<Flag>,
@@ -115,6 +118,7 @@ impl MergeWith<DebugPart> for Debug {
             deactivate_unfocused_windows,
             skip_cursor_only_updates_during_vrr,
             disable_10bit_output,
+            disable_kms_color_pipeline,
             nested_show_host_cursor,
             keep_previous_frame_buffer,
             disable_keep_previous_frame_buffer,

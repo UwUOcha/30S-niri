@@ -1,0 +1,2535 @@
+From 5034c3e97718e42cff9e4fe8313323a299a8e124 Mon Sep 17 00:00:00 2001
+From: Mikhail <ochalitva@gmail.com>
+Date: Sun, 29 Nov 2026 12:05:37 +0300
+Subject: [PATCH] color pipeline: program KMS plane color pipelines and the
+ CRTC PQ encoder
+
+- drm/colorop: discover the plane color pipelines a client sees with
+  DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE (colorop chains linked by NEXT) and map
+  a PlaneColorTransform (pre-matrix, decoding curve, matrix) onto the shortest
+  pipeline that can express it: named curves or sampled 1D LUTs, 3x4 matrices,
+  multiplier fallback, mandatory colorops rejected. Every colorop of the chosen
+  pipeline is programmed on each commit; matrices and LUTs are cached blobs.
+- drm: YCbCr framebuffers on planes with a pipeline convert through its first
+  matrix (the kernel rejects COLOR_ENCODING / COLOR_RANGE under the cap); the
+  matrix matches what nvkms programs for those properties.
+- drm: CrtcColor (NVIDIA NV_CRTC_REGAMMA_TF / NV_CRTC_REGAMMA_DIVISOR PQ
+  encoding and CTM), staged with the connector HDR properties through
+  set_output_color_properties() and restored to driver defaults otherwise.
+- drm: async flips never touch colorops; a plane whose color programming
+  changes forces a synchronous flip.
+- element: Element::scanout_color_transform() lets surfaces ask planes for a
+  color transform; the DRM compositor resolves it per plane, composites
+  elements no plane can serve and translucent ones needing non-linear decoding.
+
+---
+ src/backend/drm/colorop.rs                    | 990 ++++++++++++++++++
+ src/backend/drm/compositor/mod.rs             | 100 +-
+ src/backend/drm/device/atomic.rs              |  73 ++
+ src/backend/drm/mod.rs                        |   5 +-
+ src/backend/drm/surface/atomic.rs             | 376 ++++++-
+ src/backend/drm/surface/gbm.rs                |   2 +
+ src/backend/drm/surface/mod.rs                |  90 ++
+ src/backend/renderer/element/mod.rs           |  34 +
+ src/backend/renderer/element/scanout_color.rs | 116 ++
+ src/backend/renderer/element/surface.rs       |  14 +
+ .../renderer/element/utils/elements.rs        |  18 +
+ 11 files changed, 1796 insertions(+), 22 deletions(-)
+ create mode 100644 src/backend/drm/colorop.rs
+ create mode 100644 src/backend/renderer/element/scanout_color.rs
+
+diff --git a/src/backend/drm/colorop.rs b/src/backend/drm/colorop.rs
+new file mode 100644
+index 00000000..2d7d4541
+--- /dev/null
++++ b/src/backend/drm/colorop.rs
+@@ -0,0 +1,990 @@
++//! KMS plane color pipelines (`drm_colorop`).
++//!
++//! A client that sets [`DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE`] sees a `COLOR_PIPELINE` enum on
++//! planes that can transform colors before blending. Each enum value is the id of the first
++//! colorop of one pipeline; colorops are KMS objects of a single type (1D curve, 1D LUT, 3x4
++//! matrix, multiplier, 3D LUT) linked through their `NEXT` property, and each either applies its
++//! operation or, when it has a `BYPASS` property, can be skipped.
++//!
++//! This module discovers those chains and maps a [`PlaneColorTransform`], a fixed sequence of
++//! "pre-matrix, decoding curve, matrix" that covers YCbCr conversion, range expansion, transfer
++//! function decoding, gamut conversion and luminance scaling, onto the shortest pipeline of a
++//! plane that can express it. Every colorop of the chosen pipeline is programmed on each commit
++//! (unused ones bypassed), so no state leaks from a previous configuration.
++//!
++//! Setting the client cap makes the kernel reject `COLOR_ENCODING` / `COLOR_RANGE`, so YCbCr
++//! framebuffers are converted through the pipeline's first matrix instead.
++
++use std::{
++    collections::HashMap,
++    num::NonZeroU32,
++    os::fd::AsFd as _,
++    sync::{Arc, Mutex, Weak},
++};
++
++use drm::control::{Device as ControlDevice, RawResourceHandle, ResourceHandle, plane, property};
++use tracing::{debug, trace, warn};
++
++use super::DrmDeviceFd;
++use crate::backend::allocator::dmabuf::{YuvColorSpace, YuvConversionHints, YuvRange};
++pub use crate::backend::renderer::element::scanout_color::{IDENTITY_MATRIX, PlaneColorTransform, PlaneEotf};
++
++fn eotf_curve(eotf: PlaneEotf) -> Option<ColorOpCurve> {
++    match eotf {
++        PlaneEotf::Srgb => Some(ColorOpCurve::SrgbEotf),
++        PlaneEotf::Power(p) if (p - 2.2).abs() < 1e-4 => Some(ColorOpCurve::Gamma22),
++        PlaneEotf::Pq125 => Some(ColorOpCurve::Pq125Eotf),
++        _ => None,
++    }
++}
++
++/// `DRM_MODE_OBJECT_COLOROP`
++pub const DRM_MODE_OBJECT_COLOROP: u32 = 0xfafa_fafa;
++/// `DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE`
++pub const DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE: u64 = 7;
++
++/// Most entries a 1D LUT is sampled with, whatever size the driver asks for.
++const MAX_LUT1D_SIZE: u32 = 4096;
++/// Bound of the plane color cache before it is cleared.
++const MAX_CACHED_PLANE_COLORS: usize = 64;
++
++/// Handle of a KMS colorop object
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
++pub struct ColorOpHandle(RawResourceHandle);
++
++impl From<RawResourceHandle> for ColorOpHandle {
++    fn from(raw: RawResourceHandle) -> Self {
++        Self(raw)
++    }
++}
++
++impl From<ColorOpHandle> for RawResourceHandle {
++    fn from(handle: ColorOpHandle) -> Self {
++        handle.0
++    }
++}
++
++impl From<ColorOpHandle> for u32 {
++    fn from(handle: ColorOpHandle) -> Self {
++        handle.0.get()
++    }
++}
++
++impl ResourceHandle for ColorOpHandle {
++    const FFI_TYPE: u32 = DRM_MODE_OBJECT_COLOROP;
++}
++
++/// Named 1D curve a `1D Curve` colorop may apply (`CURVE_1D_TYPE`)
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub enum ColorOpCurve {
++    /// "sRGB EOTF"
++    SrgbEotf,
++    /// "sRGB Inverse EOTF"
++    SrgbInvEotf,
++    /// "PQ 125 EOTF": ST 2084 decoded so that 10 000 cd/m² is 125.0
++    Pq125Eotf,
++    /// "PQ 125 Inverse EOTF"
++    Pq125InvEotf,
++    /// "BT.2020 Inverse OETF"
++    Bt2020InvOetf,
++    /// "BT.2020 OETF"
++    Bt2020Oetf,
++    /// "Gamma 2.2"
++    Gamma22,
++    /// "Gamma 2.2 Inverse"
++    Gamma22Inv,
++}
++
++impl ColorOpCurve {
++    fn from_name(name: &[u8]) -> Option<Self> {
++        Some(match name {
++            b"sRGB EOTF" => Self::SrgbEotf,
++            b"sRGB Inverse EOTF" => Self::SrgbInvEotf,
++            b"PQ 125 EOTF" => Self::Pq125Eotf,
++            b"PQ 125 Inverse EOTF" => Self::Pq125InvEotf,
++            b"BT.2020 Inverse OETF" => Self::Bt2020InvOetf,
++            b"BT.2020 OETF" => Self::Bt2020Oetf,
++            b"Gamma 2.2" => Self::Gamma22,
++            b"Gamma 2.2 Inverse" | b"Gamma 2.2 Inverse EOTF" => Self::Gamma22Inv,
++            _ => return None,
++        })
++    }
++}
++
++/// Operation a colorop performs (`TYPE`)
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum ColorOpKind {
++    /// "1D Curve": one of the named curves in `CURVE_1D_TYPE`
++    Curve1d,
++    /// "1D LUT" of `size` uniformly spaced entries
++    Lut1d {
++        /// Number of entries the driver expects (`SIZE`)
++        size: u32,
++    },
++    /// "3x4 Matrix"
++    Ctm3x4,
++    /// "Multiplier"
++    Multiplier,
++    /// "3D LUT" of `size`³ entries
++    Lut3d {
++        /// Entries per dimension (`SIZE`)
++        size: u32,
++    },
++    /// A type this implementation does not know
++    Unknown,
++}
++
++/// One colorop of a pipeline
++#[derive(Debug, Clone)]
++pub struct ColorOp {
++    /// The colorop object
++    pub handle: ColorOpHandle,
++    /// What it does
++    pub kind: ColorOpKind,
++    bypass: Option<property::Handle>,
++    curve: Option<(property::Handle, Vec<(ColorOpCurve, u64)>)>,
++    data: Option<property::Handle>,
++    multiplier: Option<property::Handle>,
++}
++
++impl ColorOp {
++    /// Whether the colorop can be skipped (has a `BYPASS` property)
++    pub fn can_bypass(&self) -> bool {
++        self.bypass.is_some()
++    }
++
++    fn curve_value(&self, curve: ColorOpCurve) -> Option<u64> {
++        let (_, values) = self.curve.as_ref()?;
++        values.iter().find(|(c, _)| *c == curve).map(|(_, v)| *v)
++    }
++}
++
++/// A plane color pipeline, as offered by the plane's `COLOR_PIPELINE` property
++#[derive(Debug, Clone)]
++pub struct ColorPipeline {
++    /// Value selecting this pipeline in `COLOR_PIPELINE` (the id of its first colorop)
++    pub id: u64,
++    /// Driver-provided name
++    pub name: String,
++    /// The colorops, in processing order
++    pub ops: Vec<ColorOp>,
++}
++
++/// Raw value used for "no pipeline" in `COLOR_PIPELINE`
++pub(crate) const COLOR_PIPELINE_BYPASS: u64 = 0;
++
++fn enum_name(info: &property::Info, value: u64) -> Option<Vec<u8>> {
++    let property::ValueType::Enum(values) = info.value_type() else {
++        return None;
++    };
++    let (_, values) = values.values();
++    values
++        .iter()
++        .find(|v| v.value() == value)
++        .map(|v| v.name().to_bytes().to_vec())
++}
++
++/// Reads the pipelines a plane offers through its `COLOR_PIPELINE` property.
++pub(crate) fn discover_plane_pipelines<D: ControlDevice>(
++    fd: &D,
++    plane: plane::Handle,
++    pipeline_prop: property::Handle,
++) -> Vec<ColorPipeline> {
++    let Ok(info) = fd.get_property(pipeline_prop) else {
++        return Vec::new();
++    };
++    let property::ValueType::Enum(values) = info.value_type() else {
++        return Vec::new();
++    };
++    let (_, values) = values.values();
++
++    let mut pipelines = Vec::new();
++    for value in values {
++        let id = value.value();
++        if id == COLOR_PIPELINE_BYPASS {
++            continue;
++        }
++        let name = value.name().to_string_lossy().into_owned();
++        match walk_chain(fd, id) {
++            Some(ops) => pipelines.push(ColorPipeline { id, name, ops }),
++            None => debug!(?plane, %name, "skipping unreadable color pipeline"),
++        }
++    }
++    pipelines
++}
++
++fn walk_chain<D: ControlDevice>(fd: &D, first: u64) -> Option<Vec<ColorOp>> {
++    let mut ops = Vec::new();
++    let mut next = first;
++    while next != 0 {
++        // Guard against malformed (cyclic) chains.
++        if ops.len() >= 32 {
++            return None;
++        }
++        let handle = ColorOpHandle(NonZeroU32::new(u32::try_from(next).ok()?)?);
++        let props = fd.get_properties(handle).ok()?;
++        let (ids, vals) = props.as_props_and_values();
++
++        let mut kind_name = None;
++        let mut size = 0u32;
++        let mut op = ColorOp {
++            handle,
++            kind: ColorOpKind::Unknown,
++            bypass: None,
++            curve: None,
++            data: None,
++            multiplier: None,
++        };
++        next = 0;
++        for (&id, &val) in ids.iter().zip(vals.iter()) {
++            let Ok(info) = fd.get_property(id) else {
++                continue;
++            };
++            match info.name().to_bytes() {
++                b"TYPE" => kind_name = enum_name(&info, val),
++                b"NEXT" => next = val,
++                b"BYPASS" => op.bypass = Some(id),
++                b"SIZE" => size = u32::try_from(val).unwrap_or(0),
++                b"DATA" => op.data = Some(id),
++                b"MULTIPLIER" => op.multiplier = Some(id),
++                b"CURVE_1D_TYPE" => {
++                    let curves = match info.value_type() {
++                        property::ValueType::Enum(values) => {
++                            let (_, values) = values.values();
++                            values
++                                .iter()
++                                .filter_map(|v| {
++                                    ColorOpCurve::from_name(v.name().to_bytes()).map(|c| (c, v.value()))
++                                })
++                                .collect()
++                        }
++                        _ => Vec::new(),
++                    };
++                    op.curve = Some((id, curves));
++                }
++                _ => {}
++            }
++        }
++        op.kind = match kind_name.as_deref() {
++            Some(b"1D Curve") => ColorOpKind::Curve1d,
++            Some(b"1D LUT") => ColorOpKind::Lut1d { size },
++            Some(b"3x4 Matrix") => ColorOpKind::Ctm3x4,
++            Some(b"Multiplier") => ColorOpKind::Multiplier,
++            Some(b"3D LUT") => ColorOpKind::Lut3d { size },
++            _ => ColorOpKind::Unknown,
++        };
++        ops.push(op);
++    }
++    Some(ops)
++}
++
++/// The YCbCr → RGB matrix for a framebuffer with `hints`, taking `(Cr, Y, Cb)`.
++///
++/// Values are normalized the way NVIDIA's display engine feeds its format conversion stage
++/// (8-bit code / 256), so the result matches the matrices nvkms programs for
++/// `COLOR_ENCODING` / `COLOR_RANGE`. Unset hints mean BT.601 limited range, like EGL import.
++pub fn yuv_to_rgb_matrix(hints: YuvConversionHints) -> [f64; 12] {
++    let (kr, kb) = match hints.color_space.unwrap_or(YuvColorSpace::Bt601) {
++        YuvColorSpace::Bt601 => (0.299, 0.114),
++        YuvColorSpace::Bt709 => (0.2126, 0.0722),
++        YuvColorSpace::Bt2020 => (0.2627, 0.0593),
++    };
++    let kg = 1.0 - kr - kb;
++    let (y_scale, y_offset, c_scale) = match hints.range.unwrap_or(YuvRange::Limited) {
++        YuvRange::Limited => (256.0 / 219.0, 16.0 / 256.0, 256.0 / 224.0),
++        YuvRange::Full => (256.0 / 255.0, 0.0, 256.0 / 255.0),
++    };
++    let c_offset = 0.5;
++
++    let cr_r = 2.0 * (1.0 - kr) * c_scale;
++    let cb_b = 2.0 * (1.0 - kb) * c_scale;
++    let cr_g = -2.0 * kr * (1.0 - kr) / kg * c_scale;
++    let cb_g = -2.0 * kb * (1.0 - kb) / kg * c_scale;
++    let y_base = -y_scale * y_offset;
++
++    [
++        cr_r,
++        y_scale,
++        0.0,
++        y_base - cr_r * c_offset,
++        cr_g,
++        y_scale,
++        cb_g,
++        y_base - (cr_g + cb_g) * c_offset,
++        0.0,
++        y_scale,
++        cb_b,
++        y_base - cb_b * c_offset,
++    ]
++}
++
++/// Converts to the S31.32 sign-magnitude fixed point KMS color properties use.
++pub fn to_s31_32(v: f64) -> u64 {
++    let mag = (v.abs() * 4_294_967_296.0).round();
++    let mag = if mag.is_finite() {
++        mag.min(((1u64 << 63) - 1) as f64) as u64
++    } else {
++        (1u64 << 63) - 1
++    };
++    if v < 0.0 && mag != 0 { mag | (1 << 63) } else { mag }
++}
++
++fn scale_matrix(m: [f64; 12], s: f64) -> [f64; 12] {
++    // Scale the input: columns 0..3 only, offsets are output-side.
++    let mut out = m;
++    for row in 0..3 {
++        for col in 0..3 {
++            out[row * 4 + col] *= s;
++        }
++    }
++    out
++}
++
++fn uniform_scale(m: &[f64; 12]) -> Option<f64> {
++    let s = m[0];
++    let expect = [s, 0.0, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 0.0, s, 0.0];
++    m.iter()
++        .zip(expect.iter())
++        .all(|(a, b)| (a - b).abs() < 1e-9)
++        .then_some(s)
++}
++
++#[derive(Debug, Clone, PartialEq)]
++enum OpSetting {
++    Bypass,
++    Curve(u64),
++    /// Normalized samples (same for all channels)
++    Lut1d(Vec<f64>),
++    Ctm([f64; 12]),
++    Multiplier(f64),
++}
++
++fn is_decode_op(op: &ColorOp) -> bool {
++    matches!(op.kind, ColorOpKind::Curve1d | ColorOpKind::Lut1d { .. })
++}
++
++/// Maps `t` onto `pipeline`, returning one setting per colorop.
++fn plan_pipeline(pipeline: &ColorPipeline, t: &PlaneColorTransform) -> Option<Vec<OpSetting>> {
++    let ops = &pipeline.ops;
++    let mut settings = vec![OpSetting::Bypass; ops.len()];
++    let mut pos = 0usize;
++
++    // The pre-matrix works on encoded values, so it needs a matrix ahead of the stage that
++    // decodes. (That keeps YCbCr conversion out of matrices that run after a degamma stage.)
++    if let Some(pre) = t.pre_matrix {
++        let idx = (pos..ops.len()).find(|&i| {
++            ops[i].kind == ColorOpKind::Ctm3x4
++                && ops[i].data.is_some()
++                && ops[i + 1..].iter().any(is_decode_op)
++        })?;
++        settings[idx] = OpSetting::Ctm(pre);
++        pos = idx + 1;
++    }
++
++    let mut post_scale = 1.0;
++    if let Some(eotf) = t.eotf {
++        let idx = (pos..ops.len()).find(|&i| match ops[i].kind {
++            ColorOpKind::Curve1d => eotf_curve(eotf).and_then(|c| ops[i].curve_value(c)).is_some(),
++            ColorOpKind::Lut1d { size } => size >= 2 && ops[i].data.is_some(),
++            _ => false,
++        })?;
++        settings[idx] = match ops[idx].kind {
++            ColorOpKind::Curve1d => OpSetting::Curve(ops[idx].curve_value(eotf_curve(eotf)?)?),
++            ColorOpKind::Lut1d { size } => {
++                let n = size.min(MAX_LUT1D_SIZE) as usize;
++                if n != size as usize {
++                    // The blob must have exactly SIZE entries.
++                    return None;
++                }
++                let mut scale = 1.0;
++                let samples = (0..n)
++                    .map(|i| {
++                        let (v, s) = eotf.eval_normalized(i as f64 / (n - 1) as f64);
++                        scale = s;
++                        v
++                    })
++                    .collect();
++                post_scale = scale;
++                OpSetting::Lut1d(samples)
++            }
++            _ => unreachable!(),
++        };
++        pos = idx + 1;
++    }
++
++    let matrix = match (t.matrix, post_scale) {
++        (Some(m), s) => Some(scale_matrix(m, s)),
++        (None, s) if s != 1.0 => Some(scale_matrix(IDENTITY_MATRIX, s)),
++        (None, _) => None,
++    };
++    if let Some(m) = matrix {
++        if let Some(idx) =
++            (pos..ops.len()).find(|&i| ops[i].kind == ColorOpKind::Ctm3x4 && ops[i].data.is_some())
++        {
++            settings[idx] = OpSetting::Ctm(m);
++        } else {
++            let s = uniform_scale(&m)?;
++            let idx = (pos..ops.len())
++                .find(|&i| ops[i].kind == ColorOpKind::Multiplier && ops[i].multiplier.is_some())?;
++            settings[idx] = OpSetting::Multiplier(s);
++        }
++    }
++
++    // Whatever the transform does not use must be skippable.
++    ops.iter()
++        .zip(settings.iter())
++        .all(|(op, s)| *s != OpSetting::Bypass || op.can_bypass())
++        .then_some(settings)
++}
++
++/// Picks the shortest pipeline expressing `t`.
++fn choose_pipeline<'a>(
++    pipelines: &'a [ColorPipeline],
++    t: &PlaneColorTransform,
++) -> Option<(&'a ColorPipeline, Vec<OpSetting>)> {
++    pipelines
++        .iter()
++        .filter_map(|p| plan_pipeline(p, t).map(|s| (p, s)))
++        .min_by_key(|(p, _)| p.ops.len())
++}
++
++/// A property blob owned by smithay, destroyed when the last user drops it
++#[derive(Debug)]
++pub(crate) struct ColorBlob {
++    id: u64,
++    fd: DrmDeviceFd,
++}
++
++impl ColorBlob {
++    pub(crate) fn create(fd: &DrmDeviceFd, mut data: Vec<u8>) -> std::io::Result<Self> {
++        let blob = drm_ffi::mode::create_property_blob(fd.as_fd(), &mut data)?;
++        Ok(Self {
++            id: u64::from(blob.blob_id),
++            fd: fd.clone(),
++        })
++    }
++
++    pub(crate) fn id(&self) -> u64 {
++        self.id
++    }
++}
++
++impl Drop for ColorBlob {
++    fn drop(&mut self) {
++        if let Err(err) = self.fd.destroy_property_blob(self.id) {
++            trace!("failed to destroy color property blob {}: {}", self.id, err);
++        }
++    }
++}
++
++/// Colorop programming of one plane, ready to be added to atomic requests
++#[derive(Debug)]
++pub struct PlaneColor {
++    pub(crate) pipeline: u64,
++    pub(crate) pipeline_name: String,
++    pub(crate) props: Vec<(ColorOpHandle, property::Handle, u64)>,
++    _blobs: Vec<Arc<ColorBlob>>,
++}
++
++impl PlaneColor {
++    /// Name of the selected pipeline
++    pub fn pipeline_name(&self) -> &str {
++        &self.pipeline_name
++    }
++}
++
++fn ctm_bytes(m: &[f64; 12]) -> Vec<u8> {
++    m.iter().flat_map(|v| to_s31_32(*v).to_ne_bytes()).collect()
++}
++
++fn lut1d_bytes(samples: &[f64]) -> Vec<u8> {
++    samples
++        .iter()
++        .flat_map(|v| {
++            let x = (v.clamp(0.0, 1.0) * f64::from(u32::MAX)).round() as u32;
++            [x, x, x, 0]
++        })
++        .flat_map(u32::to_ne_bytes)
++        .collect()
++}
++
++/// Per-surface cache of resolved plane colors and their blobs
++#[derive(Debug, Default)]
++pub(crate) struct PlaneColorCache {
++    entries: HashMap<(plane::Handle, Vec<u64>), Option<Arc<PlaneColor>>>,
++    blobs: HashMap<Vec<u8>, Weak<ColorBlob>>,
++}
++
++impl PlaneColorCache {
++    fn blob(&mut self, fd: &DrmDeviceFd, data: Vec<u8>) -> std::io::Result<Arc<ColorBlob>> {
++        if let Some(blob) = self.blobs.get(&data).and_then(Weak::upgrade) {
++            return Ok(blob);
++        }
++        self.blobs.retain(|_, b| b.strong_count() > 0);
++        let blob = Arc::new(ColorBlob::create(fd, data.clone())?);
++        self.blobs.insert(data, Arc::downgrade(&blob));
++        Ok(blob)
++    }
++
++    /// Resolves `t` for `plane`, `None` meaning no pipeline of the plane can express it.
++    pub(crate) fn resolve(
++        &mut self,
++        fd: &DrmDeviceFd,
++        plane: plane::Handle,
++        pipelines: &[ColorPipeline],
++        t: &PlaneColorTransform,
++    ) -> Option<Arc<PlaneColor>> {
++        let key = (plane, t.key());
++        if let Some(entry) = self.entries.get(&key) {
++            return entry.clone();
++        }
++        if self.entries.len() >= MAX_CACHED_PLANE_COLORS {
++            // Entries still referenced by queued frames keep their blobs alive.
++            self.entries.clear();
++        }
++
++        let resolved = self.build(fd, plane, pipelines, t);
++        self.entries.insert(key, resolved.clone());
++        resolved
++    }
++
++    fn build(
++        &mut self,
++        fd: &DrmDeviceFd,
++        plane: plane::Handle,
++        pipelines: &[ColorPipeline],
++        t: &PlaneColorTransform,
++    ) -> Option<Arc<PlaneColor>> {
++        let Some((pipeline, settings)) = choose_pipeline(pipelines, t) else {
++            debug!(
++                ?plane,
++                ?t,
++                "no color pipeline can express the plane color transform"
++            );
++            return None;
++        };
++
++        let mut props = Vec::new();
++        let mut blobs = Vec::new();
++        for (op, setting) in pipeline.ops.iter().zip(settings) {
++            let enable = |props: &mut Vec<_>| {
++                if let Some(bypass) = op.bypass {
++                    props.push((op.handle, bypass, 0));
++                }
++            };
++            match setting {
++                OpSetting::Bypass => {
++                    props.push((
++                        op.handle,
++                        op.bypass.expect("planned bypass of a mandatory colorop"),
++                        1,
++                    ));
++                }
++                OpSetting::Curve(value) => {
++                    enable(&mut props);
++                    props.push((op.handle, op.curve.as_ref()?.0, value));
++                }
++                OpSetting::Multiplier(s) => {
++                    enable(&mut props);
++                    props.push((op.handle, op.multiplier?, to_s31_32(s)));
++                }
++                OpSetting::Ctm(m) => {
++                    let blob = match self.blob(fd, ctm_bytes(&m)) {
++                        Ok(blob) => blob,
++                        Err(err) => {
++                            warn!("failed to create color matrix blob: {}", err);
++                            return None;
++                        }
++                    };
++                    enable(&mut props);
++                    props.push((op.handle, op.data?, blob.id()));
++                    blobs.push(blob);
++                }
++                OpSetting::Lut1d(samples) => {
++                    let blob = match self.blob(fd, lut1d_bytes(&samples)) {
++                        Ok(blob) => blob,
++                        Err(err) => {
++                            warn!("failed to create 1D LUT blob: {}", err);
++                            return None;
++                        }
++                    };
++                    enable(&mut props);
++                    props.push((op.handle, op.data?, blob.id()));
++                    blobs.push(blob);
++                }
++            }
++        }
++
++        trace!(?plane, pipeline = %pipeline.name, "resolved plane color transform");
++        Some(Arc::new(PlaneColor {
++            pipeline: pipeline.id,
++            pipeline_name: pipeline.name.clone(),
++            props,
++            _blobs: blobs,
++        }))
++    }
++}
++
++/// Thread-safe [`PlaneColorCache`]
++pub(crate) type SharedPlaneColorCache = Mutex<PlaneColorCache>;
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn handle(id: u32) -> ColorOpHandle {
++        ColorOpHandle(NonZeroU32::new(id).unwrap())
++    }
++
++    fn prop(id: u32) -> property::Handle {
++        property::Handle::from(NonZeroU32::new(id).unwrap())
++    }
++
++    fn op(id: u32, kind: ColorOpKind, bypass: bool) -> ColorOp {
++        ColorOp {
++            handle: handle(id),
++            kind,
++            bypass: bypass.then(|| prop(1000 + id)),
++            curve: (kind == ColorOpKind::Curve1d).then(|| {
++                (
++                    prop(2000 + id),
++                    vec![(ColorOpCurve::Pq125Eotf, 2), (ColorOpCurve::Pq125InvEotf, 3)],
++                )
++            }),
++            data: matches!(kind, ColorOpKind::Ctm3x4 | ColorOpKind::Lut1d { .. }).then(|| prop(3000 + id)),
++            multiplier: (kind == ColorOpKind::Multiplier).then(|| prop(4000 + id)),
++        }
++    }
++
++    /// The pipelines nvidia-drm 620 offers on a primary plane.
++    fn nvidia_primary() -> Vec<ColorPipeline> {
++        use ColorOpKind::*;
++        let lut = Lut1d { size: 1024 };
++        let full = vec![
++            op(69, Ctm3x4, true),
++            op(74, Curve1d, true),
++            op(79, lut, true),
++            op(86, Multiplier, true),
++            op(91, Ctm3x4, true),
++            op(96, Curve1d, false),
++            op(100, Ctm3x4, true),
++            op(105, lut, true),
++            op(112, Ctm3x4, true),
++            op(117, Curve1d, false),
++            op(121, Ctm3x4, true),
++        ];
++        let lite = vec![
++            op(126, Ctm3x4, true),
++            op(131, Curve1d, true),
++            op(136, lut, true),
++            op(143, Multiplier, true),
++            op(148, Ctm3x4, true),
++        ];
++        let fp_full = vec![
++            op(153, Ctm3x4, true),
++            op(158, Curve1d, false),
++            op(162, Ctm3x4, true),
++            op(167, lut, true),
++            op(174, Ctm3x4, true),
++            op(179, Curve1d, false),
++            op(183, Ctm3x4, true),
++        ];
++        let fp_lite = vec![op(188, Ctm3x4, true)];
++        vec![
++            ColorPipeline {
++                id: 69,
++                name: "NVIDIA Full".into(),
++                ops: full,
++            },
++            ColorPipeline {
++                id: 126,
++                name: "NVIDIA Lite".into(),
++                ops: lite,
++            },
++            ColorPipeline {
++                id: 153,
++                name: "NVIDIA FP Full".into(),
++                ops: fp_full,
++            },
++            ColorPipeline {
++                id: 188,
++                name: "NVIDIA FP Lite".into(),
++                ops: fp_lite,
++            },
++        ]
++    }
++
++    #[test]
++    fn sdr_decode_uses_lite_lut_and_blend_matrix() {
++        let pipelines = nvidia_primary();
++        let t = PlaneColorTransform {
++            pre_matrix: None,
++            eotf: Some(PlaneEotf::Power(2.4)),
++            matrix: Some(IDENTITY_MATRIX),
++        };
++        let (p, s) = choose_pipeline(&pipelines, &t).unwrap();
++        assert_eq!(p.name, "NVIDIA Lite");
++        assert_eq!(s[0], OpSetting::Bypass);
++        assert_eq!(s[1], OpSetting::Bypass);
++        assert!(matches!(&s[2], OpSetting::Lut1d(v) if v.len() == 1024));
++        assert_eq!(s[3], OpSetting::Bypass);
++        assert_eq!(s[4], OpSetting::Ctm(IDENTITY_MATRIX));
++    }
++
++    #[test]
++    fn pq_uses_named_curve() {
++        let pipelines = nvidia_primary();
++        let m = scale_matrix(IDENTITY_MATRIX, 0.4);
++        let t = PlaneColorTransform {
++            pre_matrix: None,
++            eotf: Some(PlaneEotf::Pq125),
++            matrix: Some(m),
++        };
++        let (p, s) = choose_pipeline(&pipelines, &t).unwrap();
++        assert_eq!(p.name, "NVIDIA Lite");
++        assert_eq!(s[1], OpSetting::Curve(2));
++        assert_eq!(s[4], OpSetting::Ctm(m));
++    }
++
++    #[test]
++    fn pq_lut_fallback_restores_scale() {
++        let mut pipelines = nvidia_primary();
++        // Without a PQ curve the LUT carries PQ normalized to 10 000 cd/m².
++        for p in &mut pipelines {
++            for op in &mut p.ops {
++                if let Some((_, curves)) = op.curve.as_mut() {
++                    curves.clear();
++                }
++            }
++        }
++        let t = PlaneColorTransform {
++            pre_matrix: None,
++            eotf: Some(PlaneEotf::Pq125),
++            matrix: None,
++        };
++        let (_, s) = choose_pipeline(&pipelines, &t).unwrap();
++        let OpSetting::Lut1d(lut) = &s[2] else { panic!() };
++        assert!((lut[1023] - 1.0).abs() < 1e-9);
++        assert_eq!(s[4], OpSetting::Ctm(scale_matrix(IDENTITY_MATRIX, 125.0)));
++    }
++
++    #[test]
++    fn linear_matrix_prefers_fp_lite() {
++        let pipelines = nvidia_primary();
++        let t = PlaneColorTransform {
++            pre_matrix: None,
++            eotf: None,
++            matrix: Some(scale_matrix(IDENTITY_MATRIX, 0.5)),
++        };
++        let (p, _) = choose_pipeline(&pipelines, &t).unwrap();
++        assert_eq!(p.name, "NVIDIA FP Lite");
++    }
++
++    #[test]
++    fn yuv_needs_matrix_ahead_of_decode() {
++        let pipelines = nvidia_primary();
++        let yuv = yuv_to_rgb_matrix(YuvConversionHints {
++            color_space: Some(YuvColorSpace::Bt709),
++            range: Some(YuvRange::Limited),
++            ..Default::default()
++        });
++        let t = PlaneColorTransform {
++            pre_matrix: Some(yuv),
++            eotf: None,
++            matrix: None,
++        };
++        // FP Lite's only matrix runs after blending setup, never for YCbCr.
++        let (p, s) = choose_pipeline(&pipelines, &t).unwrap();
++        assert_eq!(p.name, "NVIDIA Lite");
++        assert_eq!(s[0], OpSetting::Ctm(yuv));
++    }
++
++    #[test]
++    fn mandatory_ops_reject_pipeline() {
++        let pipelines = nvidia_primary();
++        assert!(plan_pipeline(&pipelines[0], &PlaneColorTransform::default()).is_none());
++        assert!(plan_pipeline(&pipelines[1], &PlaneColorTransform::default()).is_some());
++    }
++
++    #[test]
++    fn multiplier_fallback_for_pure_scale() {
++        use ColorOpKind::*;
++        let pipelines = vec![ColorPipeline {
++            id: 1,
++            name: "curve+mult".into(),
++            ops: vec![op(1, Curve1d, true), op(2, Multiplier, true)],
++        }];
++        let t = PlaneColorTransform {
++            pre_matrix: None,
++            eotf: Some(PlaneEotf::Pq125),
++            matrix: Some(scale_matrix(IDENTITY_MATRIX, 0.25)),
++        };
++        let (_, s) = choose_pipeline(&pipelines, &t).unwrap();
++        assert_eq!(s[1], OpSetting::Multiplier(0.25));
++
++        // A gamut matrix cannot become a multiplier.
++        let mut m = IDENTITY_MATRIX;
++        m[1] = 0.1;
++        let t = PlaneColorTransform { matrix: Some(m), ..t };
++        assert!(choose_pipeline(&pipelines, &t).is_none());
++    }
++
++    #[test]
++    fn yuv_matrix_matches_nvkms() {
++        // nvkms FMT_COEFF_TYPE_REC709_YUV_8BPC_LTD_TO_RGB_16BPC_FULL, S15.16 with 21-bit
++        // two's complement.
++        let nv = |v: i64| (if v >= 0x10_0000 { v - 0x20_0000 } else { v }) as f64 / 65536.0;
++        let expect = [
++            nv(0x1CCB7),
++            nv(0x12B3C),
++            0.0,
++            nv(0x1F06F1),
++            nv(0x1F770C),
++            nv(0x12B3C),
++            nv(0x1FC933),
++            nv(0x4D2D),
++            0.0,
++            nv(0x12B3C),
++            nv(0x21EDD),
++            nv(0x1EDDDE),
++        ];
++        let m = yuv_to_rgb_matrix(YuvConversionHints {
++            color_space: Some(YuvColorSpace::Bt709),
++            range: Some(YuvRange::Limited),
++            ..Default::default()
++        });
++        for (a, b) in m.iter().zip(expect.iter()) {
++            assert!((a - b).abs() < 2e-3, "{m:?} vs {expect:?}");
++        }
++    }
++
++    /// Reads the pipelines of the first DRM device and resolves typical transforms on them.
++    ///
++    /// Needs a GPU exposing color pipelines; run with `--ignored --nocapture`.
++    #[test]
++    #[ignore]
++    fn resolve_on_real_hardware() {
++        use crate::backend::drm::DrmDeviceFd;
++        use crate::utils::DeviceFd;
++        use drm::{ClientCapability, Device as _};
++        use std::os::fd::OwnedFd;
++
++        let path = std::env::var("COLOROP_TEST_CARD").unwrap_or_else(|_| "/dev/dri/card0".into());
++        let file = std::fs::OpenOptions::new()
++            .read(true)
++            .write(true)
++            .open(&path)
++            .unwrap();
++        let fd = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)));
++        fd.set_client_capability(ClientCapability::UniversalPlanes, true)
++            .unwrap();
++        fd.set_client_capability(ClientCapability::Atomic, true).unwrap();
++        drm_ffi::set_capability(fd.as_fd(), DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE, true).unwrap();
++
++        let transforms = [
++            (
++                "SDR gamma 2.2 -> BT.2020 scene",
++                PlaneColorTransform {
++                    pre_matrix: None,
++                    eotf: Some(PlaneEotf::Power(2.2)),
++                    matrix: Some(IDENTITY_MATRIX),
++                },
++            ),
++            (
++                "PQ -> scene",
++                PlaneColorTransform {
++                    pre_matrix: None,
++                    eotf: Some(PlaneEotf::Pq125),
++                    matrix: Some(scale_matrix(IDENTITY_MATRIX, 80.0 / 203.0)),
++                },
++            ),
++            (
++                "scRGB -> scene",
++                PlaneColorTransform {
++                    pre_matrix: None,
++                    eotf: None,
++                    matrix: Some(scale_matrix(IDENTITY_MATRIX, 80.0 / 203.0)),
++                },
++            ),
++            (
++                "YCbCr BT.709 video",
++                PlaneColorTransform {
++                    pre_matrix: Some(yuv_to_rgb_matrix(YuvConversionHints {
++                        color_space: Some(YuvColorSpace::Bt709),
++                        range: Some(YuvRange::Limited),
++                        ..Default::default()
++                    })),
++                    eotf: Some(PlaneEotf::Power(2.2)),
++                    matrix: Some(IDENTITY_MATRIX),
++                },
++            ),
++        ];
++
++        let mut cache = PlaneColorCache::default();
++        let mut resolved_any = false;
++        for plane in fd.plane_handles().unwrap() {
++            let props = fd.get_properties(plane).unwrap();
++            let (ids, _) = props.as_props_and_values();
++            let Some(prop) = ids.iter().copied().find(|id| {
++                fd.get_property(*id)
++                    .is_ok_and(|info| info.name().to_bytes() == b"COLOR_PIPELINE")
++            }) else {
++                continue;
++            };
++            let pipelines = discover_plane_pipelines(&fd, plane, prop);
++            println!("plane {plane:?}:");
++            for p in &pipelines {
++                println!(
++                    "  {} ({}): {:?}",
++                    p.name,
++                    p.id,
++                    p.ops
++                        .iter()
++                        .map(|op| (op.kind, op.can_bypass()))
++                        .collect::<Vec<_>>()
++                );
++            }
++            for (name, t) in &transforms {
++                match cache.resolve(&fd, plane, &pipelines, t) {
++                    Some(color) => {
++                        resolved_any = true;
++                        println!(
++                            "  {name}: {} with {} colorop properties",
++                            color.pipeline_name(),
++                            color.props.len()
++                        );
++                    }
++                    None => println!("  {name}: no pipeline"),
++                }
++            }
++        }
++        assert!(resolved_any, "no plane could resolve any transform");
++    }
++
++    #[test]
++    fn s31_32_is_sign_magnitude() {
++        assert_eq!(to_s31_32(1.0), 1 << 32);
++        assert_eq!(to_s31_32(-1.0), (1 << 63) | (1 << 32));
++        assert_eq!(to_s31_32(0.5), 1 << 31);
++        assert_eq!(to_s31_32(-0.0), 0);
++    }
++
++    #[test]
++    fn eotf_endpoints() {
++        for eotf in [
++            PlaneEotf::Srgb,
++            PlaneEotf::Power(2.2),
++            PlaneEotf::Bt1886 { black: 0.0001 },
++            PlaneEotf::Pq125,
++        ] {
++            let (lo, _) = eotf.eval_normalized(0.0);
++            let (hi, _) = eotf.eval_normalized(1.0);
++            assert!(lo < 1e-3, "{eotf:?}");
++            assert!((hi - 1.0).abs() < 1e-6, "{eotf:?}");
++        }
++        // PQ code 0.508 is ~100 cd/m².
++        let (v, s) = PlaneEotf::Pq125.eval_normalized(0.508);
++        assert!((v * 10000.0 - 100.0).abs() < 1.5, "{}", v * 10000.0);
++        assert_eq!(s, 125.0);
++    }
++}
+diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
+index e9b03f85..5d055e02 100644
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -158,7 +158,11 @@ use crate::{
+             format::{get_opaque, has_alpha},
+             gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice},
+         },
+-        drm::{DrmError, PlaneDamageClips, plane_has_property},
++        drm::{
++            CrtcColor, CrtcColorCaps, DrmError, PlaneDamageClips,
++            colorop::{PlaneColor, PlaneColorTransform},
++            plane_has_property,
++        },
+         renderer::{
+             Bind, Color32F, DebugFlags, PresentationMode, Renderer, RendererSuper, Texture,
+             buffer_y_inverted,
+@@ -481,6 +485,8 @@ struct PlaneProperties {
+     pub transform: Transform,
+     pub alpha: f32,
+     pub format: DrmFormat,
++    /// Color transform the plane has to apply
++    pub color: Option<PlaneColorTransform>,
+ }
+ 
+ impl PlaneProperties {
+@@ -491,6 +497,7 @@ impl PlaneProperties {
+             && self.transform == other.transform
+             && self.alpha == other.alpha
+             && self.format == other.format
++            && self.color == other.color
+     }
+ }
+ 
+@@ -509,6 +516,8 @@ struct PlaneConfig<B: Buffer, F: Framebuffer> {
+     pub damage_clips: Option<PlaneDamageClips>,
+     pub plane_claim: PlaneClaim,
+     pub sync: Option<(SyncPoint, Option<Arc<OwnedFd>>)>,
++    /// Color pipeline programming realizing `properties.color` (and YCbCr conversion) on the plane
++    pub color: Option<Arc<PlaneColor>>,
+ }
+ 
+ impl<B: Buffer, F: Framebuffer> PlaneConfig<B, F> {
+@@ -527,6 +536,7 @@ impl<B: Buffer, F: Framebuffer> Clone for PlaneConfig<B, F> {
+             damage_clips: self.damage_clips.clone(),
+             plane_claim: self.plane_claim.clone(),
+             sync: self.sync.clone(),
++            color: self.color.clone(),
+         }
+     }
+ }
+@@ -888,6 +898,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+                     fb: *config.buffer.as_ref(),
+                     yuv: is_yuv_format(config.properties.format.code)
+                         .then(|| config.buffer.buffer.yuv_conversion_hints()),
++                    color: config.color.clone(),
+                     // For async page flips, omit already-signaled IN_FENCE_FD (e.g.
+                     // direct-scanout explicit sync whose acquire point already signaled)
+                     // because DRM/nvidia-drm can reject PAGE_FLIP_ASYNC when IN_FENCE_FD >= 0.
+@@ -1658,6 +1669,7 @@ where
+                     transform: Transform::Normal,
+                     alpha: 1.0,
+                     format: buffer.format(),
++                    color: None,
+                 },
+                 buffer: DrmScanoutBuffer {
+                     buffer: ScanoutBuffer::Swapchain(Arc::new(buffer)),
+@@ -1666,6 +1678,7 @@ where
+                 damage_clips: None,
+                 plane_claim,
+                 sync: None,
++                color: None,
+             }),
+         };
+ 
+@@ -1981,6 +1994,7 @@ where
+                     transform: Transform::Normal,
+                     alpha: 1.0,
+                     format: primary_plane_buffer.format(),
++                    color: None,
+                 },
+                 buffer: DrmScanoutBuffer {
+                     buffer: ScanoutBuffer::Swapchain(Arc::new(primary_plane_buffer)),
+@@ -1989,6 +2003,7 @@ where
+                 damage_clips: None,
+                 plane_claim,
+                 sync: None,
++                color: None,
+             }),
+         };
+ 
+@@ -3142,6 +3157,35 @@ where
+         Ok(needs_modeset)
+     }
+ 
++    /// Sets connector HDR properties together with the CRTC's post-blending color stage, all
++    /// committed atomically on the next frame (see [`DrmSurface::set_output_color_properties`]).
++    pub fn set_output_color_properties(
++        &mut self,
++        conn: connector::Handle,
++        colorspace: Option<u64>,
++        hdr_metadata_blob: Option<u64>,
++        crtc_color: CrtcColor,
++    ) -> FrameResult<bool, A, F> {
++        let needs_modeset = self
++            .surface
++            .set_output_color_properties(conn, colorspace, hdr_metadata_blob, crtc_color)
++            .map_err(FrameError::DrmError)?;
++        // The first frame after a switch has to render in the new space.
++        self.reset_pending = true;
++        self.swapchain.reset_buffers();
++        Ok(needs_modeset)
++    }
++
++    /// Post-blending color capabilities of the CRTC
++    pub fn crtc_color_caps(&self) -> CrtcColorCaps {
++        self.surface.crtc_color_caps()
++    }
++
++    /// Whether the primary plane offers color pipelines
++    pub fn primary_plane_has_color_pipeline(&self) -> bool {
++        self.surface.plane_has_color_pipeline(self.surface.plane())
++    }
++
+     /// Returns `true` if connector HDR properties are pending submission on the next flip.
+     pub fn has_pending_hdr_change(&self) -> bool {
+         self.surface.has_pending_hdr_change()
+@@ -3248,6 +3292,19 @@ where
+         if element.is_framebuffer_effect() {
+             return Err(None);
+         }
++        // Planes blend after their color pipeline, which only matches composition for
++        // translucent pixels when the transform is linear.
++        if !element_is_opaque
++            && element
++                .scanout_color_transform()
++                .is_some_and(|t| t.is_nonlinear())
++        {
++            trace!(
++                "skipping direct scan-out for translucent element {:?} needing non-linear plane color",
++                element.id()
++            );
++            return Err(None);
++        }
+ 
+         let mut rendering_reason: Option<RenderingReason> = None;
+ 
+@@ -3805,6 +3862,7 @@ where
+                 alpha: 1.0,
+                 transform: Transform::Normal,
+                 format: framebuffer.format(),
++                color: None,
+             },
+             buffer: DrmScanoutBuffer {
+                 buffer: ScanoutBuffer::Cursor(Arc::new(cursor_buffer)),
+@@ -3813,6 +3871,7 @@ where
+             damage_clips: None,
+             plane_claim,
+             sync: None,
++            color: None,
+         };
+         let is_compatible = previous_state
+             .plane_state(plane_info.handle)
+@@ -3999,6 +4058,7 @@ where
+             alpha,
+             transform,
+             format: fb.format(),
++            color: element.scanout_color_transform().filter(|t| !t.is_identity()),
+         };
+         let buffer: DrmScanoutBuffer<
+             <A as Allocator>::Buffer,
+@@ -4470,6 +4530,23 @@ where
+             None
+         };
+ 
++        let yuv = is_yuv_format(element_config.properties.format.code)
++            .then(|| element_config.buffer.buffer.yuv_conversion_hints());
++        let color = match self.surface.resolve_plane_color(
++            plane.handle,
++            element_config.properties.color.as_ref(),
++            yuv,
++        ) {
++            Ok(color) => color,
++            Err(err) => {
++                trace!(
++                    "skipping direct scan-out on {:?} for element {:?}, color: {}",
++                    plane.handle, element_id, err
++                );
++                return Err(None);
++            }
++        };
++
+         let config = PlaneConfig {
+             properties: element_config.properties,
+             buffer: element_config.buffer.clone(),
+@@ -4479,8 +4556,29 @@ where
+                 .buffer
+                 .buffer
+                 .acquire_point(self.signaled_fence.as_ref()),
++            color,
+         };
+ 
++        if presentation_mode == PresentationMode::Async {
++            // Async flips may not touch colorops, so the plane has to keep its color programming.
++            let previous_color = previous_state
++                .plane_state(plane.handle)
++                .and_then(|state| state.config.as_ref())
++                .and_then(|config| config.color.as_ref());
++            let unchanged = match (previous_color, config.color.as_ref()) {
++                (None, None) => true,
++                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
++                _ => false,
++            };
++            if !unchanged {
++                trace!(
++                    "skipping async scan-out on {:?} for element {:?}, plane color changes",
++                    plane.handle, element_id
++                );
++                return Err(Some(RenderingReason::AsyncScanoutFailed));
++            }
++        }
++
+         let is_compatible = previous_state
+             .plane_state(plane.handle)
+             .map(|state| {
+diff --git a/src/backend/drm/device/atomic.rs b/src/backend/drm/device/atomic.rs
+index f127f67a..3d89e680 100644
+--- a/src/backend/drm/device/atomic.rs
++++ b/src/backend/drm/device/atomic.rs
+@@ -11,6 +11,7 @@ use drm::control::{
+ };
+ 
+ use super::DrmDeviceFd;
++use crate::backend::drm::colorop::{ColorPipeline, discover_plane_pipelines};
+ use crate::backend::drm::error::AccessError;
+ use crate::{backend::drm::error::Error, utils::DevPath};
+ 
+@@ -30,6 +31,23 @@ pub struct PropMapping {
+     pub planes: HashMap<plane::Handle, HashMap<String, property::Handle>>,
+     /// Raw values of the planes' `COLOR_ENCODING` / `COLOR_RANGE` enums, for planes having them
+     pub plane_yuv: HashMap<plane::Handle, PlaneYuvEnums>,
++    /// Color pipelines of planes exposing `COLOR_PIPELINE` (needs the plane color pipeline cap)
++    pub plane_pipelines: HashMap<plane::Handle, Arc<[ColorPipeline]>>,
++    /// Post-blending color properties of the CRTCs
++    pub crtc_color: HashMap<crtc::Handle, CrtcColorEnums>,
++}
++
++/// Raw values of a CRTC's post-blending color properties
++#[derive(Clone, Debug, Default)]
++pub struct CrtcColorEnums {
++    /// NVIDIA `NV_CRTC_REGAMMA_TF` = "Default"
++    pub regamma_default: Option<u64>,
++    /// NVIDIA `NV_CRTC_REGAMMA_TF` = "PQ (Perceptual Quantizer)"
++    pub regamma_pq: Option<u64>,
++    /// NVIDIA `NV_CRTC_REGAMMA_DIVISOR` exists
++    pub regamma_divisor: bool,
++    /// The CRTC has a `CTM` property
++    pub ctm: bool,
+ }
+ 
+ /// Raw enum values a plane accepts for its YCbCr `COLOR_ENCODING` and `COLOR_RANGE` properties
+@@ -153,6 +171,29 @@ impl AtomicDrmDevice {
+         map_props(&dev.fd, &planes, &mut mapping.planes)?;
+         let plane_yuv = map_plane_yuv_enums(&dev.fd, &mapping.planes);
+         mapping.plane_yuv = plane_yuv;
++        mapping.plane_pipelines = mapping
++            .planes
++            .iter()
++            .filter_map(|(plane, props)| {
++                let prop = props.get("COLOR_PIPELINE")?;
++                let pipelines = discover_plane_pipelines(&dev.fd, *plane, *prop);
++                for pipeline in &pipelines {
++                    debug!(
++                        ?plane,
++                        "color pipeline {:?} ({}): {:?}",
++                        pipeline.name,
++                        pipeline.id,
++                        pipeline
++                            .ops
++                            .iter()
++                            .map(|op| (op.kind, op.can_bypass()))
++                            .collect::<Vec<_>>()
++                    );
++                }
++                Some((*plane, Arc::from(pipelines)))
++            })
++            .collect();
++        mapping.crtc_color = map_crtc_color_enums(&dev.fd, &mapping.crtcs);
+ 
+         dev.old_state = old_state;
+         trace!("Mapping: {:#?}", mapping);
+@@ -324,6 +365,38 @@ where
+         })
+ }
+ 
++fn enum_value<D: ControlDevice>(fd: &D, prop: Option<&property::Handle>, name: &str) -> Option<u64> {
++    let info = fd.get_property(*prop?).ok()?;
++    let property::ValueType::Enum(values) = info.value_type() else {
++        return None;
++    };
++    let (_, values) = values.values();
++    values
++        .iter()
++        .find(|value| value.name().to_bytes() == name.as_bytes())
++        .map(|value| value.value())
++}
++
++/// Looks up the CRTCs' post-blending color properties.
++fn map_crtc_color_enums<D: ControlDevice>(
++    fd: &D,
++    crtcs: &HashMap<crtc::Handle, HashMap<String, property::Handle>>,
++) -> HashMap<crtc::Handle, CrtcColorEnums> {
++    crtcs
++        .iter()
++        .map(|(crtc, props)| {
++            let regamma = props.get("NV_CRTC_REGAMMA_TF");
++            let enums = CrtcColorEnums {
++                regamma_default: enum_value(fd, regamma, "Default"),
++                regamma_pq: enum_value(fd, regamma, "PQ (Perceptual Quantizer)"),
++                regamma_divisor: props.contains_key("NV_CRTC_REGAMMA_DIVISOR"),
++                ctm: props.contains_key("CTM"),
++            };
++            (*crtc, enums)
++        })
++        .collect()
++}
++
+ /// Looks up the raw values of the YCbCr `COLOR_ENCODING` / `COLOR_RANGE` plane enums.
+ fn map_plane_yuv_enums<D: ControlDevice>(
+     fd: &D,
+diff --git a/src/backend/drm/mod.rs b/src/backend/drm/mod.rs
+index eb4522fe..be4487ec 100644
+--- a/src/backend/drm/mod.rs
++++ b/src/backend/drm/mod.rs
+@@ -71,6 +71,7 @@
+ //! [`DrmDevice`] instead.
+ 
+ #[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
++pub mod colorop;
+ pub mod compositor;
+ pub(crate) mod device;
+ #[cfg(feature = "backend_drm")]
+@@ -98,7 +99,9 @@ pub use error::Error as DrmError;
+ use indexmap::IndexSet;
+ #[cfg(feature = "backend_gbm")]
+ pub use surface::gbm::{Error as GbmBufferedSurfaceError, GbmBufferedSurface};
+-pub use surface::{DrmSurface, PlaneConfig, PlaneDamageClips, PlaneState, VrrSupport};
++pub use surface::{
++    CrtcColor, CrtcColorCaps, DrmSurface, PlaneConfig, PlaneDamageClips, PlaneState, VrrSupport,
++};
+ 
+ use drm::{
+     DriverCapability,
+diff --git a/src/backend/drm/surface/atomic.rs b/src/backend/drm/surface/atomic.rs
+index c541913e..771cc422 100644
+--- a/src/backend/drm/surface/atomic.rs
++++ b/src/backend/drm/surface/atomic.rs
+@@ -35,7 +35,11 @@ use crate::{
+ 
+ use tracing::{debug, info, info_span, instrument, trace, warn};
+ 
+-use super::{PlaneConfig, PlaneState, VrrSupport};
++use super::{CrtcColor, CrtcColorCaps, PlaneConfig, PlaneState, VrrSupport};
++use crate::backend::drm::colorop::{
++    COLOR_PIPELINE_BYPASS, ColorBlob, PlaneColor, PlaneColorTransform, SharedPlaneColorCache,
++    to_s31_32, yuv_to_rgb_matrix,
++};
+ 
+ /// Connector-level HDR properties applied atomically with page flips or commits.
+ #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+@@ -46,6 +50,58 @@ pub struct DrmConnectorHdrProps {
+     pub hdr_metadata_blob: Option<u64>,
+ }
+ 
++/// Raw post-blending color properties of a CRTC (`None` leaves a property untouched)
++#[derive(Debug, Clone, Default)]
++pub struct CrtcColorState {
++    regamma_tf: Option<u64>,
++    regamma_divisor: Option<u64>,
++    ctm: Option<u64>,
++    /// Keeps the CTM blob we created alive while it is in use
++    ctm_blob: Option<Arc<ColorBlob>>,
++}
++
++impl PartialEq for CrtcColorState {
++    fn eq(&self, other: &Self) -> bool {
++        self.regamma_tf == other.regamma_tf
++            && self.regamma_divisor == other.regamma_divisor
++            && self.ctm == other.ctm
++    }
++}
++
++impl CrtcColorState {
++    /// The driver defaults: no output encoding, identity CTM.
++    fn defaults(mapping: &PropMapping, crtc: crtc::Handle) -> Self {
++        let enums = mapping.crtc_color.get(&crtc);
++        CrtcColorState {
++            regamma_tf: enums.and_then(|e| e.regamma_default),
++            regamma_divisor: enums.filter(|e| e.regamma_divisor).map(|_| 1u64 << 32),
++            ctm: enums.filter(|e| e.ctm).map(|_| 0),
++            ctm_blob: None,
++        }
++    }
++
++    fn read<A: ControlDevice>(fd: &A, crtc: crtc::Handle, mapping: &PropMapping) -> Self {
++        let mut state = CrtcColorState::default();
++        let Some(props) = mapping.crtcs.get(&crtc) else {
++            return state;
++        };
++        let Ok(values) = fd.get_properties(crtc) else {
++            return state;
++        };
++        let (ids, vals) = values.as_props_and_values();
++        for (&id, &val) in ids.iter().zip(vals.iter()) {
++            if props.get("NV_CRTC_REGAMMA_TF") == Some(&id) {
++                state.regamma_tf = Some(val);
++            } else if props.get("NV_CRTC_REGAMMA_DIVISOR") == Some(&id) {
++                state.regamma_divisor = Some(val);
++            } else if props.get("CTM") == Some(&id) {
++                state.ctm = Some(val);
++            }
++        }
++        state
++    }
++}
++
+ #[derive(Debug, Clone)]
+ pub struct State {
+     pub active: bool,
+@@ -54,6 +110,7 @@ pub struct State {
+     pub vrr: bool,
+     pub connectors: HashSet<connector::Handle>,
+     pub hdr_props: HashMap<connector::Handle, DrmConnectorHdrProps>,
++    pub crtc_color: CrtcColorState,
+ }
+ 
+ impl PartialEq for State {
+@@ -64,6 +121,7 @@ impl PartialEq for State {
+             && self.vrr == other.vrr
+             && self.connectors == other.connectors
+             && self.hdr_props == other.hdr_props
++            && self.crtc_color == other.crtc_color
+     }
+ }
+ 
+@@ -176,6 +234,7 @@ impl State {
+             vrr: vrr.unwrap_or(false),
+             connectors: current_connectors,
+             hdr_props: current_hdr_props,
++            crtc_color: CrtcColorState::read(fd, crtc, prop_mapping),
+         })
+     }
+ 
+@@ -184,6 +243,7 @@ impl State {
+         self.blob = property::Value::Unknown(0);
+         self.connectors.clear();
+         self.hdr_props.clear();
++        self.crtc_color = CrtcColorState::default();
+         self.active = false;
+         self.vrr = false;
+     }
+@@ -200,6 +260,9 @@ pub struct AtomicDrmSurface {
+     state: RwLock<State>,
+     pending: RwLock<State>,
+     hdr_dirty: AtomicBool,
++    plane_colors: SharedPlaneColorCache,
++    /// Color pipeline programming of each plane as last committed
++    committed_plane_colors: Mutex<HashMap<plane::Handle, Option<Arc<PlaneColor>>>>,
+     pub(super) span: tracing::Span,
+     supports_async_page_flips: bool,
+ }
+@@ -238,6 +301,7 @@ impl AtomicDrmSurface {
+             vrr: false,
+             connectors: connectors.iter().copied().collect(),
+             hdr_props: state.hdr_props.clone(),
++            crtc_color: CrtcColorState::defaults(&prop_mapping.read().unwrap(), crtc),
+         };
+ 
+         drop(_guard);
+@@ -252,6 +316,8 @@ impl AtomicDrmSurface {
+             state: RwLock::new(state),
+             pending: RwLock::new(pending),
+             hdr_dirty: AtomicBool::new(false),
++            plane_colors: Default::default(),
++            committed_plane_colors: Default::default(),
+             span,
+             supports_async_page_flips,
+         };
+@@ -387,6 +453,7 @@ impl AtomicDrmSurface {
+                     fb: test_buffer.fb,
+                     fence: None,
+                     yuv: None,
++                    color: None,
+                 }),
+             };
+ 
+@@ -401,6 +468,7 @@ impl AtomicDrmSurface {
+                 [],
+                 [&plane_state],
+                 &pending.hdr_props,
++                Some(&pending.crtc_color),
+                 false,
+             )?;
+             self.fd
+@@ -449,6 +517,7 @@ impl AtomicDrmSurface {
+                 fb: test_buffer.fb,
+                 fence: None,
+                 yuv: None,
++                color: None,
+             }),
+         };
+ 
+@@ -463,6 +532,7 @@ impl AtomicDrmSurface {
+             [&conn],
+             [&plane_state],
+             &pending.hdr_props,
++            Some(&pending.crtc_color),
+             false,
+         )?;
+         self.fd
+@@ -512,6 +582,7 @@ impl AtomicDrmSurface {
+                 fb: test_buffer.fb,
+                 fence: None,
+                 yuv: None,
++                color: None,
+             }),
+         };
+         let req = AtomicRequest::build_request(
+@@ -523,6 +594,7 @@ impl AtomicDrmSurface {
+             removed,
+             [&plane_state],
+             &pending.hdr_props,
++            Some(&pending.crtc_color),
+             false,
+         )?;
+ 
+@@ -569,6 +641,7 @@ impl AtomicDrmSurface {
+                 fb: test_buffer.fb,
+                 fence: None,
+                 yuv: None,
++                color: None,
+             }),
+         };
+         let req = AtomicRequest::build_request(
+@@ -580,6 +653,7 @@ impl AtomicDrmSurface {
+             [],
+             [&plane_state],
+             &pending.hdr_props,
++            Some(&pending.crtc_color),
+             false,
+         )?;
+         if let Err(err) = self
+@@ -694,6 +768,7 @@ impl AtomicDrmSurface {
+                 fb: test_buffer.fb,
+                 fence: None,
+                 yuv: None,
++                color: None,
+             }),
+         };
+ 
+@@ -706,6 +781,7 @@ impl AtomicDrmSurface {
+             &[],
+             [&plane_config],
+             &pending.hdr_props,
++            Some(&pending.crtc_color),
+             false,
+         )?;
+ 
+@@ -750,6 +826,139 @@ impl AtomicDrmSurface {
+         conn: connector::Handle,
+         colorspace: Option<u64>,
+         hdr_metadata_blob: Option<u64>,
++    ) -> Result<bool, Error> {
++        self.set_output_color_properties(conn, colorspace, hdr_metadata_blob, None)
++    }
++
++    /// Post-blending color capabilities of the CRTC.
++    pub fn crtc_color_caps(&self) -> CrtcColorCaps {
++        let mapping = self.prop_mapping.read().unwrap();
++        let enums = mapping.crtc_color.get(&self.crtc);
++        CrtcColorCaps {
++            pq_encode: enums.is_some_and(|e| {
++                e.regamma_pq.is_some() && e.regamma_default.is_some() && e.regamma_divisor
++            }),
++            ctm: enums.is_some_and(|e| e.ctm),
++        }
++    }
++
++    fn crtc_color_state(&self, mapping: &PropMapping, color: CrtcColor) -> Result<CrtcColorState, Error> {
++        let enums = mapping.crtc_color.get(&self.crtc).cloned().unwrap_or_default();
++        let unknown = |name| Error::UnknownProperty {
++            handle: self.crtc.into(),
++            name,
++        };
++        let mut state = CrtcColorState::defaults(mapping, self.crtc);
++        if let Some(divisor) = color.pq_divisor {
++            state.regamma_tf = Some(enums.regamma_pq.ok_or(unknown("NV_CRTC_REGAMMA_TF"))?);
++            if !enums.regamma_divisor {
++                return Err(unknown("NV_CRTC_REGAMMA_DIVISOR"));
++            }
++            // The divisor property only accepts values >= 1.0.
++            state.regamma_divisor = Some(to_s31_32(divisor.max(1.0)));
++        }
++        if let Some(ctm) = color.ctm {
++            if !enums.ctm {
++                return Err(unknown("CTM"));
++            }
++            let data = ctm.iter().flat_map(|v| to_s31_32(*v).to_ne_bytes()).collect();
++            let blob = ColorBlob::create(self.fd.device_fd(), data).map_err(|source| {
++                Error::Access(AccessError {
++                    errmsg: "Failed to create CTM blob",
++                    dev: self.fd.dev_path(),
++                    source,
++                })
++            })?;
++            state.ctm = Some(blob.id());
++            state.ctm_blob = Some(Arc::new(blob));
++        }
++        Ok(state)
++    }
++
++    fn plane_colors_unchanged(&self, planes: &[PlaneState<'_>]) -> bool {
++        let committed = self.committed_plane_colors.lock().unwrap();
++        planes.iter().all(|plane| {
++            let new = plane.config.as_ref().and_then(|c| c.color.as_ref());
++            let old = committed.get(&plane.handle).and_then(|c| c.as_ref());
++            match (old, new) {
++                (None, None) => true,
++                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || (a.pipeline == b.pipeline && a.props == b.props),
++                _ => false,
++            }
++        })
++    }
++
++    fn record_plane_colors(&self, planes: &[PlaneState<'_>]) {
++        let mut committed = self.committed_plane_colors.lock().unwrap();
++        for plane in planes {
++            committed.insert(
++                plane.handle,
++                plane.config.as_ref().and_then(|c| c.color.clone()),
++            );
++        }
++    }
++
++    /// Whether `plane` offers color pipelines.
++    pub fn plane_has_color_pipeline(&self, plane: plane::Handle) -> bool {
++        self.prop_mapping
++            .read()
++            .unwrap()
++            .plane_pipelines
++            .get(&plane)
++            .is_some_and(|p| !p.is_empty())
++    }
++
++    /// Resolves the color programming `plane` needs to show a framebuffer with `transform`
++    /// (`yuv` set for YCbCr framebuffers).
++    pub fn resolve_plane_color(
++        &self,
++        plane: plane::Handle,
++        transform: Option<&PlaneColorTransform>,
++        yuv: Option<YuvConversionHints>,
++    ) -> Result<Option<Arc<PlaneColor>>, Error> {
++        let mapping = self.prop_mapping.read().unwrap();
++        let has_pipeline_prop = mapping.plane_prop_handle(plane, "COLOR_PIPELINE").is_ok();
++        let mut transform = transform.copied().unwrap_or_default();
++        if let Some(hints) = yuv {
++            if !has_pipeline_prop {
++                // COLOR_ENCODING / COLOR_RANGE convert; anything else needs a pipeline.
++                return if transform.is_identity() {
++                    Ok(None)
++                } else {
++                    Err(Error::UnsupportedPlaneConfiguration(plane))
++                };
++            }
++            transform.pre_matrix = Some(yuv_to_rgb_matrix(hints));
++        }
++        if transform.is_identity() {
++            return Ok(None);
++        }
++        let pipelines = mapping
++            .plane_pipelines
++            .get(&plane)
++            .filter(|p| !p.is_empty())
++            .cloned()
++            .ok_or(Error::UnsupportedPlaneConfiguration(plane))?;
++        drop(mapping);
++
++        self.plane_colors
++            .lock()
++            .unwrap()
++            .resolve(self.fd.device_fd(), plane, &pipelines, &transform)
++            .map(Some)
++            .ok_or(Error::UnsupportedPlaneConfiguration(plane))
++    }
++
++    /// Sets connector HDR properties together with the CRTC's post-blending color stage (`None`
++    /// keeps the pending one), to be committed atomically with the next frame.
++    ///
++    /// Tests like [`AtomicDrmSurface::set_hdr_properties`].
++    pub fn set_output_color_properties(
++        &self,
++        conn: connector::Handle,
++        colorspace: Option<u64>,
++        hdr_metadata_blob: Option<u64>,
++        crtc_color: Option<CrtcColor>,
+     ) -> Result<bool, Error> {
+         if !self.active.load(Ordering::SeqCst) {
+             return Err(Error::DeviceInactive);
+@@ -764,15 +973,22 @@ impl AtomicDrmSurface {
+ 
+         let mut current = self.state.write().unwrap();
+         let mut pending = self.pending.write().unwrap();
++        let prop_mapping = self.prop_mapping.read().unwrap();
++
++        let test_crtc_color = match crtc_color {
++            Some(color) => self.crtc_color_state(&prop_mapping, color)?,
++            None => pending.crtc_color.clone(),
++        };
+ 
+         if pending.hdr_props.get(&conn) == Some(&new_props)
+             && current.hdr_props.get(&conn) == Some(&new_props)
++            && pending.crtc_color == test_crtc_color
++            && current.crtc_color == test_crtc_color
+             && !self.hdr_dirty.load(Ordering::SeqCst)
+         {
+             return Ok(false);
+         }
+ 
+-        let prop_mapping = self.prop_mapping.read().unwrap();
+         let mut test_hdr_props = pending.hdr_props.clone();
+         test_hdr_props.insert(conn, new_props);
+ 
+@@ -790,6 +1006,7 @@ impl AtomicDrmSurface {
+                 fb: test_buffer.fb,
+                 fence: None,
+                 yuv: None,
++                color: None,
+             }),
+         };
+ 
+@@ -802,6 +1019,7 @@ impl AtomicDrmSurface {
+             &[],
+             [&plane_config],
+             &test_hdr_props,
++            Some(&test_crtc_color),
+             false,
+         )?;
+ 
+@@ -814,6 +1032,8 @@ impl AtomicDrmSurface {
+             {
+                 pending.hdr_props = test_hdr_props.clone();
+                 current.hdr_props = test_hdr_props;
++                pending.crtc_color = test_crtc_color.clone();
++                current.crtc_color = test_crtc_color;
+                 self.hdr_dirty.store(true, Ordering::SeqCst);
+                 return Ok(false);
+             }
+@@ -828,6 +1048,7 @@ impl AtomicDrmSurface {
+             .map_err(|_| Error::TestFailed(self.crtc))?;
+ 
+         pending.hdr_props = test_hdr_props;
++        pending.crtc_color = test_crtc_color;
+         self.hdr_dirty.store(true, Ordering::SeqCst);
+         Ok(true)
+     }
+@@ -877,6 +1098,9 @@ impl AtomicDrmSurface {
+         } else {
+             &empty_hdr
+         };
++        let crtc_color = (!async_commit
++            && (pending.crtc_color != current.crtc_color || self.hdr_dirty.load(Ordering::SeqCst)))
++        .then_some(&pending.crtc_color);
+ 
+         let req = AtomicRequest::build_request(
+             &prop_mapping,
+@@ -887,6 +1111,7 @@ impl AtomicDrmSurface {
+             removed,
+             &*planes,
+             hdr_props,
++            crtc_color,
+             async_commit,
+         )?;
+ 
+@@ -989,6 +1214,7 @@ impl AtomicDrmSurface {
+                 removed,
+                 &*planes,
+                 &pending.hdr_props,
++                Some(&pending.crtc_color),
+                 false,
+             )?;
+ 
+@@ -1047,6 +1273,7 @@ impl AtomicDrmSurface {
+         if result.is_ok() {
+             *current = pending.clone();
+             self.hdr_dirty.store(false, Ordering::SeqCst);
++            self.record_plane_colors(&planes);
+             for plane in planes.iter() {
+                 if plane.config.is_some() {
+                     used_planes.insert(plane.handle);
+@@ -1086,16 +1313,18 @@ impl AtomicDrmSurface {
+             return Err(Error::DeviceInactive);
+         }
+ 
++        let planes = planes.into_iter().collect::<Vec<_>>();
++
+         let hdr_dirty = self.hdr_dirty.load(Ordering::SeqCst);
+-        if hdr_dirty {
+-            // Connector property updates (Colorspace / HDR_OUTPUT_METADATA) are forbidden on
+-            // async page flips; force a synchronous vsync atomic flip for the transition frame.
++        if hdr_dirty || !self.plane_colors_unchanged(&planes) {
++            // Connector property updates (Colorspace / HDR_OUTPUT_METADATA) and colorops are
++            // forbidden on async page flips; force a synchronous vsync atomic flip for the
++            // transition frame.
+             flip_flags.remove(AtomicCommitFlags::PAGE_FLIP_ASYNC);
+         }
+ 
+         let is_async = flip_flags.contains(AtomicCommitFlags::PAGE_FLIP_ASYNC);
+         let mut used_planes = self.used_planes.lock().unwrap();
+-        let planes = planes.into_iter().collect::<Vec<_>>();
+ 
+         // page flips work just like commits with fewer parameters..
+         let prop_mapping = self.prop_mapping.read().unwrap();
+@@ -1106,6 +1335,7 @@ impl AtomicDrmSurface {
+         } else {
+             &empty_hdr
+         };
++        let crtc_color = hdr_dirty.then_some(&current.crtc_color);
+         let mut req = AtomicRequest::build_request(
+             &prop_mapping,
+             self.crtc,
+@@ -1115,6 +1345,7 @@ impl AtomicDrmSurface {
+             [],
+             &*planes,
+             hdr_props,
++            crtc_color,
+             is_async,
+         )?;
+         drop(current);
+@@ -1150,6 +1381,9 @@ impl AtomicDrmSurface {
+             if hdr_dirty {
+                 self.hdr_dirty.store(false, Ordering::SeqCst);
+             }
++            if !is_async {
++                self.record_plane_colors(&planes);
++            }
+             for plane in planes.iter() {
+                 if plane.config.is_some() {
+                     used_planes.insert(plane.handle);
+@@ -1191,6 +1425,7 @@ impl AtomicDrmSurface {
+ 
+         if result.is_ok() {
+             self.used_planes.lock().unwrap().remove(&plane);
++            self.committed_plane_colors.lock().unwrap().insert(plane, None);
+         }
+ 
+         result
+@@ -1233,6 +1468,7 @@ impl AtomicDrmSurface {
+ 
+         if res.is_ok() {
+             self.used_planes.lock().unwrap().clear();
++            self.committed_plane_colors.lock().unwrap().clear();
+             self.state.write().unwrap().clear();
+         }
+ 
+@@ -1381,6 +1617,7 @@ struct AtomicRequest<'a> {
+     crtc_props: HashMap<crtc::Handle, HashMap<&'static str, property::Value<'a>>>,
+     connector_props: HashMap<connector::Handle, HashMap<&'static str, property::Value<'a>>>,
+     plane_props: HashMap<plane::Handle, HashMap<&'static str, property::Value<'a>>>,
++    colorop_props: Vec<(crate::backend::drm::colorop::ColorOpHandle, property::Handle, u64)>,
+ }
+ 
+ #[cfg(not(debug_assertions))]
+@@ -1397,6 +1634,7 @@ impl fmt::Debug for AtomicRequest<'_> {
+             .field("crtcs", &self.crtc_props)
+             .field("connectors", &self.connector_props)
+             .field("plane", &self.plane_props)
++            .field("colorops", &self.colorop_props)
+             .finish()
+     }
+ }
+@@ -1409,6 +1647,20 @@ impl<'a> AtomicRequest<'a> {
+             crtc_props: HashMap::new(),
+             connector_props: HashMap::new(),
+             plane_props: HashMap::new(),
++            colorop_props: Vec::new(),
++        }
++    }
++
++    fn set_crtc_color(&mut self, crtc: crtc::Handle, color: &CrtcColorState) {
++        let crtc_props = self.crtc_props.entry(crtc).or_default();
++        if let Some(tf) = color.regamma_tf {
++            crtc_props.insert("NV_CRTC_REGAMMA_TF", property::Value::Unknown(tf));
++        }
++        if let Some(divisor) = color.regamma_divisor {
++            crtc_props.insert("NV_CRTC_REGAMMA_DIVISOR", property::Value::UnsignedRange(divisor));
++        }
++        if let Some(ctm) = color.ctm {
++            crtc_props.insert("CTM", property::Value::Blob(ctm));
+         }
+     }
+ 
+@@ -1564,10 +1816,34 @@ impl<'a> AtomicRequest<'a> {
+                     name: "alpha",
+                 });
+             }
++            let has_pipeline_prop = self.mapping.plane_prop_handle(handle, "COLOR_PIPELINE").is_ok();
++            if has_pipeline_prop {
++                // Async flips may not touch colorops; the compositor keeps the color unchanged.
++                if !skip_empty_in_fence {
++                    let pipeline = config.color.as_ref().map_or(COLOR_PIPELINE_BYPASS, |c| c.pipeline);
++                    plane_props.insert("COLOR_PIPELINE", property::Value::Unknown(pipeline));
++                    if let Some(color) = config.color.as_ref() {
++                        self.colorop_props.extend(color.props.iter().copied());
++                    }
++                }
++            } else if config.color.is_some() {
++                return Err(Error::UnknownProperty {
++                    handle: handle.into(),
++                    name: "COLOR_PIPELINE",
++                });
++            }
+             if let Some(hints) = config.yuv {
+-                let (encoding, range) = plane_yuv_values(self.mapping, handle, hints)?;
+-                plane_props.insert("COLOR_ENCODING", property::Value::Unknown(encoding));
+-                plane_props.insert("COLOR_RANGE", property::Value::Unknown(range));
++                if has_pipeline_prop {
++                    // With the color pipeline cap the kernel rejects COLOR_ENCODING / COLOR_RANGE;
++                    // the pipeline's first matrix converts instead.
++                    if config.color.is_none() {
++                        return Err(Error::UnsupportedPlaneConfiguration(handle));
++                    }
++                } else {
++                    let (encoding, range) = plane_yuv_values(self.mapping, handle, hints)?;
++                    plane_props.insert("COLOR_ENCODING", property::Value::Unknown(encoding));
++                    plane_props.insert("COLOR_RANGE", property::Value::Unknown(range));
++                }
+             }
+             if self.mapping.plane_prop_handle(handle, "FB_DAMAGE_CLIPS").is_ok() {
+                 if let Some(damage) = config.damage_clips.as_ref() {
+@@ -1626,11 +1902,17 @@ impl<'a> AtomicRequest<'a> {
+         if self.mapping.plane_prop_handle(plane, "IN_FENCE_FD").is_ok() {
+             plane_props.insert("IN_FENCE_FD", property::Value::SignedRange(-1));
+         }
++        if self.mapping.plane_prop_handle(plane, "COLOR_PIPELINE").is_ok() {
++            plane_props.insert("COLOR_PIPELINE", property::Value::Unknown(COLOR_PIPELINE_BYPASS));
++        }
+         Ok(())
+     }
+ 
+     fn build(&self) -> Result<AtomicModeReq, Error> {
+         let mut req = AtomicModeReq::new();
++        for (colorop, prop, value) in &self.colorop_props {
++            req.add_raw_property((*colorop).into(), *prop, *value);
++        }
+ 
+         for (crtc, props) in &self.crtc_props {
+             for (name, value) in props {
+@@ -1661,6 +1943,25 @@ impl<'a> AtomicRequest<'a> {
+         }
+     }
+ 
++    fn set_crtc_color(&mut self, crtc: crtc::Handle, color: &CrtcColorState) {
++        if let (Some(tf), Ok(prop)) = (
++            color.regamma_tf,
++            self.mapping.crtc_prop_handle(crtc, "NV_CRTC_REGAMMA_TF"),
++        ) {
++            self.request.add_property(crtc, prop, property::Value::Unknown(tf));
++        }
++        if let (Some(divisor), Ok(prop)) = (
++            color.regamma_divisor,
++            self.mapping.crtc_prop_handle(crtc, "NV_CRTC_REGAMMA_DIVISOR"),
++        ) {
++            self.request
++                .add_property(crtc, prop, property::Value::UnsignedRange(divisor));
++        }
++        if let (Some(ctm), Ok(prop)) = (color.ctm, self.mapping.crtc_prop_handle(crtc, "CTM")) {
++            self.request.add_property(crtc, prop, property::Value::Blob(ctm));
++        }
++    }
++
+     fn set_connector(&mut self, conn: connector::Handle, crtc: crtc::Handle) -> Result<(), Error> {
+         self.request.add_property(
+             conn,
+@@ -1848,18 +2149,45 @@ impl<'a> AtomicRequest<'a> {
+                     name: "rotation",
+                 });
+             }
++            let pipeline_prop = self.mapping.plane_prop_handle(handle, "COLOR_PIPELINE").ok();
++            if let Some(prop) = pipeline_prop {
++                // Async flips may not touch colorops; the compositor keeps the color unchanged.
++                if !skip_empty_in_fence {
++                    let pipeline = config.color.as_ref().map_or(COLOR_PIPELINE_BYPASS, |c| c.pipeline);
++                    self.request
++                        .add_property(handle, prop, property::Value::Unknown(pipeline));
++                    if let Some(color) = config.color.as_ref() {
++                        for (colorop, prop, value) in &color.props {
++                            self.request.add_raw_property((*colorop).into(), *prop, *value);
++                        }
++                    }
++                }
++            } else if config.color.is_some() {
++                return Err(Error::UnknownProperty {
++                    handle: handle.into(),
++                    name: "COLOR_PIPELINE",
++                });
++            }
+             if let Some(hints) = config.yuv {
+-                let (encoding, range) = plane_yuv_values(self.mapping, handle, hints)?;
+-                self.request.add_property(
+-                    handle,
+-                    self.mapping.plane_prop_handle(handle, "COLOR_ENCODING")?,
+-                    property::Value::Unknown(encoding),
+-                );
+-                self.request.add_property(
+-                    handle,
+-                    self.mapping.plane_prop_handle(handle, "COLOR_RANGE")?,
+-                    property::Value::Unknown(range),
+-                );
++                if pipeline_prop.is_some() {
++                    // With the color pipeline cap the kernel rejects COLOR_ENCODING / COLOR_RANGE;
++                    // the pipeline's first matrix converts instead.
++                    if config.color.is_none() {
++                        return Err(Error::UnsupportedPlaneConfiguration(handle));
++                    }
++                } else {
++                    let (encoding, range) = plane_yuv_values(self.mapping, handle, hints)?;
++                    self.request.add_property(
++                        handle,
++                        self.mapping.plane_prop_handle(handle, "COLOR_ENCODING")?,
++                        property::Value::Unknown(encoding),
++                    );
++                    self.request.add_property(
++                        handle,
++                        self.mapping.plane_prop_handle(handle, "COLOR_RANGE")?,
++                        property::Value::Unknown(range),
++                    );
++                }
+             }
+             if let Ok(prop) = self.mapping.plane_prop_handle(handle, "alpha") {
+                 self.request.add_property(
+@@ -1979,6 +2307,10 @@ impl<'a> AtomicRequest<'a> {
+             self.request
+                 .add_property(plane, prop, property::Value::SignedRange(-1));
+         }
++        if let Ok(prop) = self.mapping.plane_prop_handle(plane, "COLOR_PIPELINE") {
++            self.request
++                .add_property(plane, prop, property::Value::Unknown(COLOR_PIPELINE_BYPASS));
++        }
+         Ok(())
+     }
+ 
+@@ -1998,6 +2330,7 @@ impl<'a> AtomicRequest<'a> {
+         removed_connectors: impl IntoIterator<Item = &'a connector::Handle>,
+         planes: impl IntoIterator<Item = &'a PlaneState<'a>>,
+         hdr_props: &HashMap<connector::Handle, DrmConnectorHdrProps>,
++        crtc_color: Option<&CrtcColorState>,
+         skip_empty_in_fence: bool,
+     ) -> Result<AtomicRequest<'a>, Error> {
+         let mut req = AtomicRequest::new(mapping);
+@@ -2025,6 +2358,9 @@ impl<'a> AtomicRequest<'a> {
+ 
+         // Set the crtc properties (active, mode_id, vrr_enabled).
+         req.set_crtc(crtc, blob, vrr)?;
++        if let Some(crtc_color) = crtc_color {
++            req.set_crtc_color(crtc, crtc_color);
++        }
+ 
+         for plane_state in planes.into_iter() {
+             req.set_plane(crtc, plane_state, skip_empty_in_fence)?;
+diff --git a/src/backend/drm/surface/gbm.rs b/src/backend/drm/surface/gbm.rs
+index b9716e1e..fbe2c7b5 100644
+--- a/src/backend/drm/surface/gbm.rs
++++ b/src/backend/drm/surface/gbm.rs
+@@ -228,6 +228,7 @@ where
+                 fb: *handle.as_ref(),
+                 fence: None,
+                 yuv: None,
++                color: None,
+             }),
+         };
+ 
+@@ -398,6 +399,7 @@ where
+                 fb: *handle.as_ref(),
+                 fence: fence.as_ref().map(|fence| fence.as_fd()),
+                 yuv: None,
++                color: None,
+             }),
+         };
+ 
+diff --git a/src/backend/drm/surface/mod.rs b/src/backend/drm/surface/mod.rs
+index 1658ee8f..ea8aec74 100644
+--- a/src/backend/drm/surface/mod.rs
++++ b/src/backend/drm/surface/mod.rs
+@@ -17,6 +17,7 @@ use super::{
+     plane_type,
+ };
+ use crate::backend::allocator::dmabuf::YuvConversionHints;
++use crate::backend::drm::colorop::{PlaneColor, PlaneColorTransform};
+ use crate::utils::DevPath;
+ use crate::utils::{Buffer, Physical, Point, Rectangle, Transform};
+ #[allow(unused_imports)]
+@@ -162,7 +163,35 @@ pub struct PlaneConfig<'a> {
+     pub fence: Option<BorrowedFd<'a>>,
+     /// YCbCr→RGB conversion for a YCbCr framebuffer (`None` for RGB framebuffers),
+     /// programmed through the plane's `COLOR_ENCODING` / `COLOR_RANGE` properties
++    ///
++    /// Planes with a color pipeline convert YCbCr through [`PlaneConfig::color`] instead, which
++    /// must then be set (see [`DrmSurface::resolve_plane_color`]).
+     pub yuv: Option<YuvConversionHints>,
++    /// Color pipeline programming of the plane (`None` selects no pipeline)
++    pub color: Option<Arc<PlaneColor>>,
++}
++
++/// Post-blending color stage of a CRTC
++#[derive(Debug, Clone, Copy, PartialEq, Default)]
++pub struct CrtcColor {
++    /// Encode the blended linear light to SMPTE ST 2084 PQ, with a blended value of `divisor`
++    /// becoming 10 000 cd/m² (NVIDIA `NV_CRTC_REGAMMA_TF` / `NV_CRTC_REGAMMA_DIVISOR`).
++    ///
++    /// `None` leaves the output unencoded, as without color management.
++    pub pq_divisor: Option<f64>,
++    /// Row-major 3x3 matrix applied to blended pixels of planes without a color pipeline (`CTM`)
++    ///
++    /// `None` is the identity.
++    pub ctm: Option<[f64; 9]>,
++}
++
++/// Post-blending color capabilities of a CRTC
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub struct CrtcColorCaps {
++    /// The CRTC can encode blended linear light to PQ ([`CrtcColor::pq_divisor`])
++    pub pq_encode: bool,
++    /// The CRTC has a `CTM` ([`CrtcColor::ctm`])
++    pub ctm: bool,
+ }
+ 
+ /// VRR support state
+@@ -376,6 +405,67 @@ impl DrmSurface {
+         }
+     }
+ 
++    /// Sets connector HDR properties (like [`DrmSurface::set_hdr_properties`]) together with the
++    /// CRTC's post-blending color stage, all applied atomically on the next frame submission.
++    pub fn set_output_color_properties(
++        &self,
++        conn: connector::Handle,
++        colorspace: Option<u64>,
++        hdr_metadata_blob: Option<u64>,
++        crtc_color: CrtcColor,
++    ) -> Result<bool, Error> {
++        match &*self.internal {
++            DrmSurfaceInternal::Atomic(surf) => {
++                surf.set_output_color_properties(conn, colorspace, hdr_metadata_blob, Some(crtc_color))
++            }
++            DrmSurfaceInternal::Legacy(_) => Err(Error::UnknownProperty {
++                handle: self.crtc.into(),
++                name: "NV_CRTC_REGAMMA_TF",
++            }),
++        }
++    }
++
++    /// Post-blending color capabilities of the CRTC
++    pub fn crtc_color_caps(&self) -> CrtcColorCaps {
++        match &*self.internal {
++            DrmSurfaceInternal::Atomic(surf) => surf.crtc_color_caps(),
++            DrmSurfaceInternal::Legacy(_) => CrtcColorCaps::default(),
++        }
++    }
++
++    /// Whether `plane` offers color pipelines (needs
++    /// [`DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE`](crate::backend::drm::colorop::DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE)
++    /// to be set before the device was opened)
++    pub fn plane_has_color_pipeline(&self, plane: plane::Handle) -> bool {
++        match &*self.internal {
++            DrmSurfaceInternal::Atomic(surf) => surf.plane_has_color_pipeline(plane),
++            DrmSurfaceInternal::Legacy(_) => false,
++        }
++    }
++
++    /// Resolves the color programming `plane` needs to show a framebuffer with `transform`.
++    ///
++    /// `yuv` is set for YCbCr framebuffers. Returns `Ok(None)` when the plane shows the
++    /// framebuffer without a pipeline, and an error when no pipeline of the plane can express the
++    /// transform.
++    pub fn resolve_plane_color(
++        &self,
++        plane: plane::Handle,
++        transform: Option<&PlaneColorTransform>,
++        yuv: Option<YuvConversionHints>,
++    ) -> Result<Option<Arc<PlaneColor>>, Error> {
++        match &*self.internal {
++            DrmSurfaceInternal::Atomic(surf) => surf.resolve_plane_color(plane, transform, yuv),
++            DrmSurfaceInternal::Legacy(_) => {
++                if transform.is_some_and(|t| !t.is_identity()) {
++                    Err(Error::UnsupportedPlaneConfiguration(plane))
++                } else {
++                    Ok(None)
++                }
++            }
++        }
++    }
++
+     /// Returns `true` if connector HDR properties are pending atomic submission on the next flip.
+     pub fn has_pending_hdr_change(&self) -> bool {
+         match &*self.internal {
+diff --git a/src/backend/renderer/element/mod.rs b/src/backend/renderer/element/mod.rs
+index 29bd6a62..8efb16a5 100644
+--- a/src/backend/renderer/element/mod.rs
++++ b/src/backend/renderer/element/mod.rs
+@@ -40,6 +40,7 @@ use super::{
+ };
+ 
+ pub mod memory;
++pub mod scanout_color;
+ pub mod solid;
+ #[cfg(feature = "wayland_frontend")]
+ pub mod surface;
+@@ -583,6 +584,14 @@ pub trait Element {
+         0
+     }
+ 
++    /// Color transform a KMS plane has to apply to this element's buffer when the element is
++    /// scanned out directly; `None` when the buffer can be shown as it is.
++    ///
++    /// The DRM compositor composites the element when no plane can apply the transform.
++    fn scanout_color_transform(&self) -> Option<scanout_color::PlaneColorTransform> {
++        None
++    }
++
+     /// Hint for DRM backend on how the element should be presented
+     fn presentation_mode(&self) -> PresentationMode {
+         PresentationMode::VSync
+@@ -696,6 +705,10 @@ where
+         (*self).framebuffer_effect_margin(scale)
+     }
+ 
++    fn scanout_color_transform(&self) -> Option<scanout_color::PlaneColorTransform> {
++        (*self).scanout_color_transform()
++    }
++
+     fn presentation_mode(&self) -> PresentationMode {
+         (*self).presentation_mode()
+     }
+@@ -821,6 +834,10 @@ impl<E: Element> Element for NamespacedElement<E> {
+         self.inner.framebuffer_effect_margin(scale)
+     }
+ 
++    fn scanout_color_transform(&self) -> Option<scanout_color::PlaneColorTransform> {
++        self.inner.scanout_color_transform()
++    }
++
+     fn presentation_mode(&self) -> PresentationMode {
+         self.inner.presentation_mode()
+     }
+@@ -1162,6 +1179,19 @@ macro_rules! render_elements_internal {
+             }
+         }
+ 
++        fn scanout_color_transform(&self) -> Option<$crate::backend::renderer::element::scanout_color::PlaneColorTransform> {
++            match self {
++                $(
++                    #[allow(unused_doc_comments)]
++                    $(
++                        #[$meta]
++                    )*
++                    Self::$body(x) => $crate::render_elements_internal!(@call scanout_color_transform; x)
++                ),*,
++                Self::_GenericCatcher(_) => unreachable!(),
++            }
++        }
++
+         fn presentation_mode(&self) -> $crate::backend::renderer::PresentationMode {
+             match self {
+                 $(
+@@ -1868,6 +1898,10 @@ where
+         self.0.framebuffer_effect_margin(scale)
+     }
+ 
++    fn scanout_color_transform(&self) -> Option<scanout_color::PlaneColorTransform> {
++        self.0.scanout_color_transform()
++    }
++
+     fn presentation_mode(&self) -> PresentationMode {
+         self.0.presentation_mode()
+     }
+diff --git a/src/backend/renderer/element/scanout_color.rs b/src/backend/renderer/element/scanout_color.rs
+new file mode 100644
+index 00000000..56167628
+--- /dev/null
++++ b/src/backend/renderer/element/scanout_color.rs
+@@ -0,0 +1,116 @@
++//! Color transforms KMS planes may apply to scanned-out buffers.
++//!
++//! A [`PlaneColorTransform`] describes how a plane has to process an element's buffer so the
++//! result matches what composition would produce. Elements report it through
++//! [`Element::scanout_color_transform`](super::Element::scanout_color_transform); the DRM
++//! compositor maps it onto a plane color pipeline (see `backend::drm::colorop`) and composites the
++//! element when no plane can express it.
++
++/// Decoding function of a [`PlaneColorTransform`]
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub enum PlaneEotf {
++    /// IEC 61966-2-1 two-piece sRGB EOTF, `[0, 1] → [0, 1]`
++    Srgb,
++    /// Pure power function `x^p`, `[0, 1] → [0, 1]`
++    Power(f32),
++    /// ITU-R BT.1886 for a display whose black is `black` times its white, `[0, 1] → [black, 1]`
++    Bt1886 {
++        /// Black luminance relative to white (`L_B / L_W`)
++        black: f32,
++    },
++    /// SMPTE ST 2084 PQ, decoded so that `1.0` is 80 cd/m² (10 000 cd/m² is `125.0`), like the KMS
++    /// `PQ 125 EOTF` curve
++    Pq125,
++}
++
++impl PlaneEotf {
++    /// Evaluates the function normalized to `[0, 1]`, returning the value and the factor that
++    /// restores the real scale.
++    pub(crate) fn eval_normalized(self, x: f64) -> (f64, f64) {
++        let x = x.clamp(0.0, 1.0);
++        match self {
++            Self::Srgb => {
++                let v = if x <= 0.04045 {
++                    x / 12.92
++                } else {
++                    ((x + 0.055) / 1.055).powf(2.4)
++                };
++                (v, 1.0)
++            }
++            Self::Power(p) => (x.powf(f64::from(p)), 1.0),
++            Self::Bt1886 { black } => {
++                let lb = f64::from(black).clamp(0.0, 0.999).powf(1.0 / 2.4);
++                let lw = 1.0f64;
++                let a = (lw - lb).powf(2.4);
++                let b = lb / (lw - lb);
++                ((a * (x + b).max(0.0).powf(2.4)).clamp(0.0, 1.0), 1.0)
++            }
++            Self::Pq125 => {
++                const M1: f64 = 2610.0 / 16384.0;
++                const M2: f64 = 2523.0 / 4096.0 * 128.0;
++                const C1: f64 = 3424.0 / 4096.0;
++                const C2: f64 = 2413.0 / 4096.0 * 32.0;
++                const C3: f64 = 2392.0 / 4096.0 * 32.0;
++                let p = x.powf(1.0 / M2);
++                let v = ((p - C1).max(0.0) / (C2 - C3 * p)).powf(1.0 / M1);
++                (v.clamp(0.0, 1.0), 125.0)
++            }
++        }
++    }
++}
++
++/// Color transform a plane applies to its framebuffer before blending
++///
++/// The stages run in order: `pre_matrix` on the encoded values, `eotf`, then `matrix` on the
++/// decoded values. Matrices are row-major 3x4: `out = M[.., 0..3] · in + M[.., 3]`.
++///
++/// For YCbCr framebuffers the pre-matrix is derived from the dmabuf's
++/// `YuvConversionHints` instead; channels enter it as `(Cr, Y, Cb)`.
++#[derive(Debug, Clone, Copy, PartialEq, Default)]
++pub struct PlaneColorTransform {
++    /// Affine transform of the encoded values (e.g. limited-range expansion of RGB)
++    pub pre_matrix: Option<[f64; 12]>,
++    /// Decoding function
++    pub eotf: Option<PlaneEotf>,
++    /// Affine transform of the decoded values (gamut conversion, luminance scaling, offsets)
++    pub matrix: Option<[f64; 12]>,
++}
++
++impl PlaneColorTransform {
++    /// Whether the transform leaves values untouched
++    pub fn is_identity(&self) -> bool {
++        self.pre_matrix.is_none() && self.eotf.is_none() && self.matrix.is_none()
++    }
++
++    /// Whether the transform decodes non-linearly.
++    ///
++    /// Planes blend after their pipeline, so translucent pixels of a premultiplied buffer only
++    /// come out right when the transform is linear.
++    pub fn is_nonlinear(&self) -> bool {
++        self.eotf.is_some()
++    }
++
++    pub(crate) fn key(&self) -> Vec<u64> {
++        let mut key = Vec::with_capacity(28);
++        let push_matrix = |key: &mut Vec<u64>, m: &Option<[f64; 12]>| match m {
++            Some(m) => {
++                key.push(1);
++                key.extend(m.iter().map(|v| v.to_bits()));
++            }
++            None => key.push(0),
++        };
++        push_matrix(&mut key, &self.pre_matrix);
++        match self.eotf {
++            None => key.push(0),
++            Some(PlaneEotf::Srgb) => key.push(1),
++            Some(PlaneEotf::Power(p)) => key.extend([2, u64::from(p.to_bits())]),
++            Some(PlaneEotf::Bt1886 { black }) => key.extend([3, u64::from(black.to_bits())]),
++            Some(PlaneEotf::Pq125) => key.push(4),
++        }
++        push_matrix(&mut key, &self.matrix);
++        key
++    }
++}
++
++/// Identity 3x4 matrix
++pub const IDENTITY_MATRIX: [f64; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+diff --git a/src/backend/renderer/element/surface.rs b/src/backend/renderer/element/surface.rs
+index 5740bb87..ce55e3a3 100644
+--- a/src/backend/renderer/element/surface.rs
++++ b/src/backend/renderer/element/surface.rs
+@@ -243,6 +243,7 @@ pub struct WaylandSurfaceRenderElement<R: Renderer> {
+     texture: WaylandSurfaceTexture<R>,
+     allow_direct_scanout: bool,
+     color_data: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
++    scanout_color: Option<super::scanout_color::PlaneColorTransform>,
+ }
+ 
+ impl<R: Renderer> fmt::Debug for WaylandSurfaceRenderElement<R> {
+@@ -324,6 +325,7 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
+             texture,
+             allow_direct_scanout: true,
+             color_data: None,
++            scanout_color: None,
+         })
+     }
+ 
+@@ -364,6 +366,14 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
+         self.color_data = data;
+     }
+ 
++    /// Sets the color transform a KMS plane has to apply when scanning this surface out.
++    pub fn set_scanout_color_transform(
++        &mut self,
++        transform: Option<super::scanout_color::PlaneColorTransform>,
++    ) {
++        self.scanout_color = transform;
++    }
++
+     /// Returns attached per-surface color metadata, if any.
+     pub fn color_data(&self) -> Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+         self.color_data.as_ref()
+@@ -455,6 +465,10 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
+         self.kind
+     }
+ 
++    fn scanout_color_transform(&self) -> Option<super::scanout_color::PlaneColorTransform> {
++        self.scanout_color
++    }
++
+     fn presentation_mode(&self) -> PresentationMode {
+         // On Wayland assume VSync as default preference
+         PresentationMode::VSync
+diff --git a/src/backend/renderer/element/utils/elements.rs b/src/backend/renderer/element/utils/elements.rs
+index 44ea5b2b..1bd29747 100644
+--- a/src/backend/renderer/element/utils/elements.rs
++++ b/src/backend/renderer/element/utils/elements.rs
+@@ -101,6 +101,12 @@ impl<E: Element> Element for RescaleRenderElement<E> {
+         }
+     }
+ 
++    fn scanout_color_transform(
++        &self,
++    ) -> Option<crate::backend::renderer::element::scanout_color::PlaneColorTransform> {
++        self.element.scanout_color_transform()
++    }
++
+     fn presentation_mode(&self) -> PresentationMode {
+         self.element.presentation_mode()
+     }
+@@ -308,6 +314,12 @@ impl<E: Element> Element for CropRenderElement<E> {
+         self.element.framebuffer_effect_margin(scale)
+     }
+ 
++    fn scanout_color_transform(
++        &self,
++    ) -> Option<crate::backend::renderer::element::scanout_color::PlaneColorTransform> {
++        self.element.scanout_color_transform()
++    }
++
+     fn presentation_mode(&self) -> PresentationMode {
+         self.element.presentation_mode()
+     }
+@@ -433,6 +445,12 @@ impl<E: Element> Element for RelocateRenderElement<E> {
+         self.element.framebuffer_effect_margin(scale)
+     }
+ 
++    fn scanout_color_transform(
++        &self,
++    ) -> Option<crate::backend::renderer::element::scanout_color::PlaneColorTransform> {
++        self.element.scanout_color_transform()
++    }
++
+     fn presentation_mode(&self) -> PresentationMode {
+         self.element.presentation_mode()
+     }
+-- 
+2.56.1
+

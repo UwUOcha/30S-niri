@@ -4,7 +4,8 @@ pub mod math;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use glam::Vec3;
+use glam::{Mat3, Vec3};
+use smithay::backend::renderer::element::scanout_color::{PlaneColorTransform, PlaneEotf};
 use smithay::backend::renderer::Color32F;
 
 pub use drm::{
@@ -611,6 +612,10 @@ pub struct OutputColorState {
     /// Optional dynamic HDR mastering metadata passed through from the active fullscreen HDR
     /// surface.
     pub passthrough_hdr_metadata: Option<HdrStaticMetadataInfo>,
+    /// HDR encoding runs on the display engine instead of the Output Finalize pass: the linear
+    /// FP16 scene is scanned out as it is, the CRTC encodes it to PQ, and planes decode directly
+    /// scanned-out client buffers through their KMS color pipelines.
+    pub kms_color_pipeline: bool,
     /// Current `wp_color_management_output_v1` image description.
     pub output_image_desc: Arc<ImageDescription>,
     /// Preferred `wp_color_management_surface_feedback_v1` image description.
@@ -642,6 +647,7 @@ impl OutputColorState {
             output_bpc,
             gamma_white_balance: [1.0, 1.0, 1.0],
             passthrough_hdr_metadata: None,
+            kms_color_pipeline: false,
             preferred_image_desc: output_desc.clone(),
             output_image_desc: output_desc,
         }
@@ -817,9 +823,141 @@ impl OutputColorState {
         Color32F::new(lin.x * a, lin.y * a, lin.z * a, a)
     }
 
+    /// Divisor of the CRTC PQ encoding in KMS color pipeline mode: a linear scene value of
+    /// `1.0` is `scene_white_nits`, and the CRTC encodes `divisor` as 10 000 cd/m².
+    pub fn crtc_pq_divisor(&self) -> f64 {
+        PQ_MAX_NITS / f64::from(self.scene_white_nits().max(1.0))
+    }
+
+    /// CRTC `CTM` in KMS color pipeline mode: the white balance the Output Finalize pass would
+    /// apply (night light in HDR), `None` when neutral.
+    pub fn crtc_ctm(&self) -> Option<[f64; 9]> {
+        let [r, g, b] = self.gamma_white_balance.map(f64::from);
+        (self.gamma_white_balance != [1.0; 3]).then_some([r, 0.0, 0.0, 0.0, g, 0.0, 0.0, 0.0, b])
+    }
+
+    /// The transform a KMS plane has to apply to a surface buffer in KMS color pipeline mode so it
+    /// lands in the linear scene exactly like composition would put it there (see
+    /// [`SurfaceShaderColorParams::compute`]). `None` when the plane cannot do it: tone mapping,
+    /// saturation adjustment, alpha modes other than premultiplied electrical, or transfer
+    /// functions without a plane equivalent.
+    pub fn plane_color_transform(
+        &self,
+        surface: Option<&SurfaceColorState>,
+    ) -> Option<PlaneColorTransform> {
+        if !self.kms_color_pipeline || !self.hdr_active {
+            return None;
+        }
+
+        let rep = surface.map(|s| s.representation).unwrap_or_default();
+        let yuv_buffer = surface.is_some_and(|s| s.yuv_buffer);
+        if rep.alpha_mode != AlphaMode::PremultipliedElectrical {
+            return None;
+        }
+        // The plane converts YCbCr itself; for RGB only full range or a range expansion works.
+        let pre_matrix = if yuv_buffer {
+            None
+        } else if rep.coefficients != ColorCoefficients::Identity {
+            return None;
+        } else if rep.range == ColorRange::Limited {
+            let s = 255.0 / 219.0;
+            let o = -16.0 / 219.0;
+            Some([s, 0.0, 0.0, o, 0.0, s, 0.0, o, 0.0, 0.0, s, o])
+        } else {
+            None
+        };
+
+        let scene_white = f64::from(self.scene_white_nits());
+        let intent = surface.map(|s| s.render_intent).unwrap_or_default();
+        let adapt_white = intent != RenderIntent::AbsoluteNoAdaptation;
+        let sdr_min = f64::from(self.sdr_min_luminance);
+
+        // (source primaries, decoding, scale, offset): scene = (scale * eotf(v) + offset), in
+        // linear source primaries normalized so 1.0 = scene white.
+        let (primaries, eotf, scale, offset) =
+            match surface.and_then(|s| s.image_description.as_deref()) {
+                Some(desc) if desc.is_hdr_content() => {
+                    if self.hdr_mapping(desc).1 {
+                        // Content brighter than the target needs tone mapping.
+                        return None;
+                    }
+                    match desc.tf {
+                        TransferFunction::St2084Pq => (
+                            desc.primaries,
+                            Some(PlaneEotf::Pq125),
+                            f64::from(SRGB_REFERENCE_WHITE_NITS) / scene_white,
+                            0.0,
+                        ),
+                        TransferFunction::ExtLinear => (
+                            desc.primaries,
+                            None,
+                            f64::from(desc.luminances.reference.max(1.0)) / scene_white,
+                            0.0,
+                        ),
+                        _ => return None,
+                    }
+                }
+                Some(desc) => {
+                    if self.adjusts_sdr_saturation() {
+                        return None;
+                    }
+                    let ref_nits = if intent == RenderIntent::Absolute {
+                        f64::from(desc.luminances.reference.clamp(1.0, self.target_max_nits()))
+                    } else {
+                        scene_white
+                    };
+                    match self.sdr_source_tf(desc.tf) {
+                        TransferFunction::ExtLinear => (desc.primaries, None, ref_nits / scene_white, 0.0),
+                        TransferFunction::Bt1886 => {
+                            let white = ref_nits.max(sdr_min + 1.0);
+                            (
+                                desc.primaries,
+                                Some(PlaneEotf::Bt1886 {
+                                    black: (sdr_min / white) as f32,
+                                }),
+                                white / scene_white,
+                                0.0,
+                            )
+                        }
+                        tf => (
+                            desc.primaries,
+                            Some(sdr_plane_eotf(tf)?),
+                            (ref_nits - sdr_min) / scene_white,
+                            sdr_min / scene_white,
+                        ),
+                    }
+                }
+                None => {
+                    if self.adjusts_sdr_saturation() {
+                        return None;
+                    }
+                    (
+                        Primaries::SRGB,
+                        Some(sdr_plane_eotf(self.sdr_eotf.transfer_function())?),
+                        (scene_white - sdr_min) / scene_white,
+                        sdr_min / scene_white,
+                    )
+                }
+            };
+
+        let gamut = rgb_to_rgb_matrix(primaries, self.target_primaries, adapt_white);
+        let white_balance = self.gamma_white_balance.map(f64::from);
+        Some(PlaneColorTransform {
+            pre_matrix,
+            eotf,
+            matrix: Some(plane_matrix(gamut, scale, offset, white_balance)),
+        })
+    }
+
     /// Returns `true` if a surface with `surface_color` can be directly scanned out onto
     /// the DRM primary plane of this output without color conversion or tone mapping.
+    ///
+    /// In KMS color pipeline mode this means the plane can apply the conversion
+    /// ([`Self::plane_color_transform`]).
     pub fn surface_allows_direct_scanout(&self, surface_color: Option<&SurfaceColorState>) -> bool {
+        if self.kms_color_pipeline {
+            return self.plane_color_transform(surface_color).is_some();
+        }
         if self.hdr_active && self.gamma_white_balance != [1.0; 3] {
             return false;
         }
@@ -865,6 +1003,32 @@ impl OutputColorState {
             None => (1000.0, true),
         }
     }
+}
+
+/// Plane decoding curve of a relative SDR transfer function.
+fn sdr_plane_eotf(tf: TransferFunction) -> Option<PlaneEotf> {
+    Some(match tf {
+        TransferFunction::CompoundPower24 => PlaneEotf::Srgb,
+        TransferFunction::Gamma22 => PlaneEotf::Power(2.2),
+        TransferFunction::Gamma28 => PlaneEotf::Power(2.8),
+        TransferFunction::Power(p) => PlaneEotf::Power(p),
+        _ => return None,
+    })
+}
+
+/// Row-major 3x4 `diag(white_balance) · gamut · (scale · x + offset)`.
+fn plane_matrix(gamut: Mat3, scale: f64, offset: f64, white_balance: [f64; 3]) -> [f64; 12] {
+    let mut m = [0.0; 12];
+    for row in 0..3 {
+        let mut row_sum = 0.0;
+        for col in 0..3 {
+            let g = f64::from(gamut.col(col)[row]);
+            m[row * 4 + col] = white_balance[row] * g * scale;
+            row_sum += g;
+        }
+        m[row * 4 + 3] = white_balance[row] * row_sum * offset;
+    }
+    m
 }
 
 /// GPU shader uniforms for decoding + gamut-mapping + tone-mapping a single surface into
@@ -1385,5 +1549,159 @@ mod tests {
         };
         assert!(straight.needs_color_pipeline());
         assert!(!output.surface_allows_direct_scanout(Some(&straight)));
+    }
+
+    fn kms_hdr_output() -> OutputColorState {
+        let mut output = OutputColorState::new_sdr(SdrEotf::Gamma22, 10);
+        output.hdr_supported = true;
+        output.hdr_active = true;
+        output.target_primaries = Primaries::BT2020;
+        output.max_luminance = 1000.0;
+        output.min_luminance = 0.0;
+        output.sdr_max_luminance = 203.0;
+        output.kms_color_pipeline = true;
+        output
+    }
+
+    fn apply_plane_transform(t: &PlaneColorTransform, rgb: [f64; 3]) -> [f64; 3] {
+        let decode = |v: f64| match t.eotf {
+            None => v,
+            Some(PlaneEotf::Srgb) => srgb_eotf(v),
+            Some(PlaneEotf::Power(p)) => v.clamp(0.0, 1.0).powf(f64::from(p)),
+            Some(PlaneEotf::Pq125) => pq_eotf(v) / f64::from(SRGB_REFERENCE_WHITE_NITS),
+            Some(PlaneEotf::Bt1886 { .. }) => unimplemented!(),
+        };
+        let lin = rgb.map(decode);
+        let m = t.matrix.unwrap();
+        [0, 1, 2].map(|r| {
+            m[r * 4] * lin[0] + m[r * 4 + 1] * lin[1] + m[r * 4 + 2] * lin[2] + m[r * 4 + 3]
+        })
+    }
+
+    #[test]
+    fn plane_transform_matches_composition_for_sdr() {
+        let mut output = kms_hdr_output();
+        output.sdr_min_luminance = 2.0;
+        let t = output.plane_color_transform(None).unwrap();
+        assert_eq!(t.eotf, Some(PlaneEotf::Power(2.2)));
+        assert!(t.pre_matrix.is_none());
+
+        for rgb in [[0.5f32, 0.2, 0.8], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [0.1, 0.9, 0.4]] {
+            let expect = output.srgb_color_to_linear_scene(Color32F::new(rgb[0], rgb[1], rgb[2], 1.0));
+            let got = apply_plane_transform(&t, rgb.map(f64::from));
+            for (g, e) in got.iter().zip(expect.components()) {
+                assert!((g - f64::from(e)).abs() < 1e-4, "{rgb:?}: {got:?} vs {expect:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn plane_transform_scales_pq_to_scene_white() {
+        let output = kms_hdr_output();
+        let desc = Arc::new(ImageDescription::windows_bt2100());
+        let surface = SurfaceColorState {
+            image_description: Some(desc),
+            ..Default::default()
+        };
+        let t = output.plane_color_transform(Some(&surface)).unwrap();
+        assert_eq!(t.eotf, Some(PlaneEotf::Pq125));
+        // 203 cd/m² in PQ lands on 1.0 in the scene.
+        let code = pq_oetf(203.0);
+        let got = apply_plane_transform(&t, [code; 3]);
+        for v in got {
+            assert!((v - 1.0).abs() < 1e-3, "{got:?}");
+        }
+        assert!(output.surface_allows_direct_scanout(Some(&surface)));
+    }
+
+    #[test]
+    fn plane_transform_converts_scrgb_linearly() {
+        let output = kms_hdr_output();
+        let surface = SurfaceColorState {
+            image_description: Some(Arc::new(ImageDescription::windows_scrgb())),
+            ..Default::default()
+        };
+        let t = output.plane_color_transform(Some(&surface)).unwrap();
+        assert_eq!(t.eotf, None);
+        assert!(!t.is_nonlinear());
+        // scRGB 1.0 is 80 cd/m².
+        let got = apply_plane_transform(&t, [1.0; 3]);
+        for v in got {
+            assert!((v - 80.0 / 203.0).abs() < 1e-4, "{got:?}");
+        }
+    }
+
+    #[test]
+    fn plane_transform_refuses_what_planes_cannot_do() {
+        let mut output = kms_hdr_output();
+
+        // Tone mapping.
+        let bright = SurfaceColorState {
+            image_description: Some(Arc::new(ImageDescription {
+                mastering: MasteringMetadata {
+                    max_luminance: Some(4000.0),
+                    ..Default::default()
+                },
+                ..ImageDescription::windows_bt2100()
+            })),
+            ..Default::default()
+        };
+        assert!(output.plane_color_transform(Some(&bright)).is_none());
+        assert!(!output.surface_allows_direct_scanout(Some(&bright)));
+
+        // Straight alpha.
+        let straight = SurfaceColorState {
+            representation: ColorRepresentation {
+                alpha_mode: AlphaMode::Straight,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(output.plane_color_transform(Some(&straight)).is_none());
+
+        // Saturation adjustment of SDR content.
+        output.sdr_saturation = 1.2;
+        assert!(output.plane_color_transform(None).is_none());
+
+        // Outside KMS color pipeline mode there is no plane transform.
+        let mut shader = kms_hdr_output();
+        shader.kms_color_pipeline = false;
+        assert!(shader.plane_color_transform(None).is_none());
+        assert!(!shader.surface_allows_direct_scanout(None));
+    }
+
+    #[test]
+    fn plane_transform_folds_white_balance_and_crtc_follows() {
+        let mut output = kms_hdr_output();
+        output.gamma_white_balance = [1.0, 0.8, 0.6];
+        let t = output.plane_color_transform(None).unwrap();
+        let got = apply_plane_transform(&t, [1.0; 3]);
+        assert!((got[0] - 1.0).abs() < 1e-4);
+        assert!((got[1] - 0.8).abs() < 1e-4);
+        assert!((got[2] - 0.6).abs() < 1e-4);
+
+        let ctm = output.crtc_ctm().unwrap();
+        assert_eq!(ctm, [1.0, 0.0, 0.0, 0.0, 0.8f32 as f64, 0.0, 0.0, 0.0, 0.6f32 as f64]);
+        assert!((output.crtc_pq_divisor() - 10000.0 / 203.0).abs() < 1e-9);
+
+        output.gamma_white_balance = [1.0; 3];
+        assert!(output.crtc_ctm().is_none());
+    }
+
+    #[test]
+    fn plane_transform_expands_limited_range_rgb() {
+        let output = kms_hdr_output();
+        let surface = SurfaceColorState {
+            representation: ColorRepresentation {
+                range: ColorRange::Limited,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let t = output.plane_color_transform(Some(&surface)).unwrap();
+        let pre = t.pre_matrix.unwrap();
+        let white = 235.0 / 255.0;
+        assert!((pre[0] * white + pre[3] - 1.0).abs() < 1e-9);
+        assert!((pre[0] * (16.0 / 255.0) + pre[3]).abs() < 1e-9);
     }
 }

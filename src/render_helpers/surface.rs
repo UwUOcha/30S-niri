@@ -9,7 +9,9 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Physical, Point, Scale};
 use smithay::wayland::compositor::{with_surface_tree_downward, TraversalAction};
 
-use super::color_pipeline::{surface_allows_direct_scanout, surface_allows_overlay_scanout};
+use super::color_pipeline::{
+    surface_allows_direct_scanout, surface_allows_overlay_scanout, surface_plane_color_transform,
+};
 use super::renderer::AsGlesRenderer;
 use super::texture::TextureBuffer;
 use super::BakedBuffer;
@@ -160,6 +162,12 @@ pub fn push_elements_from_surface_tree<R>(
                                 Some(&color_state),
                             );
                             elem.set_allow_direct_scanout(allow_scanout);
+                            if allow_scanout {
+                                elem.set_scanout_color_transform(surface_plane_color_transform(
+                                    renderer.as_gles_renderer(),
+                                    Some(&color_state),
+                                ));
+                            }
                             if color_state.needs_color_pipeline() {
                                 elem.set_color_data(Some(Arc::new(color_state)));
                             }

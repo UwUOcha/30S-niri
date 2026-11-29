@@ -9,6 +9,7 @@ use smithay::backend::allocator::{Buffer as AllocatorBuffer, Fourcc};
 use smithay::backend::renderer::damage::{
     Error as OutputDamageTrackerError, OutputDamageTracker, RenderOutputResult,
 };
+use smithay::backend::renderer::element::scanout_color::PlaneColorTransform;
 use smithay::backend::renderer::element::{RenderElement, RenderElementStates};
 use smithay::backend::renderer::gles::{
     GlesRenderer, GlesTarget, GlesTexProgram, GlesTexture, Uniform,
@@ -105,6 +106,20 @@ pub fn surface_allows_overlay_scanout(
             matches!(content_type, ContentType::Video | ContentType::Game)
         }
     }
+}
+
+/// The KMS plane color transform a surface needs on the output being collected for, when that
+/// output runs in KMS color pipeline mode.
+pub fn surface_plane_color_transform(
+    renderer: &GlesRenderer,
+    surface_color: Option<&SurfaceColorState>,
+) -> Option<PlaneColorTransform> {
+    let slot = renderer.egl_context().user_data().get::<ScanoutColorPolicy>()?;
+    let output_color = slot.0.borrow();
+    output_color
+        .as_ref()?
+        .plane_color_transform(surface_color)
+        .filter(|t| !t.is_identity())
 }
 
 pub fn surface_allows_direct_scanout(
@@ -272,6 +287,13 @@ impl LinearSceneBuffer {
     /// Whether the linear pipeline failed persistently on this output and must not be used.
     pub fn is_unavailable(&self) -> bool {
         self.unavailable
+    }
+
+    /// Marks the linear pipeline as persistently unusable on this output (e.g. the color programs
+    /// are missing while the scene is scanned out without this buffer).
+    pub fn mark_unavailable(&mut self) {
+        self.clear();
+        self.unavailable = true;
     }
 
     /// Drops the FP16 scene buffer (e.g. when returning to the zero-overhead SDR fast path).

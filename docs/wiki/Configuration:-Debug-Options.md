@@ -36,6 +36,7 @@ debug {
     skip-cursor-only-updates-during-vrr
     deactivate-unfocused-windows
     disable-10bit-output
+    disable-kms-color-pipeline
     nested-show-host-cursor
 }
 
@@ -369,6 +370,23 @@ Until this is fixed in Smithay, you can disable 10-bit color formats by setting 
 ```kdl
 debug {
     disable-10bit-output
+}
+```
+
+### `disable-kms-color-pipeline`
+
+<sup>Since: next release</sup>
+
+On NVIDIA, niri uses the display engine's color hardware (KMS plane color pipelines and the CRTC's PQ encoder) for HDR outputs.
+The composited scene is then scanned out in linear FP16 without a separate encoding pass, and fullscreen SDR, PQ, scRGB and YCbCr windows can be scanned out directly while HDR is on.
+If an output fails to use it, niri falls back to encoding on the GPU by itself.
+
+This flag turns it off and keeps HDR encoding on the GPU, as on other drivers.
+It takes effect when the GPU is opened, so restart niri after changing it.
+
+```kdl
+debug {
+    disable-kms-color-pipeline
 }
 ```
 
