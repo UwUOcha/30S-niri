@@ -26,6 +26,8 @@ use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_display::WlDisplay;
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
+use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::{Connection, Dispatch, QueueHandle};
 
@@ -38,6 +40,7 @@ struct SyncFlag(AtomicBool);
 struct ColorClientState {
     max_cm_version: u32,
     compositor: Option<WlCompositor>,
+    subcompositor: Option<WlSubcompositor>,
     output: Option<WlOutput>,
     color_manager: Option<WpColorManagerV1>,
     color_representation_manager: Option<WpColorRepresentationManagerV1>,
@@ -57,6 +60,7 @@ impl ColorClientState {
         Self {
             max_cm_version,
             compositor: None,
+            subcompositor: None,
             output: None,
             color_manager: None,
             color_representation_manager: None,
@@ -92,6 +96,9 @@ impl Dispatch<WlRegistry, ()> for ColorClientState {
                 "wl_compositor" => {
                     state.compositor =
                         Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
+                }
+                "wl_subcompositor" => {
+                    state.subcompositor = Some(registry.bind(name, 1, qh, ()));
                 }
                 "wl_output" => {
                     if state.output.is_none() {
@@ -138,6 +145,8 @@ impl Dispatch<WlCallback, Arc<SyncFlag>> for ColorClientState {
 }
 
 wayland_client::delegate_noop!(ColorClientState: WlCompositor);
+wayland_client::delegate_noop!(ColorClientState: WlSubcompositor);
+wayland_client::delegate_noop!(ColorClientState: WlSubsurface);
 wayland_client::delegate_noop!(ColorClientState: WpImageDescriptionCreatorParamsV1);
 wayland_client::delegate_noop!(ColorClientState: WpColorRepresentationSurfaceV1);
 
@@ -403,7 +412,10 @@ fn output_image_description_get_information_does_not_crash() {
     f.add_output(1, (1920, 1080));
 
     let mut c = ColorTestClient::connect(&mut f, 3);
-    assert!(c.state.manager_done, "wp_color_manager_v1.done not received");
+    assert!(
+        c.state.manager_done,
+        "wp_color_manager_v1.done not received"
+    );
     assert!(
         c.state.rep_manager_done,
         "wp_color_representation_manager_v1.done not received"
@@ -512,4 +524,83 @@ fn v1_client_get_information_and_parametric_surface_commit() {
     cm_output.destroy();
     surface.destroy();
     c.roundtrip(&mut f);
+}
+
+#[test]
+fn sync_subsurface_tags_new_video_buffer_on_parent_commit() {
+    use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags, YuvColorSpace, YuvRange};
+    use smithay::backend::allocator::{Fourcc, Modifier};
+    use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+    use smithay::reexports::wayland_server::Resource as _;
+    use smithay::wayland::compositor::{with_states, BufferAssignment, SurfaceAttributes};
+    use wayland_client::Proxy as _;
+
+    let mut f = Fixture::new();
+    let mut c = ColorTestClient::connect(&mut f, 1);
+    let compositor = c.state.compositor.as_ref().unwrap();
+    let parent = compositor.create_surface(&c.qh, ());
+    let child = compositor.create_surface(&c.qh, ());
+    let _sub = c
+        .state
+        .subcompositor
+        .as_ref()
+        .unwrap()
+        .get_subsurface(&child, &parent, &c.qh, ());
+    let rep = c
+        .state
+        .color_representation_manager
+        .as_ref()
+        .unwrap()
+        .get_surface(&child, &c.qh, ());
+    rep.set_coefficients_and_range(
+        wp_color_representation_surface_v1::Coefficients::Bt2020,
+        wp_color_representation_surface_v1::Range::Limited,
+    );
+    child.commit();
+    parent.commit();
+    c.roundtrip(&mut f);
+
+    let surface = f
+        .niri()
+        .root_surface
+        .keys()
+        .find(|s| s.id().protocol_id() == child.id().protocol_id())
+        .unwrap()
+        .clone();
+    // Headless has no dma-buf importer. Stage a metadata-only buffer exactly where
+    // wl_surface.attach would leave it; the sync commits and renderer state are real.
+    let mut builder = Dmabuf::builder((4, 4), Fourcc::P010, Modifier::Linear, DmabufFlags::empty());
+    for offset in [0, 32] {
+        builder.add_plane(
+            std::os::fd::OwnedFd::from(std::fs::File::open("/dev/zero").unwrap()),
+            offset,
+            8,
+        );
+    }
+    let dmabuf = builder.build().unwrap();
+    let buffer = surface
+        .client()
+        .unwrap()
+        .create_resource::<WlBuffer, _, crate::niri::State>(
+            &f.niri().display_handle,
+            1,
+            dmabuf.clone(),
+        )
+        .unwrap();
+    with_states(&surface, |s| {
+        s.cached_state.get::<SurfaceAttributes>().pending().buffer =
+            Some(BufferAssignment::NewBuffer(buffer))
+    });
+    child.commit();
+    c.roundtrip(&mut f);
+    assert_eq!(dmabuf.yuv_conversion_hints().color_space, None);
+    parent.commit();
+    c.roundtrip(&mut f);
+
+    let hints = dmabuf.yuv_conversion_hints();
+    assert_eq!(hints.color_space, Some(YuvColorSpace::Bt2020));
+    assert_eq!(hints.range, Some(YuvRange::Limited));
+    assert!(with_states(&surface, |s| {
+        crate::protocols::color_representation::get_surface_color_state(s).yuv_buffer
+    }));
 }

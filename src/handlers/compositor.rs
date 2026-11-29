@@ -101,10 +101,10 @@ impl CompositorHandler for State {
         let _span = trace_span!("commit", surface = %surface.id()).entered();
         trace!("commit");
 
-        on_commit_buffer_handler::<Self>(surface);
-        // Before the import below: a YCbCr buffer's matrix and range are baked in on import.
+        // Tag the applied assignment before Smithay consumes it. A synchronized child's
+        // renderer buffer is still the previous frame until the parent commit.
         with_states(surface, update_surface_yuv_state);
-        self.backend.early_import(surface);
+        on_commit_buffer_handler::<Self>(surface);
 
         let mut root_surface = surface.clone();
         while let Some(parent) = get_parent(&root_surface) {
@@ -119,6 +119,7 @@ impl CompositorHandler for State {
         if is_sync_subsurface(surface) {
             return;
         }
+        self.backend.early_import(surface);
 
         if surface == &root_surface {
             // This is a root surface commit. It might have mapped a previously-unmapped toplevel.

@@ -16,7 +16,9 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum, Weak,
 };
-use smithay::wayland::compositor::{with_states, Cacheable, SurfaceData};
+use smithay::wayland::compositor::{
+    with_states, BufferAssignment, Cacheable, SurfaceAttributes, SurfaceData,
+};
 use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::{Dispatch2, GlobalDispatch2};
 
@@ -148,17 +150,24 @@ pub fn yuv_conversion_hints(rep: &ColorRepresentation) -> YuvConversionHints {
 
 /// Tags the surface's newly applied buffer with how to convert it from YCbCr.
 ///
-/// Must run on every applied commit after the buffer moved into the renderer surface state,
-/// and before the buffer is imported.
+/// Run on each applied commit, before renderer buffer handling or EGL import. For sync
+/// subsurfaces the commit callback sees the new assignment before the renderer latches it.
 pub fn update_surface_yuv_state(states: &SurfaceData) {
-    let yuv_dmabuf = states
-        .data_map
-        .get::<RendererSurfaceStateUserData>()
-        .and_then(|data| {
-            let data = data.lock().unwrap();
-            let dmabuf = get_dmabuf(data.buffer()?).ok()?.clone();
-            is_yuv_format(dmabuf.format().code).then_some(dmabuf)
-        });
+    let dmabuf = match &states
+        .cached_state
+        .get::<SurfaceAttributes>()
+        .current()
+        .buffer
+    {
+        Some(BufferAssignment::NewBuffer(buffer)) => get_dmabuf(buffer).ok().cloned(),
+        Some(BufferAssignment::Removed) => None,
+        // A color-representation commit need not attach a buffer.
+        None => states
+            .data_map
+            .get::<RendererSurfaceStateUserData>()
+            .and_then(|data| get_dmabuf(data.lock().unwrap().buffer()?).ok().cloned()),
+    };
+    let yuv_dmabuf = dmabuf.filter(|b| is_yuv_format(b.format().code));
 
     let marker = states
         .data_map
@@ -195,8 +204,12 @@ where
         data_init: &mut DataInit<'_, D>,
     ) {
         let mgr = data_init.init(manager, EmptyData);
-        mgr.supported_alpha_mode(wp_color_representation_surface_v1::AlphaMode::PremultipliedElectrical);
-        mgr.supported_alpha_mode(wp_color_representation_surface_v1::AlphaMode::PremultipliedOptical);
+        mgr.supported_alpha_mode(
+            wp_color_representation_surface_v1::AlphaMode::PremultipliedElectrical,
+        );
+        mgr.supported_alpha_mode(
+            wp_color_representation_surface_v1::AlphaMode::PremultipliedOptical,
+        );
         mgr.supported_alpha_mode(wp_color_representation_surface_v1::AlphaMode::Straight);
 
         // Identity is the RGB case and is applied in the color shader. The YCbCr matrices are
