@@ -80,7 +80,7 @@ use crate::color::{
     white_balance_from_gamma_ramp, EdidColorCaps, HdrStaticMetadataInfo, OutputColorCapabilities,
     Primaries, SdrEotf, BT2408_REFERENCE_WHITE_NITS, DEFAULT_HDR_MAX_LUMINANCE,
 };
-use crate::frame_clock::FrameClock;
+use crate::frame_clock::{FrameClock, ScheduledFrame};
 use crate::niri::{Niri, RedrawState, State};
 use crate::render_helpers::color_pipeline::{
     activate_linear_color_pipeline, set_overlay_plane_policy, set_scanout_color_policy,
@@ -146,7 +146,7 @@ pub type TtyRendererError<'render> = <TtyRenderer<'render> as RendererSuper>::Er
 struct SubmittedFrameData {
     presentation_feedbacks: OutputPresentationFeedback,
     target_presentation_time: Duration,
-    scheduled_target: Option<Duration>,
+    scheduled_frame: Option<ScheduledFrame>,
     vrr_at_submit: bool,
     fifo_barriers: Vec<(Barrier, Client)>,
 }
@@ -438,6 +438,9 @@ struct Surface {
     previous_wayland_buffer_timer: Option<RegistrationToken>,
     /// Non-blocking GPU timestamp timer measuring compositor render duration.
     gpu_timer: GpuRenderTimer,
+    /// Render duration recorded synchronously at submit time (direct scanout or `needs_sync`)
+    /// for the in-flight frame, consumed in `on_vblank()`.
+    submitted_sync_render_time: Option<Duration>,
     /// Tracy frame that goes from vblank to vblank.
     vblank_frame: Option<tracy_client::Frame>,
     /// Frame name for the VBlank frame.
@@ -1746,6 +1749,7 @@ impl Tty {
             pending_gamma_change: None,
             previous_wayland_buffer_timer: None,
             gpu_timer: GpuRenderTimer::new(),
+            submitted_sync_render_time: None,
             vblank_frame: None,
             vblank_frame_name,
             time_since_presentation_plot_name,
@@ -1985,11 +1989,11 @@ impl Tty {
             Ok(SubmittedFrameData {
                 presentation_feedbacks: mut feedback,
                 target_presentation_time,
-                scheduled_target,
+                scheduled_frame,
                 vrr_at_submit,
                 fifo_barriers,
             }) => {
-                submitted_meta = Some((scheduled_target, vrr_at_submit));
+                submitted_meta = Some((scheduled_frame, vrr_at_submit));
 
                 let refresh = match refresh_interval {
                     Some(refresh) => {
@@ -2068,19 +2072,24 @@ impl Tty {
 
         // Collect completed GPU render timestamps before updating the frame clock and scheduling
         // the next frame so the just-presented frame's GPU time is already accounted for.
+        let mut collected_render_time = None;
         if surface.gpu_timer.has_pending() {
             if let Ok(mut renderer) = self.gpu_manager.single_renderer(&self.primary_render_node) {
                 surface.gpu_timer.collect(renderer.as_gles_renderer(), |d| {
+                    collected_render_time = Some(d);
                     output_state.frame_clock.record_render_time(d);
                 });
             }
         }
+        let actual_render_time =
+            collected_render_time.or_else(|| surface.submitted_sync_render_time.take());
 
-        let (scheduled_target, vrr_at_submit) =
+        let (scheduled_frame, vrr_at_submit) =
             submitted_meta.unwrap_or((None, output_state.frame_clock.vrr()));
         output_state.frame_clock.presented(
             presentation_time,
-            scheduled_target,
+            scheduled_frame,
+            actual_render_time,
             vrr_at_submit,
             presentation_mode == Some(PresentationMode::Async),
         );
@@ -2134,7 +2143,7 @@ impl Tty {
         niri: &mut Niri,
         output: &Output,
         target_presentation_time: Duration,
-        scheduled_target: Option<Duration>,
+        scheduled_frame: Option<ScheduledFrame>,
         redraw_start: Duration,
     ) -> RenderResult {
         let span = tracy_client::span!("Tty::render");
@@ -2392,7 +2401,7 @@ impl Tty {
                     let data = SubmittedFrameData {
                         presentation_feedbacks,
                         target_presentation_time,
-                        scheduled_target,
+                        scheduled_frame,
                         vrr_at_submit,
                         fifo_barriers,
                     };
@@ -2401,6 +2410,7 @@ impl Tty {
                         Ok(()) => {
                             let cpu_total = get_monotonic_time().saturating_sub(redraw_start);
                             let output_state = niri.output_state.get_mut(output).unwrap();
+                            surface.submitted_sync_render_time = None;
                             if gpu_ended {
                                 surface
                                     .gpu_timer
@@ -2411,6 +2421,7 @@ impl Tty {
                                 // Hardware-cursor-only updates are intentionally skipped so they
                                 // do not flush compositing durations out of the sliding window.
                                 output_state.frame_clock.record_render_time(cpu_total);
+                                surface.submitted_sync_render_time = Some(cpu_total);
                             }
 
                             let new_state = RedrawState::WaitingForVBlank {

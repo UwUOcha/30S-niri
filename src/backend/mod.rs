@@ -9,6 +9,7 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
+use crate::frame_clock::ScheduledFrame;
 use crate::niri::Niri;
 use crate::utils::id::IdCounter;
 
@@ -101,7 +102,7 @@ impl Backend {
         niri: &mut Niri,
         output: &Output,
         target_presentation_time: Duration,
-        scheduled_target: Option<Duration>,
+        scheduled_frame: Option<ScheduledFrame>,
         redraw_start: Duration,
     ) -> RenderResult {
         match self {
@@ -109,7 +110,7 @@ impl Backend {
                 niri,
                 output,
                 target_presentation_time,
-                scheduled_target,
+                scheduled_frame,
                 redraw_start,
             ),
             Backend::Winit(winit) => winit.render(niri, output),

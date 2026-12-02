@@ -144,7 +144,7 @@ use crate::dbus::gnome_shell::{GlobalShortcutsPortalBinds, ShellToNiri};
 use crate::dbus::gnome_shell_introspect::{self, IntrospectToNiri, NiriToIntrospect};
 #[cfg(feature = "dbus")]
 use crate::dbus::gnome_shell_screenshot::{NiriToScreenshot, ScreenshotToNiri};
-use crate::frame_clock::{FrameClock, RenderSchedule};
+use crate::frame_clock::{FrameClock, RenderSchedule, ScheduledFrame};
 use crate::handlers::image_copy_capture::{
     self as image_copy_capture_impl, CursorCaptureGeometry, ImageCopyCursorSession,
     ImageCopySession,
@@ -607,7 +607,7 @@ pub enum RedrawState {
     /// if the timer itself wakes up late.
     Queued {
         immediate: bool,
-        scheduled_target: Option<Duration>,
+        scheduled_frame: Option<ScheduledFrame>,
     },
     /// We submitted a frame to the KMS and waiting for it to be presented.
     WaitingForVBlank { redraw_needed: bool },
@@ -618,7 +618,7 @@ pub enum RedrawState {
     /// A redraw is deferred until just before the next VBlank.
     WaitingForRenderTimer {
         token: RegistrationToken,
-        target_presentation_time: Duration,
+        scheduled: ScheduledFrame,
     },
 }
 
@@ -758,7 +758,7 @@ impl RedrawState {
         match self {
             RedrawState::Idle => RedrawState::Queued {
                 immediate: false,
-                scheduled_target: None,
+                scheduled_frame: None,
             },
             RedrawState::WaitingForEstimatedVBlank(token) => {
                 RedrawState::WaitingForEstimatedVBlankAndQueued(token)
@@ -4367,15 +4367,12 @@ impl Niri {
                     .frame_clock
                     .render_schedule();
 
-                if let RenderSchedule::Delay {
-                    delay,
-                    target_presentation_time,
-                } = schedule
-                {
+                if let RenderSchedule::Delay { delay, scheduled } = schedule {
                     trace!(
                         output = output.name(),
                         ?delay,
-                        ?target_presentation_time,
+                        target_presentation_time = ?scheduled.target_presentation_time,
+                        predicted_render_time = ?scheduled.predicted_render_time,
                         "deferring redraw until render deadline",
                     );
                     let output_for_timer = output.clone();
@@ -4388,10 +4385,7 @@ impl Niri {
                         })
                         .unwrap();
                     let state = self.output_state.get_mut(&output).unwrap();
-                    state.redraw_state = RedrawState::WaitingForRenderTimer {
-                        token,
-                        target_presentation_time,
-                    };
+                    state.redraw_state = RedrawState::WaitingForRenderTimer { token, scheduled };
                     continue;
                 }
             }
@@ -4419,16 +4413,13 @@ impl Niri {
             &mut output_state.redraw_state,
             RedrawState::Queued {
                 immediate: true,
-                scheduled_target: None,
+                scheduled_frame: None,
             },
         ) {
-            RedrawState::WaitingForRenderTimer {
-                target_presentation_time,
-                ..
-            } => {
+            RedrawState::WaitingForRenderTimer { scheduled, .. } => {
                 output_state.redraw_state = RedrawState::Queued {
                     immediate: true,
-                    scheduled_target: Some(target_presentation_time),
+                    scheduled_frame: Some(scheduled),
                 };
             }
             state => {
@@ -5715,10 +5706,10 @@ impl Niri {
 
         // Verify our invariant.
         let state = self.output_state.get_mut(output).unwrap();
-        let scheduled_target = match state.redraw_state {
+        let scheduled_frame = match state.redraw_state {
             RedrawState::Queued {
-                scheduled_target, ..
-            } => scheduled_target,
+                scheduled_frame, ..
+            } => scheduled_frame,
             RedrawState::WaitingForEstimatedVBlankAndQueued(_) => None,
             _ => unreachable!("unexpected redraw state: {:?}", state.redraw_state),
         };
@@ -5762,7 +5753,7 @@ impl Niri {
                 self,
                 output,
                 target_presentation_time,
-                scheduled_target,
+                scheduled_frame,
                 redraw_start,
             );
         } else {
@@ -5933,7 +5924,7 @@ impl Niri {
             RedrawState::WaitingForEstimatedVBlankAndQueued(_) => {
                 output_state.redraw_state = RedrawState::Queued {
                     immediate: false,
-                    scheduled_target: None,
+                    scheduled_frame: None,
                 };
                 return;
             }
