@@ -10,6 +10,7 @@ use niri_ipc::ColumnDisplay;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::utils::{Logical, Size};
 use smithay::wayland::compositor::with_states;
+use smithay::wayland::shell::xdg::dialog::ToplevelDialogHint;
 use smithay::wayland::shell::xdg::{
     SurfaceCachedState, ToplevelSurface, XdgToplevelSurfaceRoleAttributes,
 };
@@ -397,8 +398,12 @@ impl ResolvedWindowRules {
             return res;
         }
 
-        // Windows with a parent (usually dialogs) open as floating by default.
-        if toplevel.parent().is_some() {
+        // Windows with a parent or an explicit xdg-dialog-v1 hint open as floating by default.
+        if toplevel.parent().is_some()
+            || with_toplevel_role(toplevel, |role| {
+                role.dialog_hint != ToplevelDialogHint::Unknown
+            })
+        {
             return true;
         }
 

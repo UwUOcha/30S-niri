@@ -16,7 +16,11 @@ use std::time::Duration;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::DrmNode;
 use smithay::backend::input::{InputEvent, TabletToolDescriptor};
-use smithay::desktop::{PopupKind, PopupManager};
+use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+use smithay::desktop::{
+    find_popup_root_surface, get_popup_toplevel_coords, layer_map_for_output, PopupKind,
+    PopupManager, WindowSurfaceType,
+};
 use smithay::input::dnd::{self, DnDGrab, DndGrabHandler, DndTarget};
 use smithay::input::pointer::{self, CursorIcon, CursorImageStatus, Focus, PointerHandle};
 use smithay::input::tablet::TabletSeatHandler;
@@ -25,10 +29,11 @@ use smithay::output::Output;
 use smithay::reexports::rustix::fs::{fcntl_setfl, OFlags};
 use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
+use smithay::reexports::wayland_server::protocol::wl_pointer::WlPointer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Logical, Point, Rectangle, Serial};
-use smithay::wayland::compositor::{get_parent, with_states};
+use smithay::wayland::compositor::{get_parent, with_states, SubsurfaceCachedState};
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::drm_lease::{
     DrmLease, DrmLeaseBuilder, DrmLeaseHandler, DrmLeaseRequest, DrmLeaseState, LeaseRejected,
@@ -43,8 +48,9 @@ use smithay::wayland::keyboard_shortcuts_inhibit::{
 };
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::pointer_constraints::{
-    with_pointer_constraint, ConstraintRemove, PointerConstraintsHandler,
+    with_pointer_constraint, ConstraintRemove, PointerConstraint, PointerConstraintsHandler,
 };
+use smithay::wayland::pointer_warp::PointerWarpHandler;
 use smithay::wayland::security_context::{
     SecurityContext, SecurityContextHandler, SecurityContextListenerSource,
 };
@@ -69,6 +75,7 @@ use smithay::wayland::virtual_pointer::{VirtualPointerBackend, VirtualPointerHan
 use smithay::wayland::xdg_activation::{
     XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
 };
+use smithay::wayland::xdg_system_bell::XdgSystemBellHandler;
 
 pub use crate::handlers::xdg_shell::KdeDecorationsModeState;
 use crate::input::click_grab::ClickGrab;
@@ -222,6 +229,189 @@ impl PointerConstraintsHandler for State {
         if self.niri.pointer_visibility.is_visible() {
             // FIXME: redraw only outputs overlapping the cursor.
             self.niri.queue_redraw_all();
+        }
+    }
+}
+
+impl State {
+    fn surface_global_origin(
+        &self,
+        surface: &WlSurface,
+    ) -> Option<(Point<f64, Logical>, Option<Output>)> {
+        if let Some((ref surf, origin)) = self.niri.pointer_contents.surface {
+            if surf == surface {
+                return Some((origin, self.niri.pointer_contents.output.clone()));
+            }
+        }
+
+        let mut offset = Point::<f64, Logical>::from((0., 0.));
+        let mut cur = surface.clone();
+        while let Some(parent) = get_parent(&cur) {
+            let sub_loc = with_states(&cur, |states| {
+                states
+                    .cached_state
+                    .get::<SubsurfaceCachedState>()
+                    .current()
+                    .location
+            });
+            offset += sub_loc.to_f64();
+            cur = parent;
+        }
+
+        let mut popup_offset = None;
+        if let Some(popup) = self.niri.popups.find_popup(&cur) {
+            let root = find_popup_root_surface(&popup).ok()?;
+            popup_offset =
+                Some((get_popup_toplevel_coords(&popup) - popup.geometry().loc).to_f64());
+            cur = root;
+        }
+
+        if let Some((mapped, _)) = self.niri.layout.find_window_and_output(&cur) {
+            let window = mapped.window.clone();
+            let mapped_id = mapped.id();
+            let (mon, (ws, ws_geo)) = self.niri.layout.monitors().find_map(|mon| {
+                mon.workspaces_with_render_geo()
+                    .find(|(ws, _)| ws.has_window(&window))
+                    .map(|rv| (mon, rv))
+            })?;
+            let (tile, tile_offset, _) = ws
+                .tiles_with_render_positions()
+                .find(|(tile, _, _)| tile.window().id() == mapped_id)?;
+            let output = mon.output().clone();
+            let output_loc = self
+                .niri
+                .global_space
+                .output_geometry(&output)?
+                .loc
+                .to_f64();
+            let base = if let Some(pop_off) = popup_offset {
+                tile.window_loc() + pop_off
+            } else {
+                tile.buf_loc()
+            };
+            return Some((
+                output_loc + ws_geo.loc + tile_offset + base + offset,
+                Some(output),
+            ));
+        }
+
+        for output in self.niri.layout.outputs() {
+            let map = layer_map_for_output(output);
+            let Some(layer_surface) = map.layer_for_surface(&cur, WindowSurfaceType::TOPLEVEL)
+            else {
+                continue;
+            };
+            let Some(layer_geo) = map.layer_geometry(layer_surface) else {
+                continue;
+            };
+            let bob = self
+                .niri
+                .mapped_layer_surfaces
+                .get(layer_surface)
+                .map(|m| m.bob_offset())
+                .unwrap_or_default();
+            let output_loc = self.niri.global_space.output_geometry(output)?.loc.to_f64();
+            let pop_off = popup_offset.unwrap_or_default();
+            return Some((
+                output_loc + layer_geo.loc.to_f64() + bob + pop_off + offset,
+                Some(output.clone()),
+            ));
+        }
+
+        None
+    }
+}
+
+impl PointerWarpHandler for State {
+    fn warp_pointer(
+        &mut self,
+        surface: WlSurface,
+        pointer: WlPointer,
+        pos: Point<f64, Logical>,
+        serial: Serial,
+    ) {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return;
+        }
+        if self.niri.is_locked()
+            || self.niri.exit_confirm_dialog.is_open()
+            || self.niri.screenshot_ui.is_open()
+            || self.niri.window_mru_ui.is_open()
+            || self.niri.layout.is_overview_open()
+        {
+            return;
+        }
+
+        let seat_pointer = self.niri.seat.get_pointer().unwrap();
+        let Some(last_enter) = seat_pointer.last_enter() else {
+            return;
+        };
+        if serial != last_enter {
+            return;
+        }
+
+        let Some(focused) = seat_pointer.current_focus() else {
+            return;
+        };
+        let Some(surface_client) = surface.client() else {
+            return;
+        };
+        if focused.client().as_ref() != Some(&surface_client)
+            || pointer.client().as_ref() != Some(&surface_client)
+        {
+            return;
+        }
+
+        // Per wp-pointer-warp-v1, warp_pointer has no effect while the pointer is locked.
+        let is_locked = with_pointer_constraint(&focused, &seat_pointer, |constraint| {
+            constraint.is_some_and(|c| c.is_active() && matches!(&*c, PointerConstraint::Locked(_)))
+        });
+        if is_locked {
+            return;
+        }
+
+        let Some(size) = with_states(&surface, |states| {
+            states
+                .data_map
+                .get::<RendererSurfaceStateUserData>()
+                .and_then(|data| data.lock().unwrap().surface_size())
+        }) else {
+            return;
+        };
+        if pos.x < 0.0 || pos.y < 0.0 || pos.x >= f64::from(size.w) || pos.y >= f64::from(size.h) {
+            return;
+        }
+
+        let Some((origin, output)) = self.surface_global_origin(&surface) else {
+            return;
+        };
+
+        let target = output
+            .as_ref()
+            .and_then(|o| self.niri.global_space.output_geometry(o))
+            .map_or(origin + pos, |mut output_geometry| {
+                output_geometry.size -= (1, 1).into();
+                (origin + pos).constrain(output_geometry.to_f64())
+            });
+
+        self.move_cursor(target);
+    }
+}
+
+impl XdgSystemBellHandler for State {
+    fn ring(&mut self, surface: Option<WlSurface>) {
+        let Some(mut root) = surface else {
+            return;
+        };
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if let Some((mapped, _)) = self.niri.layout.find_window_and_output_mut(&root) {
+            let was_urgent = mapped.is_urgent();
+            mapped.set_urgent(true);
+            if mapped.is_urgent() != was_urgent {
+                self.niri.queue_redraw_all();
+            }
         }
     }
 }

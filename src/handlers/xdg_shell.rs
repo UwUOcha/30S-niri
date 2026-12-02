@@ -27,11 +27,14 @@ use smithay::wayland::input_method::InputMethodSeat;
 use smithay::wayland::shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState};
 use smithay::wayland::shell::wlr_layer::{self, Layer};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
+use smithay::wayland::shell::xdg::dialog::{ToplevelDialogHint, XdgDialogHandler};
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
     XdgToplevelSurfaceData,
 };
 use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
+use smithay::wayland::xdg_toplevel_icon::XdgToplevelIconHandler;
+use smithay::wayland::xdg_toplevel_tag::XdgToplevelTagHandler;
 use tracing::field::Empty;
 
 use super::dmabuf_readiness::add_dmabuf_readiness_blocker_with_ready_callback;
@@ -1083,6 +1086,28 @@ impl KdeDecorationHandler for State {
 impl XdgForeignHandler for State {
     fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
         &mut self.niri.xdg_foreign_state
+    }
+}
+
+impl XdgDialogHandler for State {
+    fn dialog_hint_changed(&mut self, toplevel: ToplevelSurface, hint: ToplevelDialogHint) {
+        trace!(
+            surface = ?toplevel.wl_surface().id(),
+            ?hint,
+            "xdg-dialog hint changed"
+        );
+    }
+}
+
+impl XdgToplevelIconHandler for State {}
+
+impl XdgToplevelTagHandler for State {
+    fn set_tag(&mut self, toplevel: xdg_toplevel::XdgToplevel, tag: String) {
+        trace!(toplevel = ?toplevel.id(), %tag, "xdg-toplevel tag set");
+    }
+
+    fn set_description(&mut self, toplevel: xdg_toplevel::XdgToplevel, description: String) {
+        trace!(toplevel = ?toplevel.id(), %description, "xdg-toplevel description set");
     }
 }
 
