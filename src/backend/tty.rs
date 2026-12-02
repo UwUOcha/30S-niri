@@ -419,17 +419,21 @@ struct Surface {
     applied_hdr_metadata: Option<HdrStaticMetadataInfo>,
     /// HDR can run in KMS color pipeline mode (FP16 scanout, CRTC PQ encoding).
     kms_hdr_supported: bool,
-    /// KMS color pipeline mode failed on this output; HDR uses the Output Finalize pass.
-    kms_hdr_failed: bool,
-    /// The committed HDR state uses KMS color pipeline mode.
-    applied_kms_hdr: bool,
+    /// SDR linear compositing can run in KMS color pipeline mode (FP16 scanout, CRTC regamma LUT).
+    kms_sdr_supported: bool,
+    /// Number of entries accepted by `NV_CRTC_REGAMMA_LUT` on this CRTC (`0` if unsupported).
+    crtc_regamma_lut_size: u32,
+    /// KMS color pipeline mode failed on this output; fall back to the Output Finalize pass.
+    kms_color_failed: bool,
+    /// The committed output state uses KMS color pipeline mode (HDR or SDR).
+    applied_kms_color: bool,
     /// The committed post-blending CRTC color stage.
     applied_crtc_color: CrtcColor,
     /// Swapchain format and modifiers outside KMS color pipeline mode.
     sdr_format: (Fourcc, Vec<Modifier>),
     /// FP16 modifiers the renderer can draw to, for KMS color pipeline mode.
     fp16_modifiers: Vec<Modifier>,
-    gamma_suspended_for_hdr: bool,
+    gamma_suspended_for_color_pipeline: bool,
     last_gamma_ramp: Option<Vec<u16>>,
     gamma_props: Option<GammaProps>,
     /// Gamma change to apply upon session resume.
@@ -780,13 +784,15 @@ impl Tty {
                     // Apply pending gamma changes and restore our existing gamma / HDR state.
                     let device = self.devices.get_mut(&node).unwrap();
                     for surface in device.surfaces.values_mut() {
-                        // Mark HDR state as needing re-application after VT switch so the next
-                        // `refresh_output_hdr` re-commits `Colorspace` and `HDR_OUTPUT_METADATA`.
+                        // Mark HDR / KMS color pipeline state as needing re-application after VT
+                        // switch so `apply_output_hdr` re-commits connector and CRTC properties.
                         let was_hdr = surface.applied_hdr_active;
+                        let was_color_pipeline = was_hdr || surface.applied_kms_color;
                         surface.applied_hdr_active = false;
                         surface.applied_hdr_metadata = None;
-                        surface.applied_kms_hdr = false;
-                        surface.kms_hdr_failed = false;
+                        surface.applied_kms_color = false;
+                        surface.kms_color_failed = false;
+                        surface.applied_crtc_color = CrtcColor::default();
                         surface.linear_scene.clear();
 
                         if let Ok(mut props) =
@@ -806,12 +812,14 @@ impl Tty {
                         if let Some(gamma_props) = &mut surface.gamma_props {
                             if let Some(ramp) = surface.pending_gamma_change.take() {
                                 surface.last_gamma_ramp = ramp.clone();
-                                if !was_hdr {
-                                    if let Err(err) = gamma_props.set_gamma(&device.drm, ramp) {
-                                        warn!("error applying pending gamma change: {err:?}");
-                                    }
+                                if was_color_pipeline {
+                                    let _ = gamma_props.set_gamma(&device.drm, ramp);
+                                    let _ = gamma_props.clear_temporary(&device.drm);
+                                    surface.gamma_suspended_for_color_pipeline = true;
+                                } else if let Err(err) = gamma_props.set_gamma(&device.drm, ramp) {
+                                    warn!("error applying pending gamma change: {err:?}");
                                 }
-                            } else if !was_hdr {
+                            } else if !was_color_pipeline {
                                 if let Err(err) = gamma_props.restore_gamma(&device.drm) {
                                     warn!("error restoring gamma: {err:?}");
                                 }
@@ -846,6 +854,24 @@ impl Tty {
                 }
                 niri.monitors_active = true;
                 self.set_monitors_active(true);
+
+                // Re-apply HDR and SDR KMS color pipeline properties before the first resumed
+                // frame so the CRTC OLUT/CTM and HDR metadata land atomically with it.
+                let outputs: Vec<Output> = niri.global_space.outputs().cloned().collect();
+                for output in outputs {
+                    let (want_hdr, passthrough) = niri
+                        .output_state
+                        .get(&output)
+                        .map(|s| {
+                            (
+                                s.color_state.hdr_active,
+                                s.color_state.passthrough_hdr_metadata,
+                            )
+                        })
+                        .unwrap_or((false, None));
+                    self.apply_output_hdr(niri, &output, want_hdr, passthrough);
+                }
+
                 niri.queue_redraw_all();
             }
         }
@@ -1699,19 +1725,27 @@ impl Tty {
             .map(|format| format.modifier)
             .collect();
         let crtc_color_caps = compositor.crtc_color_caps();
-        let kms_hdr_supported = !self.config.borrow().debug.disable_kms_color_pipeline
+        let kms_color_base = !self.config.borrow().debug.disable_kms_color_pipeline
             && crtc_color_caps.pq_encode
             && compositor.primary_plane_has_color_pipeline()
             && !fp16_modifiers.is_empty();
+        let kms_hdr_supported = kms_color_base;
+        let kms_sdr_supported = kms_color_base && crtc_color_caps.regamma_lut_size >= 256;
         info!(
-            "output {connector_name}: KMS color pipeline HDR {} (CRTC PQ encode: {}, CTM: {}, \
-             primary plane pipelines: {}, FP16 render modifiers: {})",
+            "output {connector_name}: KMS color pipeline HDR {} / SDR {} (CRTC PQ encode: {}, \
+             regamma LUT: {}, CTM: {}, primary plane pipelines: {}, FP16 render modifiers: {})",
             if kms_hdr_supported {
                 "available"
             } else {
                 "unavailable"
             },
+            if kms_sdr_supported {
+                "available"
+            } else {
+                "unavailable"
+            },
             crtc_color_caps.pq_encode,
+            crtc_color_caps.regamma_lut_size,
             crtc_color_caps.ctm,
             compositor.primary_plane_has_color_pipeline(),
             fp16_modifiers.len(),
@@ -1739,12 +1773,14 @@ impl Tty {
             applied_hdr_active: false,
             applied_hdr_metadata: None,
             kms_hdr_supported,
-            kms_hdr_failed: false,
-            applied_kms_hdr: false,
+            kms_sdr_supported,
+            crtc_regamma_lut_size: crtc_color_caps.regamma_lut_size,
+            kms_color_failed: false,
+            applied_kms_color: false,
             applied_crtc_color: CrtcColor::default(),
             sdr_format,
             fp16_modifiers,
-            gamma_suspended_for_hdr: false,
+            gamma_suspended_for_color_pipeline: false,
             last_gamma_ramp: None,
             gamma_props,
             pending_gamma_change: None,
@@ -2204,14 +2240,24 @@ impl Tty {
             && !surface.linear_scene.is_unavailable();
         if output_color.kms_color_pipeline && !linear_available {
             // Without the color programs the FP16 scene would be filled with unconverted
-            // buffers; drop back to SDR like a failed Output Finalize pass does.
-            if !surface.linear_scene.is_unavailable() {
-                warn!("color programs unavailable, cannot composite the linear HDR scene");
-                surface.linear_scene.mark_unavailable();
+            // buffers; drop out of KMS color pipeline mode before rendering.
+            if output_color.hdr_active {
+                if !surface.linear_scene.is_unavailable() {
+                    warn!("color programs unavailable, cannot composite the linear HDR scene");
+                    surface.linear_scene.mark_unavailable();
+                }
+            } else {
+                fall_back_from_kms_color_pipeline(
+                    niri,
+                    output,
+                    &surface.name.connector,
+                    &mut surface.kms_color_failed,
+                );
             }
             return rv;
         }
         let use_linear_pipeline = output_color.hdr_active
+            || output_color.kms_color_pipeline
             || (linear_available
                 && (output_color.linear_compositing
                     || output_color.adjusts_sdr_saturation()
@@ -2461,7 +2507,7 @@ impl Tty {
                                     niri,
                                     output,
                                     &surface.name.connector,
-                                    &mut surface.kms_hdr_failed,
+                                    &mut surface.kms_color_failed,
                                 );
                             }
 
@@ -2487,7 +2533,7 @@ impl Tty {
                         niri,
                         output,
                         &surface.name.connector,
-                        &mut surface.kms_hdr_failed,
+                        &mut surface.kms_color_failed,
                     );
                 }
             }
@@ -2592,15 +2638,15 @@ impl Tty {
 
         surface.last_gamma_ramp = ramp.clone();
 
-        // When HDR is active, hardware CRTC GAMMA_LUT is intentionally cleared so it does not
-        // corrupt ST 2084 PQ values; white-balance tinting is applied in linear space during
-        // Output Finalize, and the stored ramp is restored automatically when exiting HDR.
-        if surface.applied_hdr_active {
+        // While HDR or the KMS color pipeline is active, legacy CRTC GAMMA_LUT is kept cleared:
+        // HDR applies white balance via CRTC CTM or Output Finalize, and SDR KMS composes the
+        // full gamma ramp into NV_CRTC_REGAMMA_LUT. The saved ramp is restored when leaving both.
+        if surface.applied_hdr_active || surface.applied_kms_color {
             if let Some(gamma_props) = surface.gamma_props.as_mut() {
                 // Keep GammaProps' saved blob/ramp up to date while keeping CRTC LUT cleared.
                 let _ = gamma_props.set_gamma(&device.drm, ramp);
                 let _ = gamma_props.clear_temporary(&device.drm);
-                surface.gamma_suspended_for_hdr = true;
+                surface.gamma_suspended_for_color_pipeline = true;
             }
             return Ok(());
         }
@@ -2963,12 +3009,32 @@ impl Tty {
 
         let desired_drm_meta = color.drm_hdr_metadata();
 
-        // KMS color pipeline mode: the display engine encodes PQ from the linear FP16 scene.
-        let want_kms = target_hdr && surface.kms_hdr_supported && !surface.kms_hdr_failed;
-        let desired_crtc_color = if want_kms {
+        // KMS color pipeline mode:
+        // - HDR: the display engine encodes linear FP16 straight to ST 2084 PQ (+ CTM white balance).
+        // - SDR with linear-compositing / saturation: the display engine encodes linear FP16
+        //   straight to Gamma 2.2 / sRGB (and any active wlr-gamma-control ramp) via its
+        //   logarithmic PQ VSS OLUT + NV_CRTC_REGAMMA_LUT, eliminating the Output Finalize pass.
+        let want_kms_hdr = target_hdr && surface.kms_hdr_supported && !surface.kms_color_failed;
+        let want_kms_sdr = !target_hdr
+            && !surface.linear_scene.is_unavailable()
+            && (linear_compositing || color.adjusts_sdr_saturation())
+            && surface.kms_sdr_supported
+            && !surface.kms_color_failed;
+        let want_kms = want_kms_hdr || want_kms_sdr;
+        let desired_crtc_color = if want_kms_hdr {
             CrtcColor {
                 pq_divisor: Some(color.crtc_pq_divisor()),
+                regamma_lut: None,
                 ctm: color.crtc_ctm(),
+            }
+        } else if want_kms_sdr {
+            CrtcColor {
+                pq_divisor: Some(crate::color::SDR_CRTC_PQ_DIVISOR),
+                regamma_lut: Some(color.sdr_crtc_regamma_lut(
+                    surface.crtc_regamma_lut_size,
+                    surface.last_gamma_ramp.as_deref(),
+                )),
+                ctm: None,
             }
         } else {
             CrtcColor::default()
@@ -2978,7 +3044,7 @@ impl Tty {
         let needs_drm_update = self.session.is_active()
             && (target_hdr != surface.applied_hdr_active
                 || (target_hdr && desired_drm_meta != surface.applied_hdr_metadata)
-                || (target_hdr && want_kms != surface.applied_kms_hdr)
+                || want_kms != surface.applied_kms_color
                 || desired_crtc_color != surface.applied_crtc_color);
 
         if needs_drm_update {
@@ -3006,7 +3072,7 @@ impl Tty {
                                 true,
                                 caps.colorspace_bt2020_rgb,
                                 Some(new_blob_id),
-                                desired_crtc_color,
+                                desired_crtc_color.clone(),
                             ) {
                                 Ok(needs_modeset) => result = Some(Ok((needs_modeset, true))),
                                 Err(err) => {
@@ -3014,7 +3080,7 @@ impl Tty {
                                         "output {}: KMS color pipeline HDR failed, encoding on the GPU instead: {err:?}",
                                         surface.name.connector
                                     );
-                                    surface.kms_hdr_failed = true;
+                                    surface.kms_color_failed = true;
                                 }
                             }
                         }
@@ -3052,13 +3118,17 @@ impl Tty {
                                     // Clear hardware CRTC gamma LUT while HDR is active so it does
                                     // not distort PQ wire encoding; white balance moves to the CRTC
                                     // CTM or the Output Finalize pass.
-                                    if let Some(gamma_props) = surface.gamma_props.as_ref() {
-                                        if let Err(err) = gamma_props.clear_temporary(&device.drm) {
-                                            debug!(
-                                                "failed to clear gamma LUT entering HDR: {err:?}"
-                                            );
-                                        } else {
-                                            surface.gamma_suspended_for_hdr = true;
+                                    if !surface.gamma_suspended_for_color_pipeline {
+                                        if let Some(gamma_props) = surface.gamma_props.as_ref() {
+                                            if let Err(err) =
+                                                gamma_props.clear_temporary(&device.drm)
+                                            {
+                                                debug!(
+                                                    "failed to clear gamma LUT entering HDR: {err:?}"
+                                                );
+                                            } else {
+                                                surface.gamma_suspended_for_color_pipeline = true;
+                                            }
                                         }
                                     }
                                     info!(
@@ -3070,7 +3140,7 @@ impl Tty {
                                         encoding,
                                         needs_modeset,
                                     );
-                                } else if kms != surface.applied_kms_hdr {
+                                } else if kms != surface.applied_kms_color {
                                     info!(
                                         "output {}: HDR encoding moved to {}",
                                         surface.name.connector, encoding
@@ -3088,7 +3158,7 @@ impl Tty {
                                 }
                                 surface.applied_hdr_active = true;
                                 surface.applied_hdr_metadata = Some(meta);
-                                surface.applied_kms_hdr = kms;
+                                surface.applied_kms_color = kms;
                                 surface.applied_crtc_color = if kms {
                                     desired_crtc_color
                                 } else {
@@ -3120,43 +3190,99 @@ impl Tty {
                 }
             } else {
                 let default_cs = caps.colorspace_default.or(Some(0));
-                match apply_wire_encoding(
-                    surface,
-                    &device.allocator,
-                    false,
-                    default_cs,
-                    Some(0),
-                    CrtcColor::default(),
-                ) {
-                    Ok(needs_modeset) => {
+                let mut result = None;
+                if want_kms_sdr {
+                    match apply_wire_encoding(
+                        surface,
+                        &device.allocator,
+                        true,
+                        default_cs,
+                        Some(0),
+                        desired_crtc_color.clone(),
+                    ) {
+                        Ok(needs_modeset) => result = Some(Ok((needs_modeset, true))),
+                        Err(err) => {
+                            warn!(
+                                "output {}: KMS color pipeline SDR failed, encoding on the GPU instead: {err:?}",
+                                surface.name.connector
+                            );
+                            surface.kms_color_failed = true;
+                        }
+                    }
+                }
+                let result = result.unwrap_or_else(|| {
+                    apply_wire_encoding(
+                        surface,
+                        &device.allocator,
+                        false,
+                        default_cs,
+                        Some(0),
+                        CrtcColor::default(),
+                    )
+                    .map(|needs_modeset| (needs_modeset, false))
+                });
+
+                match result {
+                    Ok((needs_modeset, kms)) => {
                         if let Some(old_blob) = surface.hdr_metadata_blob.take() {
                             if let Err(err) = device.drm.destroy_property_blob(old_blob.get()) {
                                 warn!("error destroying HDR_OUTPUT_METADATA blob: {err:?}");
                             }
                         }
-                        if surface.gamma_suspended_for_hdr {
-                            surface.gamma_suspended_for_hdr = false;
+                        if kms {
+                            if !surface.gamma_suspended_for_color_pipeline {
+                                if let Some(gamma_props) = surface.gamma_props.as_ref() {
+                                    if let Err(err) = gamma_props.clear_temporary(&device.drm) {
+                                        debug!(
+                                            "failed to clear legacy gamma LUT entering SDR KMS: {err:?}"
+                                        );
+                                    } else {
+                                        surface.gamma_suspended_for_color_pipeline = true;
+                                    }
+                                }
+                            }
+                        } else if surface.gamma_suspended_for_color_pipeline {
+                            surface.gamma_suspended_for_color_pipeline = false;
                             if let Some(gamma_props) = surface.gamma_props.as_ref() {
                                 if let Err(err) = gamma_props.restore_gamma(&device.drm) {
-                                    warn!("failed to restore gamma LUT exiting HDR: {err:?}");
+                                    warn!("failed to restore gamma LUT exiting color pipeline: {err:?}");
                                 }
                             }
                         }
+                        let encoding = if kms {
+                            "display engine (KMS color pipeline)"
+                        } else {
+                            "GPU"
+                        };
                         if surface.applied_hdr_active {
                             info!(
-                                "output {}: HDR disabled (SDR, modeset={})",
-                                surface.name.connector, needs_modeset
+                                "output {}: HDR disabled (SDR, encoding on {}, modeset={})",
+                                surface.name.connector, encoding, needs_modeset
+                            );
+                        } else if kms != surface.applied_kms_color {
+                            info!(
+                                "output {}: SDR encoding moved to {} ({:?}, {} bpc, modeset={})",
+                                surface.name.connector,
+                                encoding,
+                                sdr_eotf,
+                                output_bpc,
+                                needs_modeset,
                             );
                         }
                         surface.applied_hdr_active = false;
                         surface.applied_hdr_metadata = None;
-                        surface.applied_kms_hdr = false;
-                        surface.applied_crtc_color = CrtcColor::default();
+                        surface.applied_kms_color = kms;
+                        surface.applied_crtc_color = if kms {
+                            desired_crtc_color
+                        } else {
+                            CrtcColor::default()
+                        };
+                        surface.linear_scene.clear();
                         drm_changed = true;
                     }
                     Err(err) => {
                         warn!(
-                            "output {}: failed to disable HDR via atomic DRM commit: {err:?}",
+                            "output {}: failed to configure SDR color state via atomic DRM commit: {err:?}",
                             surface.name.connector
                         );
                     }
@@ -3171,7 +3297,7 @@ impl Tty {
         {
             return;
         }
-        color.kms_color_pipeline = surface.applied_hdr_active && surface.applied_kms_hdr;
+        color.kms_color_pipeline = surface.applied_kms_color;
         let desc_changed = color.rebuild_image_descriptions();
         let visual_changed = color != output_state.color_state;
         output_state.color_state = color;
@@ -4593,21 +4719,21 @@ fn apply_wire_encoding(
     }
 }
 
-/// Gives up on KMS color pipeline mode for an output after a failed frame and re-applies HDR
-/// with GPU encoding.
+/// Gives up on KMS color pipeline mode for an output after a failed frame and falls back to GPU
+/// Output Finalize encoding.
 fn fall_back_from_kms_color_pipeline(
     niri: &mut Niri,
     output: &Output,
     connector: &str,
-    kms_hdr_failed: &mut bool,
+    kms_color_failed: &mut bool,
 ) {
-    if *kms_hdr_failed {
+    if *kms_color_failed {
         return;
     }
     warn!(
-        "output {connector}: frame failed in KMS color pipeline mode, encoding HDR on the GPU from now on"
+        "output {connector}: frame failed in KMS color pipeline mode, encoding on the GPU from now on"
     );
-    *kms_hdr_failed = true;
+    *kms_color_failed = true;
     let output = output.clone();
     niri.event_loop.insert_idle(move |state| {
         if state.niri.output_state.contains_key(&output) {

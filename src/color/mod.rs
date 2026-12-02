@@ -24,6 +24,34 @@ pub const SRGB_REFERENCE_WHITE_NITS: f32 = 80.0;
 /// Default HDR peak fallback when neither config nor EDID specifies a peak luminance.
 pub const DEFAULT_HDR_MAX_LUMINANCE: f32 = 400.0;
 
+/// Divisor paired with NVIDIA's logarithmic PQ VSS OLUT (`NV_CRTC_REGAMMA_TF = PQ` +
+/// `NV_CRTC_REGAMMA_LUT`) when encoding linear SDR `[0, 1]`.
+///
+/// `1 / (512 / 31) = 31/512` lands on an exact VSS knot whose PQ code is a multiple of 64/65535,
+/// giving < 0.25/1023 error across the full 10-bit range (including dark OLED codes 1..10/255
+/// where a uniform 1024-entry LUT crushes shadows by > 3/255).
+pub const SDR_CRTC_PQ_DIVISOR: f64 = 512.0 / 31.0;
+
+fn sample_gamma_ramp_channel(channel: &[u16], y: f64) -> u16 {
+    if channel.is_empty() {
+        return (y.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    }
+    if channel.len() == 1 {
+        return channel[0];
+    }
+    let pos = y.clamp(0.0, 1.0) * (channel.len() - 1) as f64;
+    let lo = (pos.floor() as usize).min(channel.len() - 1);
+    let hi = (lo + 1).min(channel.len() - 1);
+    let t = pos - lo as f64;
+    let v = f64::from(channel[lo]) * (1.0 - t) + f64::from(channel[hi]) * t;
+    v.round().clamp(0.0, 65535.0) as u16
+}
+
+fn is_identity_plane_matrix(m: &[f64; 12]) -> bool {
+    const ID: [f64; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    m.iter().zip(ID.iter()).all(|(a, b)| (a - b).abs() < 1e-5)
+}
+
 static NEXT_IMAGE_DESCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Globally unique, non-zero identifier for a `wp_image_description_v1`.
@@ -835,14 +863,61 @@ impl OutputColorState {
         (self.gamma_white_balance != [1.0; 3]).then_some([r, 0.0, 0.0, 0.0, g, 0.0, 0.0, 0.0, b])
     }
 
+    /// Builds a per-channel 16-bit `NV_CRTC_REGAMMA_LUT` for SDR KMS color pipeline mode.
+    ///
+    /// Paired with `NV_CRTC_REGAMMA_TF = PQ` and `NV_CRTC_REGAMMA_DIVISOR = SDR_CRTC_PQ_DIVISOR`,
+    /// NVIDIA's driver composes this LUT over its logarithmic PQ VSS OLUT (`idx = vss >> 6`),
+    /// encoding linear SDR `[0, 1]` to `self.sdr_eotf` (Gamma 2.2 or sRGB) and composing any
+    /// active `wlr-gamma-control` ramp post-OETF across all planes identically.
+    pub fn sdr_crtc_regamma_lut(
+        &self,
+        lut_size: u32,
+        gamma_ramp: Option<&[u16]>,
+    ) -> Arc<[[u16; 3]]> {
+        let n = lut_size.max(2) as usize;
+        let step_u16 = 65536.0 / n as f64;
+        let ramp = gamma_ramp.filter(|r| r.len() >= 3 && r.len() % 3 == 0);
+        let (r_ramp, g_ramp, b_ramp) = match ramp {
+            Some(r) => {
+                let s = r.len() / 3;
+                (Some(&r[..s]), Some(&r[s..2 * s]), Some(&r[2 * s..]))
+            }
+            None => (None, None, None),
+        };
+
+        let mut lut = Vec::with_capacity(n);
+        for i in 0..n {
+            let u = ((i as f64 * step_u16) / 65535.0).clamp(0.0, 1.0);
+            let x = ((pq_eotf(u) / PQ_MAX_NITS) * SDR_CRTC_PQ_DIVISOR).clamp(0.0, 1.0);
+            let y = match self.sdr_eotf {
+                SdrEotf::Gamma22 => gamma22_oetf(x),
+                SdrEotf::Srgb => srgb_oetf(x),
+            }
+            .clamp(0.0, 1.0);
+            let rgb = match (r_ramp, g_ramp, b_ramp) {
+                (Some(rr), Some(gr), Some(br)) => [
+                    sample_gamma_ramp_channel(rr, y),
+                    sample_gamma_ramp_channel(gr, y),
+                    sample_gamma_ramp_channel(br, y),
+                ],
+                _ => {
+                    let v = (y * 65535.0).round() as u16;
+                    [v, v, v]
+                }
+            };
+            lut.push(rgb);
+        }
+        Arc::from(lut)
+    }
+
     /// Hardware cursor buffer color transform for this output.
     ///
-    /// Returns `None` in SDR (cursor buffer stays raw electrical sRGB). In HDR:
-    /// - KMS color pipeline mode: linear BT.2020 (`1.0 = scene_white_nits`, premultiplied optical),
-    ///   so the CRTC blends it optically and applies `CTM` + PQ regamma.
+    /// Returns `None` in non-KMS SDR (cursor buffer stays raw electrical sRGB).
+    /// - KMS color pipeline mode (HDR or SDR): linear target primaries (`1.0 = scene_white_nits`,
+    ///   premultiplied optical), so the CRTC blends it optically and applies its regamma/CTM stage.
     /// - GPU-encoded HDR mode: ST 2084 PQ BT.2020 with white balance baked in.
     pub fn cursor_color_transform(&self) -> Option<CursorColorTransform> {
-        if !self.hdr_active {
+        if !self.hdr_active && !self.kms_color_pipeline {
             return None;
         }
 
@@ -851,7 +926,7 @@ impl OutputColorState {
             .transpose()
             .to_cols_array();
         let scene_white_nits = self.scene_white_nits();
-        let min_scale = if self.sdr_min_luminance > 0.0 {
+        let min_scale = if self.hdr_active && self.sdr_min_luminance > 0.0 {
             (self.sdr_min_luminance / scene_white_nits).clamp(0.0, 0.5)
         } else {
             0.0
@@ -887,13 +962,13 @@ impl OutputColorState {
     /// The transform a KMS plane has to apply to a surface buffer in KMS color pipeline mode so it
     /// lands in the linear scene exactly like composition would put it there (see
     /// [`SurfaceShaderColorParams::compute`]). `None` when the plane cannot do it: tone mapping,
-    /// saturation adjustment, alpha modes other than premultiplied electrical, or transfer
-    /// functions without a plane equivalent.
+    /// wide-gamut SDR compression, saturation adjustment, alpha modes other than premultiplied
+    /// electrical, or transfer functions without a plane equivalent.
     pub fn plane_color_transform(
         &self,
         surface: Option<&SurfaceColorState>,
     ) -> Option<PlaneColorTransform> {
-        if !self.kms_color_pipeline || !self.hdr_active {
+        if !self.kms_color_pipeline {
             return None;
         }
 
@@ -918,15 +993,19 @@ impl OutputColorState {
         let scene_white = f64::from(self.scene_white_nits());
         let intent = surface.map(|s| s.render_intent).unwrap_or_default();
         let adapt_white = intent != RenderIntent::AbsoluteNoAdaptation;
-        let sdr_min = f64::from(self.sdr_min_luminance);
+        let sdr_min = if self.hdr_active {
+            f64::from(self.sdr_min_luminance)
+        } else {
+            0.0
+        };
 
         // (source primaries, decoding, scale, offset): scene = (scale * eotf(v) + offset), in
         // linear source primaries normalized so 1.0 = scene white.
         let (primaries, eotf, scale, offset) =
             match surface.and_then(|s| s.image_description.as_deref()) {
                 Some(desc) if desc.is_hdr_content() => {
-                    if self.hdr_mapping(desc).1 {
-                        // Content brighter than the target needs tone mapping.
+                    if !self.hdr_active || self.hdr_mapping(desc).1 {
+                        // HDR on SDR or content brighter than target needs GPU tone mapping.
                         return None;
                     }
                     match desc.tf {
@@ -949,7 +1028,11 @@ impl OutputColorState {
                     if self.adjusts_sdr_saturation() {
                         return None;
                     }
-                    let ref_nits = if intent == RenderIntent::Absolute {
+                    if !self.hdr_active && !desc.primaries.approx_eq(&self.target_primaries, 1e-4) {
+                        // Wide-gamut SDR on an SDR output needs soft gamut compression on the GPU.
+                        return None;
+                    }
+                    let ref_nits = if intent == RenderIntent::Absolute && self.hdr_active {
                         f64::from(desc.luminances.reference.clamp(1.0, self.target_max_nits()))
                     } else {
                         scene_white
@@ -991,11 +1074,20 @@ impl OutputColorState {
             };
 
         let gamut = rgb_to_rgb_matrix(primaries, self.target_primaries, adapt_white);
-        let white_balance = self.gamma_white_balance.map(f64::from);
+        // In SDR KMS mode the full gamma ramp is applied post-blending by the CRTC regamma LUT
+        // across all planes; in HDR KMS mode CRTC CTM skips planes with pipelines so white balance
+        // is folded into the plane matrix instead.
+        let white_balance = if self.hdr_active {
+            self.gamma_white_balance.map(f64::from)
+        } else {
+            [1.0; 3]
+        };
+        let m = plane_matrix(gamut, scale, offset, white_balance);
+        let matrix = (!is_identity_plane_matrix(&m)).then_some(m);
         Some(PlaneColorTransform {
             pre_matrix,
             eotf,
-            matrix: Some(plane_matrix(gamut, scale, offset, white_balance)),
+            matrix,
         })
     }
 
@@ -1645,7 +1737,9 @@ mod tests {
             Some(PlaneEotf::Bt1886 { .. }) => unimplemented!(),
         };
         let lin = rgb.map(decode);
-        let m = t.matrix.unwrap();
+        let Some(m) = t.matrix else {
+            return lin;
+        };
         [0, 1, 2].map(|r| {
             m[r * 4] * lin[0] + m[r * 4 + 1] * lin[1] + m[r * 4 + 2] * lin[2] + m[r * 4 + 3]
         })
@@ -1861,5 +1955,167 @@ mod tests {
         assert!((123..=125).contains(&g), "expected ~124, got {g}");
         // PQ_OETF(50/10000) ≈ 0.4408 -> 112
         assert!((111..=113).contains(&b), "expected ~112, got {b}");
+    }
+
+    #[test]
+    fn sdr_kms_regamma_lut_gamma22_and_srgb_accuracy() {
+        // Exact NVIDIA logarithmic VSS segment layout from nvidia-drm-crtc.c.
+        const SEG_SIZES_LOG2: [u32; 33] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+            4, 5, 5, 5,
+        ];
+        let mut xs = vec![0.0f64];
+        for (s, &log2n) in SEG_SIZES_LOG2.iter().enumerate() {
+            let n = 1usize << log2n;
+            let x0 = if s == 0 {
+                0.0
+            } else {
+                2.0f64.powi(s as i32 - 33)
+            };
+            let x1 = 2.0f64.powi(s as i32 - 32);
+            for j in 1..=n {
+                xs.push(x0 + (x1 - x0) * j as f64 / n as f64);
+            }
+        }
+
+        for (eotf_mode, eotf) in [
+            (SdrEotf::Gamma22, gamma22_eotf as fn(f64) -> f64),
+            (SdrEotf::Srgb, srgb_eotf as fn(f64) -> f64),
+        ] {
+            let mut output = OutputColorState::new_sdr(eotf_mode, 10);
+            output.linear_compositing = true;
+            output.kms_color_pipeline = true;
+
+            let lut = output.sdr_crtc_regamma_lut(1024, None);
+            assert_eq!(lut.len(), 1024);
+            assert_eq!(lut[0], [0, 0, 0]);
+            assert_eq!(lut[1023], [65535, 65535, 65535]);
+
+            // Simulate nvidia-drm create_drm_olut_surface_vss + hardware VSS linear interpolation.
+            let olut: Vec<f64> = xs
+                .iter()
+                .map(|&x_in| {
+                    let u16_val = (pq_oetf(x_in * PQ_MAX_NITS) * 65535.0)
+                        .round()
+                        .clamp(0.0, 65535.0) as u16;
+                    let idx = (u16_val >> 6) as usize;
+                    let interp = u64::from(u16_val & 63);
+                    let v = if interp > 0 && idx + 1 < 1024 {
+                        let e0 = u64::from(lut[idx][0]);
+                        let e1 = u64::from(lut[idx + 1][0]);
+                        ((e0 * (63 - interp)) / 63 + (e1 * interp) / 63) as u16
+                    } else {
+                        lut[idx][0]
+                    };
+                    f64::from(v) / 65535.0
+                })
+                .collect();
+
+            let eval_hw = |x: f64| -> f64 {
+                let x = x / SDR_CRTC_PQ_DIVISOR;
+                if x <= 0.0 {
+                    return olut[0];
+                }
+                if x >= 1.0 {
+                    return *olut.last().unwrap();
+                }
+                let idx = xs.partition_point(|&v| v <= x).saturating_sub(1);
+                let hi = (idx + 1).min(xs.len() - 1);
+                let t = (x - xs[idx]) / (xs[hi] - xs[idx]);
+                olut[idx] * (1.0 - t) + olut[hi] * t
+            };
+
+            let mut max_err_10 = 0.0f64;
+            for c in 0..=1023 {
+                let target = c as f64 / 1023.0;
+                let got = eval_hw(eotf(target));
+                max_err_10 = max_err_10.max((got - target).abs() * 1023.0);
+            }
+            assert!(
+                max_err_10 < 0.25,
+                "{eotf_mode:?}: 10-bit max error too high: {max_err_10:.4}/1023"
+            );
+            // Dark OLED 8-bit codes must have negligible error (no shadow crush).
+            for c in [0, 1, 2, 3, 5, 10, 20, 128, 255] {
+                let target = c as f64 / 255.0;
+                let got = eval_hw(eotf(target)) * 255.0;
+                assert!(
+                    (got - c as f64).abs() < 0.1,
+                    "{eotf_mode:?}: code {c}/255 mapped to {got:.3}/255"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sdr_kms_regamma_lut_composes_gamma_ramp() {
+        let mut output = OutputColorState::new_sdr(SdrEotf::Gamma22, 10);
+        output.linear_compositing = true;
+        output.kms_color_pipeline = true;
+
+        // Warm night-light ramp: R = 1.0, G = 0.75, B = 0.5 in electrical space.
+        let size = 256usize;
+        let mut ramp = Vec::with_capacity(size * 3);
+        for scale in [1.0f64, 0.75, 0.5] {
+            for i in 0..size {
+                let v = (i as f64 / (size - 1) as f64 * scale * 65535.0).round() as u16;
+                ramp.push(v);
+            }
+        }
+        let lut = output.sdr_crtc_regamma_lut(1024, Some(&ramp));
+        assert_eq!(lut[0], [0, 0, 0]);
+        let [r, g, b] = lut[1023];
+        assert_eq!(r, 65535);
+        assert!((f64::from(g) / 65535.0 - 0.75).abs() < 1e-3);
+        assert!((f64::from(b) / 65535.0 - 0.50).abs() < 1e-3);
+    }
+
+    #[test]
+    fn sdr_kms_plane_and_cursor_transforms() {
+        let mut output = OutputColorState::new_sdr(SdrEotf::Gamma22, 10);
+        output.linear_compositing = true;
+        output.kms_color_pipeline = true;
+        output.sdr_min_luminance = 5.0; // HDR-only setting; must be ignored in SDR.
+        output.gamma_white_balance = [1.0, 0.7, 0.4]; // Applied in CRTC OLUT, not plane matrix.
+
+        // Untagged SDR scans out with pure 1D Gamma 2.2 EOTF and no 3x4 matrix.
+        let t = output.plane_color_transform(None).unwrap();
+        assert_eq!(t.eotf, Some(PlaneEotf::Power(2.2)));
+        assert!(t.pre_matrix.is_none());
+        assert!(t.matrix.is_none());
+        assert!(output.surface_allows_direct_scanout(None));
+
+        // Hardware cursor uses linear transform with zero black lift.
+        let cursor = output.cursor_color_transform().unwrap();
+        match cursor {
+            CursorColorTransform::Linear {
+                srgb_eotf,
+                min_scale,
+                ..
+            } => {
+                assert!(!srgb_eotf);
+                assert_eq!(min_scale, 0.0);
+            }
+            _ => panic!("expected Linear cursor transform in SDR KMS mode"),
+        }
+
+        // Wide-gamut Display P3 SDR surface falls back to GPU for soft gamut compression.
+        let p3_desc = Arc::new(ImageDescription {
+            primaries: Primaries::DISPLAY_P3,
+            named_primaries: Some(NamedPrimaries::DisplayP3),
+            ..ImageDescription::sdr_default(TransferFunction::CompoundPower24)
+        });
+        let p3_surface = SurfaceColorState {
+            image_description: Some(p3_desc),
+            ..Default::default()
+        };
+        assert!(output.plane_color_transform(Some(&p3_surface)).is_none());
+
+        // HDR surface on SDR output falls back to GPU for BT.2390 tone mapping.
+        let hdr_surface = SurfaceColorState {
+            image_description: Some(Arc::new(ImageDescription::windows_bt2100())),
+            ..Default::default()
+        };
+        assert!(output.plane_color_transform(Some(&hdr_surface)).is_none());
     }
 }

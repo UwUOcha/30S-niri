@@ -928,13 +928,17 @@ impl GammaControlHandler for State {
 
     fn set_gamma(&mut self, output: &Output, ramp: Option<Vec<u16>>) -> Option<()> {
         let white_balance = crate::color::white_balance_from_gamma_ramp(ramp.as_deref());
-        let needs_redraw = if let Some(state) = self.niri.output_state.get_mut(output) {
-            let changed = state.color_state.gamma_white_balance != white_balance;
-            state.color_state.gamma_white_balance = white_balance;
-            changed && state.color_state.hdr_active
-        } else {
-            false
-        };
+        let (needs_color_refresh, needs_redraw) =
+            if let Some(state) = self.niri.output_state.get_mut(output) {
+                let changed = state.color_state.gamma_white_balance != white_balance;
+                state.color_state.gamma_white_balance = white_balance;
+                (
+                    state.color_state.hdr_active || state.color_state.kms_color_pipeline,
+                    changed && state.color_state.hdr_active,
+                )
+            } else {
+                (false, false)
+            };
 
         let res = match self.backend.tty().set_gamma(output, ramp) {
             Ok(()) => Some(()),
@@ -944,6 +948,9 @@ impl GammaControlHandler for State {
             }
         };
 
+        if needs_color_refresh {
+            self.niri.refresh_output_hdr(&mut self.backend, output);
+        }
         if needs_redraw {
             self.niri.queue_redraw(output);
         }

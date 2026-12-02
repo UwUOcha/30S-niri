@@ -1,0 +1,210 @@
+From 8a22073aa5aba410600e4cde1115d8dbbb8b19df Mon Sep 17 00:00:00 2001
+From: Mikhail <ochalitva@gmail.com>
+Date: Wed, 2 Dec 2026 13:45:42 +0300
+Subject: [PATCH] drm/surface: support NV_CRTC_REGAMMA_LUT in CrtcColor
+
+---
+ src/backend/drm/device/atomic.rs  | 28 ++++++++++++++++++++
+ src/backend/drm/surface/atomic.rs | 44 ++++++++++++++++++++++++++++++-
+ src/backend/drm/surface/mod.rs    |  8 +++++-
+ 3 files changed, 78 insertions(+), 2 deletions(-)
+
+diff --git a/src/backend/drm/device/atomic.rs b/src/backend/drm/device/atomic.rs
+index 3d89e680..54886c9e 100644
+--- a/src/backend/drm/device/atomic.rs
++++ b/src/backend/drm/device/atomic.rs
+@@ -46,6 +46,10 @@ pub struct CrtcColorEnums {
+     pub regamma_pq: Option<u64>,
+     /// NVIDIA `NV_CRTC_REGAMMA_DIVISOR` exists
+     pub regamma_divisor: bool,
++    /// NVIDIA `NV_CRTC_REGAMMA_LUT` exists
++    pub regamma_lut: bool,
++    /// Immutable `NV_CRTC_REGAMMA_LUT_SIZE` value (`0` if absent)
++    pub regamma_lut_size: u32,
+     /// The CRTC has a `CTM` property
+     pub ctm: bool,
+ }
+@@ -377,6 +381,20 @@ fn enum_value<D: ControlDevice>(fd: &D, prop: Option<&property::Handle>, name: &
+         .map(|value| value.value())
+ }
+ 
++fn crtc_prop_value<D: ControlDevice>(
++    fd: &D,
++    crtc: crtc::Handle,
++    prop: Option<&property::Handle>,
++) -> Option<u64> {
++    let target = *prop?;
++    let props = fd.get_properties(crtc).ok()?;
++    let (ids, vals) = props.as_props_and_values();
++    ids.iter()
++        .zip(vals.iter())
++        .find(|(id, _)| **id == target)
++        .map(|(_, val)| *val)
++}
++
+ /// Looks up the CRTCs' post-blending color properties.
+ fn map_crtc_color_enums<D: ControlDevice>(
+     fd: &D,
+@@ -386,10 +404,20 @@ fn map_crtc_color_enums<D: ControlDevice>(
+         .iter()
+         .map(|(crtc, props)| {
+             let regamma = props.get("NV_CRTC_REGAMMA_TF");
++            let regamma_lut = props.contains_key("NV_CRTC_REGAMMA_LUT");
++            let regamma_lut_size = if regamma_lut {
++                crtc_prop_value(fd, *crtc, props.get("NV_CRTC_REGAMMA_LUT_SIZE"))
++                    .and_then(|v| u32::try_from(v).ok())
++                    .unwrap_or(0)
++            } else {
++                0
++            };
+             let enums = CrtcColorEnums {
+                 regamma_default: enum_value(fd, regamma, "Default"),
+                 regamma_pq: enum_value(fd, regamma, "PQ (Perceptual Quantizer)"),
+                 regamma_divisor: props.contains_key("NV_CRTC_REGAMMA_DIVISOR"),
++                regamma_lut,
++                regamma_lut_size,
+                 ctm: props.contains_key("CTM"),
+             };
+             (*crtc, enums)
+diff --git a/src/backend/drm/surface/atomic.rs b/src/backend/drm/surface/atomic.rs
+index 771cc422..3c7beb30 100644
+--- a/src/backend/drm/surface/atomic.rs
++++ b/src/backend/drm/surface/atomic.rs
+@@ -55,6 +55,9 @@ pub struct DrmConnectorHdrProps {
+ pub struct CrtcColorState {
+     regamma_tf: Option<u64>,
+     regamma_divisor: Option<u64>,
++    regamma_lut: Option<u64>,
++    /// Keeps the regamma LUT blob we created alive while it is in use
++    regamma_lut_blob: Option<Arc<ColorBlob>>,
+     ctm: Option<u64>,
+     /// Keeps the CTM blob we created alive while it is in use
+     ctm_blob: Option<Arc<ColorBlob>>,
+@@ -64,17 +67,20 @@ impl PartialEq for CrtcColorState {
+     fn eq(&self, other: &Self) -> bool {
+         self.regamma_tf == other.regamma_tf
+             && self.regamma_divisor == other.regamma_divisor
++            && self.regamma_lut == other.regamma_lut
+             && self.ctm == other.ctm
+     }
+ }
+ 
+ impl CrtcColorState {
+-    /// The driver defaults: no output encoding, identity CTM.
++    /// The driver defaults: no output encoding, no regamma LUT, identity CTM.
+     fn defaults(mapping: &PropMapping, crtc: crtc::Handle) -> Self {
+         let enums = mapping.crtc_color.get(&crtc);
+         CrtcColorState {
+             regamma_tf: enums.and_then(|e| e.regamma_default),
+             regamma_divisor: enums.filter(|e| e.regamma_divisor).map(|_| 1u64 << 32),
++            regamma_lut: enums.filter(|e| e.regamma_lut).map(|_| 0),
++            regamma_lut_blob: None,
+             ctm: enums.filter(|e| e.ctm).map(|_| 0),
+             ctm_blob: None,
+         }
+@@ -94,6 +100,8 @@ impl CrtcColorState {
+                 state.regamma_tf = Some(val);
+             } else if props.get("NV_CRTC_REGAMMA_DIVISOR") == Some(&id) {
+                 state.regamma_divisor = Some(val);
++            } else if props.get("NV_CRTC_REGAMMA_LUT") == Some(&id) {
++                state.regamma_lut = Some(val);
+             } else if props.get("CTM") == Some(&id) {
+                 state.ctm = Some(val);
+             }
+@@ -839,6 +847,7 @@ impl AtomicDrmSurface {
+                 e.regamma_pq.is_some() && e.regamma_default.is_some() && e.regamma_divisor
+             }),
+             ctm: enums.is_some_and(|e| e.ctm),
++            regamma_lut_size: enums.filter(|e| e.regamma_lut).map_or(0, |e| e.regamma_lut_size),
+         }
+     }
+ 
+@@ -857,6 +866,30 @@ impl AtomicDrmSurface {
+             // The divisor property only accepts values >= 1.0.
+             state.regamma_divisor = Some(to_s31_32(divisor.max(1.0)));
+         }
++        if let Some(lut) = color.regamma_lut {
++            if !enums.regamma_lut || enums.regamma_lut_size == 0 {
++                return Err(unknown("NV_CRTC_REGAMMA_LUT"));
++            }
++            if lut.len() != enums.regamma_lut_size as usize {
++                return Err(Error::TestFailed(self.crtc));
++            }
++            let mut data = Vec::with_capacity(lut.len() * 8);
++            for &[r, g, b] in lut.iter() {
++                data.extend_from_slice(&r.to_ne_bytes());
++                data.extend_from_slice(&g.to_ne_bytes());
++                data.extend_from_slice(&b.to_ne_bytes());
++                data.extend_from_slice(&0u16.to_ne_bytes());
++            }
++            let blob = ColorBlob::create(self.fd.device_fd(), data).map_err(|source| {
++                Error::Access(AccessError {
++                    errmsg: "Failed to create NV_CRTC_REGAMMA_LUT blob",
++                    dev: self.fd.dev_path(),
++                    source,
++                })
++            })?;
++            state.regamma_lut = Some(blob.id());
++            state.regamma_lut_blob = Some(Arc::new(blob));
++        }
+         if let Some(ctm) = color.ctm {
+             if !enums.ctm {
+                 return Err(unknown("CTM"));
+@@ -1659,6 +1692,9 @@ impl<'a> AtomicRequest<'a> {
+         if let Some(divisor) = color.regamma_divisor {
+             crtc_props.insert("NV_CRTC_REGAMMA_DIVISOR", property::Value::UnsignedRange(divisor));
+         }
++        if let Some(lut) = color.regamma_lut {
++            crtc_props.insert("NV_CRTC_REGAMMA_LUT", property::Value::Blob(lut));
++        }
+         if let Some(ctm) = color.ctm {
+             crtc_props.insert("CTM", property::Value::Blob(ctm));
+         }
+@@ -1957,6 +1993,12 @@ impl<'a> AtomicRequest<'a> {
+             self.request
+                 .add_property(crtc, prop, property::Value::UnsignedRange(divisor));
+         }
++        if let (Some(lut), Ok(prop)) = (
++            color.regamma_lut,
++            self.mapping.crtc_prop_handle(crtc, "NV_CRTC_REGAMMA_LUT"),
++        ) {
++            self.request.add_property(crtc, prop, property::Value::Blob(lut));
++        }
+         if let (Some(ctm), Ok(prop)) = (color.ctm, self.mapping.crtc_prop_handle(crtc, "CTM")) {
+             self.request.add_property(crtc, prop, property::Value::Blob(ctm));
+         }
+diff --git a/src/backend/drm/surface/mod.rs b/src/backend/drm/surface/mod.rs
+index ea8aec74..f09d044f 100644
+--- a/src/backend/drm/surface/mod.rs
++++ b/src/backend/drm/surface/mod.rs
+@@ -172,13 +172,17 @@ pub struct PlaneConfig<'a> {
+ }
+ 
+ /// Post-blending color stage of a CRTC
+-#[derive(Debug, Clone, Copy, PartialEq, Default)]
++#[derive(Debug, Clone, PartialEq, Default)]
+ pub struct CrtcColor {
+     /// Encode the blended linear light to SMPTE ST 2084 PQ, with a blended value of `divisor`
+     /// becoming 10 000 cd/m² (NVIDIA `NV_CRTC_REGAMMA_TF` / `NV_CRTC_REGAMMA_DIVISOR`).
+     ///
+     /// `None` leaves the output unencoded, as without color management.
+     pub pq_divisor: Option<f64>,
++    /// Post-blending per-channel 16-bit regamma LUT (`NV_CRTC_REGAMMA_LUT`), with length
++    /// [`CrtcColorCaps::regamma_lut_size`]. When combined with [`Self::pq_divisor`], NVIDIA's
++    /// driver composes it over its logarithmic PQ VSS OLUT.
++    pub regamma_lut: Option<Arc<[[u16; 3]]>>,
+     /// Row-major 3x3 matrix applied to blended pixels of planes without a color pipeline (`CTM`)
+     ///
+     /// `None` is the identity.
+@@ -192,6 +196,8 @@ pub struct CrtcColorCaps {
+     pub pq_encode: bool,
+     /// The CRTC has a `CTM` ([`CrtcColor::ctm`])
+     pub ctm: bool,
++    /// Number of entries accepted by `NV_CRTC_REGAMMA_LUT` (`0` if unsupported)
++    pub regamma_lut_size: u32,
+ }
+ 
+ /// VRR support state
+-- 
+2.56.1
+
