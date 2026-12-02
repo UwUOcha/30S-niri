@@ -1,6 +1,6 @@
 pkgname=niri-fork
 pkgver=26.04.fork1
-pkgrel=19
+pkgrel=20
 pkgdesc='Personal fork of niri with full HDR/Auto-HDR, linear FP16 compositing, frosted-glass blur vibrancy, NVIDIA fixes, free camera, view lock, center-first-column, and OLED randomization'
 arch=('x86_64' 'x86_64_v3')
 url='https://github.com/niri-wm/niri'
@@ -42,8 +42,11 @@ build() {
     local repo_root
     repo_root="$(realpath "$startdir/../..")"
     cd "$repo_root"
-    # Reuse the warm local target/release directory and keep flags consistent with our tested build
-    env -u RUSTFLAGS -u DEBUG_RUSTFLAGS \
+    # Build locally optimized for this host CPU with fat LTO and single codegen unit
+    env -u DEBUG_RUSTFLAGS \
+        RUSTFLAGS="-C target-cpu=native" \
+        CARGO_PROFILE_RELEASE_LTO=fat \
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
         CARGO_TARGET_DIR="$repo_root/target" \
         cargo build --release --offline
 }
