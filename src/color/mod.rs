@@ -13,6 +13,7 @@ pub use math::{
     bradford_adaptation_matrix, bt2390_eetf, gamma22_eotf, gamma22_oetf, pq_eotf, pq_oetf,
     rgb_to_rgb_matrix, srgb_eotf, srgb_oetf, Chromaticity, Primaries, PQ_MAX_NITS,
 };
+use smithay::backend::drm::compositor::CursorColorTransform;
 use smithay::backend::renderer::element::scanout_color::{PlaneColorTransform, PlaneEotf};
 use smithay::backend::renderer::Color32F;
 
@@ -832,6 +833,55 @@ impl OutputColorState {
     pub fn crtc_ctm(&self) -> Option<[f64; 9]> {
         let [r, g, b] = self.gamma_white_balance.map(f64::from);
         (self.gamma_white_balance != [1.0; 3]).then_some([r, 0.0, 0.0, 0.0, g, 0.0, 0.0, 0.0, b])
+    }
+
+    /// Hardware cursor buffer color transform for this output.
+    ///
+    /// Returns `None` in SDR (cursor buffer stays raw electrical sRGB). In HDR:
+    /// - KMS color pipeline mode: linear BT.2020 (`1.0 = scene_white_nits`, premultiplied optical),
+    ///   so the CRTC blends it optically and applies `CTM` + PQ regamma.
+    /// - GPU-encoded HDR mode: ST 2084 PQ BT.2020 with white balance baked in.
+    pub fn cursor_color_transform(&self) -> Option<CursorColorTransform> {
+        if !self.hdr_active {
+            return None;
+        }
+
+        let srgb_eotf = self.sdr_eotf == SdrEotf::Srgb;
+        let gamut_matrix = rgb_to_rgb_matrix(Primaries::SRGB, self.target_primaries, true)
+            .transpose()
+            .to_cols_array();
+        let scene_white_nits = self.scene_white_nits();
+        let min_scale = if self.sdr_min_luminance > 0.0 {
+            (self.sdr_min_luminance / scene_white_nits).clamp(0.0, 0.5)
+        } else {
+            0.0
+        };
+        let (target_to_lms, lms_to_target) = self.target_primaries.oklab_lms_matrices();
+        let target_to_lms = target_to_lms.transpose().to_cols_array();
+        let lms_to_target = lms_to_target.transpose().to_cols_array();
+
+        if self.kms_color_pipeline {
+            Some(CursorColorTransform::Linear {
+                srgb_eotf,
+                gamut_matrix,
+                min_scale,
+                saturation: self.sdr_saturation,
+                target_to_lms,
+                lms_to_target,
+            })
+        } else {
+            Some(CursorColorTransform::Pq {
+                srgb_eotf,
+                gamut_matrix,
+                min_scale,
+                saturation: self.sdr_saturation,
+                target_to_lms,
+                lms_to_target,
+                white_balance: self.gamma_white_balance,
+                scene_white_nits,
+                max_nits: self.target_max_nits(),
+            })
+        }
     }
 
     /// The transform a KMS plane has to apply to a surface buffer in KMS color pipeline mode so it
@@ -1748,5 +1798,68 @@ mod tests {
         let white = 235.0 / 255.0;
         assert!((pre[0] * white + pre[3] - 1.0).abs() < 1e-9);
         assert!((pre[0] * (16.0 / 255.0) + pre[3]).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cursor_color_transform_linear_kms_hdr() {
+        let mut output = kms_hdr_output();
+        output.sdr_max_luminance = 100.0;
+        output.sdr_eotf = SdrEotf::Gamma22;
+
+        // SDR output returns None.
+        let sdr = OutputColorState::new_sdr(SdrEotf::Gamma22, 8);
+        assert!(sdr.cursor_color_transform().is_none());
+
+        let transform = output.cursor_color_transform().unwrap();
+        assert!(matches!(transform, CursorColorTransform::Linear { .. }));
+
+        // 4 ARGB8888 pixels: transparent, opaque white, 50% grey, 50%-alpha white (premul).
+        let pixels: [u32; 4] = [0x0000_0000, 0xFFFF_FFFF, 0xFF80_8080, 0x8080_8080];
+        let mut buf: Vec<u8> = pixels.iter().flat_map(|p| p.to_ne_bytes()).collect();
+        transform.apply_argb8888(&mut buf, 4, 1, 16);
+
+        let out: Vec<u32> = buf
+            .chunks_exact(4)
+            .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+
+        // Transparent pixel untouched.
+        assert_eq!(out[0], 0x0000_0000);
+        // Opaque white maps to 1.0 = scene_white_nits -> 255 in linear blend space.
+        assert_eq!(out[1], 0xFFFF_FFFF);
+        // 50% grey (~0.502)^2.2 = 0.2195 -> ~56 in linear space.
+        let grey_r = (out[2] >> 16) & 0xff;
+        assert!((54..=58).contains(&grey_r), "expected ~56, got {grey_r}");
+        assert_eq!((out[2] >> 24) & 0xff, 0xff);
+        // 50%-alpha white keeps premultiplied invariant c <= a and alpha intact.
+        assert_eq!((out[3] >> 24) & 0xff, 0x80);
+        assert_eq!((out[3] >> 16) & 0xff, 0x80);
+    }
+
+    #[test]
+    fn cursor_color_transform_pq_gpu_hdr() {
+        let mut output = kms_hdr_output();
+        output.kms_color_pipeline = false;
+        output.sdr_max_luminance = 100.0;
+        output.gamma_white_balance = [1.0, 0.8, 0.5];
+
+        let transform = output.cursor_color_transform().unwrap();
+        assert!(matches!(transform, CursorColorTransform::Pq { .. }));
+
+        // Opaque white at 100 nits with white balance [1.0, 0.8, 0.5].
+        let mut buf = 0xFFFF_FFFFu32.to_ne_bytes();
+        transform.apply_argb8888(&mut buf, 1, 1, 4);
+        let px = u32::from_ne_bytes(buf);
+        let a = (px >> 24) & 0xff;
+        let r = (px >> 16) & 0xff;
+        let g = (px >> 8) & 0xff;
+        let b = px & 0xff;
+        assert_eq!(a, 255);
+        // PQ_OETF(100/10000) ≈ 0.5081 -> 130
+        assert!((129..=131).contains(&r), "expected ~130, got {r}");
+        // PQ_OETF(80/10000) ≈ 0.4859 -> 124
+        assert!((123..=125).contains(&g), "expected ~124, got {g}");
+        // PQ_OETF(50/10000) ≈ 0.4408 -> 112
+        assert!((111..=113).contains(&b), "expected ~112, got {b}");
     }
 }

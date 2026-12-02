@@ -1,0 +1,367 @@
+From 1bf3b5dbec37cfab2c2caaf986ea2da24891a9cf Mon Sep 17 00:00:00 2001
+From: Mikhail <ochalitva@gmail.com>
+Date: Wed, 2 Dec 2026 13:29:55 +0300
+Subject: [PATCH] drm/compositor: support CPU color transform for hardware
+ cursor plane
+
+---
+ src/backend/drm/compositor/mod.rs | 267 +++++++++++++++++++++++++++++-
+ 1 file changed, 265 insertions(+), 2 deletions(-)
+
+diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
+index 5d055e02..982c60e6 100644
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -932,12 +932,241 @@ pub(crate) type RenderFrameErrorType<A, F, R> = RenderFrameError<
+     <R as RendererSuper>::Error,
+ >;
+ 
++/// Color transform applied in-place to the ARGB8888 hardware cursor buffer before scanout.
++///
++/// Hardware cursor planes on NVIDIA and most KMS drivers only expose 8-bit `AR24` without
++/// per-plane degamma/CTM properties. Transforming the small cursor buffer once whenever the
++/// cursor shape or output color state changes keeps hardware cursor scanout and fullscreen
++/// direct scanout working in HDR without blowing out SDR cursors to peak panel luminance.
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub enum CursorColorTransform {
++    /// Convert premultiplied electrical sRGB/gamma 2.2 into linear optical target primaries
++    /// (`1.0 = scene_white_nits`, premultiplied optical) for KMS color pipeline HDR where
++    /// the CRTC applies `CTM` and PQ regamma post-blending.
++    Linear {
++        /// `true` for IEC 61966-2-1 sRGB EOTF, `false` for pure power 2.2.
++        srgb_eotf: bool,
++        /// Row-major 3x3 matrix mapping linear sRGB to linear target primaries (e.g. BT.2020).
++        gamut_matrix: [f32; 9],
++        /// Normalized SDR black lift (`sdr_min_luminance / scene_white_nits`, clamped to `[0, 0.5]`).
++        min_scale: f32,
++        /// Perceptual Oklab chroma multiplier (`1.0` = neutral).
++        saturation: f32,
++        /// Row-major 3x3 linear target primaries -> Oklab LMS matrix.
++        target_to_lms: [f32; 9],
++        /// Row-major 3x3 Oklab LMS -> linear target primaries matrix.
++        lms_to_target: [f32; 9],
++    },
++    /// Convert premultiplied electrical sRGB/gamma 2.2 into ST 2084 PQ target primaries
++    /// (`[0, 1] -> [0, 10000] cd/m²`) for GPU-encoded HDR where the CRTC does not encode PQ.
++    Pq {
++        /// `true` for IEC 61966-2-1 sRGB EOTF, `false` for pure power 2.2.
++        srgb_eotf: bool,
++        /// Row-major 3x3 matrix mapping linear sRGB to linear target primaries (e.g. BT.2020).
++        gamut_matrix: [f32; 9],
++        /// Normalized SDR black lift (`sdr_min_luminance / scene_white_nits`, clamped to `[0, 0.5]`).
++        min_scale: f32,
++        /// Perceptual Oklab chroma multiplier (`1.0` = neutral).
++        saturation: f32,
++        /// Row-major 3x3 linear target primaries -> Oklab LMS matrix.
++        target_to_lms: [f32; 9],
++        /// Row-major 3x3 Oklab LMS -> linear target primaries matrix.
++        lms_to_target: [f32; 9],
++        /// Linear RGB white-balance multiplier (night light).
++        white_balance: [f32; 3],
++        /// Reference luminance in cd/m² corresponding to `1.0` in linear scene space.
++        scene_white_nits: f32,
++        /// Maximum output luminance clamp in cd/m².
++        max_nits: f32,
++    },
++}
++
++impl CursorColorTransform {
++    /// Transform an in-memory `DRM_FORMAT_ARGB8888` buffer in place.
++    pub fn apply_argb8888(&self, buf: &mut [u8], width: usize, height: usize, stride: usize) {
++        #[inline]
++        fn srgb_eotf(c: f32) -> f32 {
++            if c <= 0.04045 {
++                c / 12.92
++            } else {
++                ((c + 0.055) / 1.055).powf(2.4)
++            }
++        }
++
++        #[inline]
++        fn pq_oetf(nits: f32) -> f32 {
++            const M1: f32 = 0.1593017578125;
++            const M2: f32 = 78.84375;
++            const C1: f32 = 0.8359375;
++            const C2: f32 = 18.8515625;
++            const C3: f32 = 18.6875;
++            let y = (nits / 10000.0).clamp(0.0, 1.0);
++            if y <= 0.0 {
++                return 0.0;
++            }
++            let yp = y.powf(M1);
++            ((C1 + C2 * yp) / (1.0 + C3 * yp)).clamp(0.0, 1.0).powf(M2)
++        }
++
++        #[inline]
++        fn mul3(m: &[f32; 9], v: [f32; 3]) -> [f32; 3] {
++            [
++                m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
++                m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
++                m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
++            ]
++        }
++
++        #[inline]
++        fn apply_oklab_saturation(
++            rgb: [f32; 3],
++            sat: f32,
++            target_to_lms: &[f32; 9],
++            lms_to_target: &[f32; 9],
++        ) -> [f32; 3] {
++            const M2: [f32; 9] = [
++                0.2104542553, 0.7936177850, -0.0040720468,
++                1.9779984951, -2.4285922050, 0.4505937099,
++                0.0259040371, 0.7827717662, -0.8086757660,
++            ];
++            const M2_INV: [f32; 9] = [
++                1.0, 0.3963377774, 0.2158037573,
++                1.0, -0.1055613458, -0.0638541728,
++                1.0, -0.0894841775, -1.2914855480,
++            ];
++            let lms = mul3(target_to_lms, rgb);
++            let lms_p = [lms[0].cbrt(), lms[1].cbrt(), lms[2].cbrt()];
++            let mut lab = mul3(&M2, lms_p);
++            lab[1] *= sat;
++            lab[2] *= sat;
++            let lms_p2 = mul3(&M2_INV, lab);
++            let lms2 = [
++                lms_p2[0] * lms_p2[0] * lms_p2[0],
++                lms_p2[1] * lms_p2[1] * lms_p2[1],
++                lms_p2[2] * lms_p2[2] * lms_p2[2],
++            ];
++            let out = mul3(lms_to_target, lms2);
++            [out[0].max(0.0), out[1].max(0.0), out[2].max(0.0)]
++        }
++
++        let row_bytes = width.saturating_mul(4);
++        if stride < row_bytes {
++            return;
++        }
++
++        let (srgb_eotf_flag, gamut_matrix, min_scale, saturation, target_to_lms, lms_to_target, pq_params) =
++            match *self {
++                Self::Linear {
++                    srgb_eotf,
++                    gamut_matrix,
++                    min_scale,
++                    saturation,
++                    target_to_lms,
++                    lms_to_target,
++                } => (
++                    srgb_eotf,
++                    gamut_matrix,
++                    min_scale,
++                    saturation,
++                    target_to_lms,
++                    lms_to_target,
++                    None,
++                ),
++                Self::Pq {
++                    srgb_eotf,
++                    gamut_matrix,
++                    min_scale,
++                    saturation,
++                    target_to_lms,
++                    lms_to_target,
++                    white_balance,
++                    scene_white_nits,
++                    max_nits,
++                } => (
++                    srgb_eotf,
++                    gamut_matrix,
++                    min_scale,
++                    saturation,
++                    target_to_lms,
++                    lms_to_target,
++                    Some((white_balance, scene_white_nits, max_nits)),
++                ),
++            };
++
++        let adjust_sat = (saturation - 1.0).abs() > 1e-3;
++
++        for row in 0..height {
++            let start = row * stride;
++            let Some(line) = buf.get_mut(start..start + row_bytes) else {
++                break;
++            };
++            for px_bytes in line.chunks_exact_mut(4) {
++                let px = u32::from_ne_bytes([px_bytes[0], px_bytes[1], px_bytes[2], px_bytes[3]]);
++                let a = (px >> 24) & 0xff;
++                if a == 0 {
++                    continue;
++                }
++
++                let af = a as f32 / 255.0;
++                let inv_a = 1.0 / af;
++                let ur = (((px >> 16) & 0xff) as f32 / 255.0 * inv_a).clamp(0.0, 1.0);
++                let ug = (((px >> 8) & 0xff) as f32 / 255.0 * inv_a).clamp(0.0, 1.0);
++                let ub = ((px & 0xff) as f32 / 255.0 * inv_a).clamp(0.0, 1.0);
++
++                let decode = |v: f32| {
++                    let lin = if srgb_eotf_flag {
++                        srgb_eotf(v)
++                    } else if v > 0.0 {
++                        v.powf(2.2)
++                    } else {
++                        0.0
++                    };
++                    if min_scale > 0.0 {
++                        lin * (1.0 - min_scale) + min_scale
++                    } else {
++                        lin
++                    }
++                };
++
++                let lin_src = [decode(ur), decode(ug), decode(ub)];
++                let mut lin = mul3(&gamut_matrix, lin_src);
++                lin = [lin[0].max(0.0), lin[1].max(0.0), lin[2].max(0.0)];
++
++                if adjust_sat {
++                    lin = apply_oklab_saturation(lin, saturation, &target_to_lms, &lms_to_target);
++                }
++
++                let encoded = if let Some((wb, scene_white, max_nits)) = pq_params {
++                    [
++                        pq_oetf((lin[0] * wb[0] * scene_white).clamp(0.0, max_nits)),
++                        pq_oetf((lin[1] * wb[1] * scene_white).clamp(0.0, max_nits)),
++                        pq_oetf((lin[2] * wb[2] * scene_white).clamp(0.0, max_nits)),
++                    ]
++                } else {
++                    [
++                        lin[0].clamp(0.0, 1.0),
++                        lin[1].clamp(0.0, 1.0),
++                        lin[2].clamp(0.0, 1.0),
++                    ]
++                };
++
++                let or = ((encoded[0] * af * 255.0).round() as u32).min(a);
++                let og = ((encoded[1] * af * 255.0).round() as u32).min(a);
++                let ob = ((encoded[2] * af * 255.0).round() as u32).min(a);
++                let out_px = (a << 24) | (or << 16) | (og << 8) | ob;
++                px_bytes.copy_from_slice(&out_px.to_ne_bytes());
++            }
++        }
++    }
++}
++
+ #[derive(Debug)]
+ struct CursorState<G: AsFd + 'static> {
+     allocator: GbmAllocator<G>,
+     framebuffer_exporter: GbmFramebufferExporter<G>,
+     previous_output_transform: Option<Transform>,
+     previous_output_scale: Option<Scale<f64>>,
++    previous_cursor_color_transform: Option<CursorColorTransform>,
+     #[cfg(feature = "renderer_pixman")]
+     pixman_renderer: Option<PixmanRenderer>,
+ }
+@@ -1179,6 +1408,7 @@ where
+ 
+     cursor_size: Size<i32, Physical>,
+     cursor_state: Option<CursorState<G>>,
++    cursor_color_transform: Option<CursorColorTransform>,
+ 
+     element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
+     previous_element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
+@@ -1339,6 +1569,7 @@ where
+                             framebuffer_exporter,
+                             previous_output_scale: None,
+                             previous_output_transform: None,
++                            previous_cursor_color_transform: None,
+                             #[cfg(feature = "renderer_pixman")]
+                             pixman_renderer,
+                         }
+@@ -1363,6 +1594,7 @@ where
+                         framebuffer_exporter,
+                         cursor_size,
+                         cursor_state,
++                        cursor_color_transform: None,
+                         surface,
+                         damage_tracker,
+                         output_mode_source,
+@@ -1523,6 +1755,7 @@ where
+                 framebuffer_exporter,
+                 previous_output_scale: None,
+                 previous_output_transform: None,
++                previous_cursor_color_transform: None,
+                 #[cfg(feature = "renderer_pixman")]
+                 pixman_renderer,
+             }
+@@ -1547,6 +1780,7 @@ where
+             framebuffer_exporter,
+             cursor_size,
+             cursor_state,
++            cursor_color_transform: None,
+             surface,
+             damage_tracker,
+             output_mode_source,
+@@ -3176,6 +3410,13 @@ where
+         Ok(needs_modeset)
+     }
+ 
++    /// Sets the color transform applied in-place to the hardware cursor buffer before scanout.
++    ///
++    /// Changing the transform triggers a cursor buffer re-render on the next frame.
++    pub fn set_cursor_color_transform(&mut self, transform: Option<CursorColorTransform>) {
++        self.cursor_color_transform = transform;
++    }
++
+     /// Post-blending color capabilities of the CRTC
+     pub fn crtc_color_caps(&self) -> CrtcColorCaps {
+         self.surface.crtc_color_caps()
+@@ -3628,8 +3869,9 @@ where
+             .plane_state(plane_info.handle)
+             .and_then(|state| state.element_state.as_ref());
+ 
+-        // if the output transform or scale change we have to (re-)render the cursor plane,
+-        // also if the element changed or reports damage we have to render it
++        // if the output transform, scale, or cursor color transform change we have to (re-)render
++        // the cursor plane, also if the element changed or reports damage we have to render it
++        let cursor_color_transform = self.cursor_color_transform;
+         let render = cursor_state
+             .previous_output_transform
+             .map(|t| t != output_transform)
+@@ -3638,6 +3880,7 @@ where
+                 .previous_output_scale
+                 .map(|s| s != scale)
+                 .unwrap_or(true)
++            || cursor_state.previous_cursor_color_transform != cursor_color_transform
+             || previous_element_state
+                 .map(|element_state| {
+                     element_state.id != *element.id()
+@@ -3852,6 +4095,25 @@ where
+             }
+         };
+ 
++        if let Some(transform) = cursor_color_transform {
++            let map_res = cursor_buffer.map_mut(
++                0,
++                0,
++                cursor_buffer_size.w as u32,
++                cursor_buffer_size.h as u32,
++                |mbo| {
++                    let width = mbo.width() as usize;
++                    let height = mbo.height() as usize;
++                    let stride = mbo.stride() as usize;
++                    transform.apply_argb8888(mbo.buffer_mut(), width, height, stride);
++                },
++            );
++            if let Err(err) = map_res {
++                debug!("failed to map cursor buffer for HDR color transform: {err}");
++                return None;
++            }
++        }
++
+         let src = Rectangle::from_size(cursor_buffer_size).to_f64();
+         let dst = Rectangle::new(cursor_plane_location, cursor_plane_size);
+ 
+@@ -3928,6 +4190,7 @@ where
+         if res {
+             cursor_state.previous_output_scale = Some(scale);
+             cursor_state.previous_output_transform = Some(output_transform);
++            cursor_state.previous_cursor_color_transform = cursor_color_transform;
+             Some(plane_info.into())
+         } else {
+             info!("failed to test cursor {:?} state", plane_info.handle);
+-- 
+2.56.1
+

@@ -47,6 +47,7 @@ use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{self, UdevBackend, UdevEvent};
 use smithay::backend::SwapBuffersError;
 use smithay::desktop::utils::OutputPresentationFeedback;
+use smithay::input::pointer::CursorImageStatus;
 use smithay::output::{Mode, Output, OutputModeSource, PhysicalProperties};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{Dispatcher, LoopHandle, RegistrationToken};
@@ -64,7 +65,7 @@ use smithay::reexports::wayland_protocols;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Client;
 use smithay::utils::{DeviceFd, Transform};
-use smithay::wayland::compositor::Barrier;
+use smithay::wayland::compositor::{with_states, Barrier};
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal};
 use smithay::wayland::drm_lease::{
     DrmLease, DrmLeaseBuilder, DrmLeaseRequest, DrmLeaseState, LeaseRejected,
@@ -2284,11 +2285,14 @@ impl Tty {
                 flags.remove(primary_scanout_flag);
                 flags.remove(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
             }
-            if debug.disable_cursor_plane || output_color.hdr_active {
-                // Hardware cursor planes (AR24) lack degamma/colorspace conversion on NVIDIA
-                // and most KMS drivers, rendering SDR cursors at blinding peak panel luminance
-                // in HDR. Software-compositing the cursor in linear FP16 keeps it at comfortable
-                // SDR paper white while keeping HW cursor zero-latency in SDR mode.
+            let cursor_has_custom_color = matches!(
+                niri.cursor_manager.cursor_image(),
+                CursorImageStatus::Surface(s) if with_states(s, |states| {
+                    crate::protocols::color_representation::get_surface_color_state(states)
+                        .needs_color_pipeline()
+                })
+            );
+            if debug.disable_cursor_plane || cursor_has_custom_color {
                 flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
             }
             if debug.skip_cursor_only_updates_during_vrr {
@@ -2304,6 +2308,7 @@ impl Tty {
         // Hand them over to the DRM.
         let kms_color_pipeline = output_color.kms_color_pipeline;
         let drm_compositor = &mut surface.compositor;
+        drm_compositor.set_cursor_color_transform(output_color.cursor_color_transform());
         let linear_scene = &mut surface.linear_scene;
         let mut did_gpu_composite = false;
         let did_gpu_composite_ref = &mut did_gpu_composite;
