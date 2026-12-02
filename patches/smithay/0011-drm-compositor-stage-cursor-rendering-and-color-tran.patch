@@ -1,0 +1,377 @@
+From 96b3e0082c919fe0c1b60b62d6634d6eee56ae5a Mon Sep 17 00:00:00 2001
+From: Mikhail <ochalitva@gmail.com>
+Date: Wed, 2 Dec 2026 14:06:37 +0300
+Subject: [PATCH] drm/compositor: stage cursor rendering and color transforms
+ in RAM
+
+Applying CursorColorTransform in place via cursor_buffer.map_mut read
+every pixel of the 256x256 GBM cursor BO back from write-combined VRAM
+over PCIe (~33.5 ms per cursor image change on NVIDIA), stalling the
+compositor main loop and libinput event processing whenever the cursor
+shape changed.
+
+Keep a reusable cached system-RAM staging buffer on CursorState so both
+copy_element_to_cursor_bo and the pixman fallback render and run
+CursorColorTransform in RAM, then perform a write-only upload to the
+cursor BO.
+---
+ src/backend/drm/compositor/mod.rs | 252 +++++++++++++++++++++---------
+ 1 file changed, 177 insertions(+), 75 deletions(-)
+
+diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
+index 982c60e6..78d91435 100644
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -1160,6 +1160,35 @@ impl CursorColorTransform {
+     }
+ }
+ 
++#[derive(Default)]
++struct CursorStagingBuf(Vec<u32>);
++
++impl std::fmt::Debug for CursorStagingBuf {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("CursorStagingBuf")
++            .field("len", &self.0.len())
++            .field("cap", &self.0.capacity())
++            .finish()
++    }
++}
++
++impl CursorStagingBuf {
++    #[cfg(feature = "renderer_pixman")]
++    fn as_u32_mut(&mut self, len: usize) -> &mut [u32] {
++        self.0.resize(len, 0);
++        &mut self.0[..len]
++    }
++
++    fn copy_from_bytes(&mut self, src: &[u8]) -> &mut [u8] {
++        let words = src.len().div_ceil(4);
++        self.0.resize(words, 0);
++        // SAFETY: `self.0` contains initialized `u32` values and `src.len() <= words * 4`.
++        let bytes = unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast::<u8>(), src.len()) };
++        bytes.copy_from_slice(src);
++        bytes
++    }
++}
++
+ #[derive(Debug)]
+ struct CursorState<G: AsFd + 'static> {
+     allocator: GbmAllocator<G>,
+@@ -1167,6 +1196,7 @@ struct CursorState<G: AsFd + 'static> {
+     previous_output_transform: Option<Transform>,
+     previous_output_scale: Option<Scale<f64>>,
+     previous_cursor_color_transform: Option<CursorColorTransform>,
++    staging_buf: CursorStagingBuf,
+     #[cfg(feature = "renderer_pixman")]
+     pixman_renderer: Option<PixmanRenderer>,
+ }
+@@ -1570,6 +1600,7 @@ where
+                             previous_output_scale: None,
+                             previous_output_transform: None,
+                             previous_cursor_color_transform: None,
++                            staging_buf: CursorStagingBuf::default(),
+                             #[cfg(feature = "renderer_pixman")]
+                             pixman_renderer,
+                         }
+@@ -1756,6 +1787,7 @@ where
+                 previous_output_scale: None,
+                 previous_output_transform: None,
+                 previous_cursor_color_transform: None,
++                staging_buf: CursorStagingBuf::default(),
+                 #[cfg(feature = "renderer_pixman")]
+                 pixman_renderer,
+             }
+@@ -3989,6 +4021,8 @@ where
+             element_size,
+             cursor_plane_size,
+             output_transform,
++            cursor_color_transform,
++            &mut cursor_state.staging_buf,
+             &mut cursor_buffer,
+         ) {
+             tracing::trace!("failed to copy element to cursor bo, skipping element on cursor plane");
+@@ -4002,6 +4036,8 @@ where
+             element_size,
+             cursor_plane_size,
+             output_transform,
++            cursor_color_transform,
++            &mut cursor_state.staging_buf,
+             &mut cursor_buffer,
+         ) {
+             profiling::scope!("render cursor plane");
+@@ -4049,70 +4085,70 @@ where
+                 UnderlyingStorage::SolidColor(_) => None,
+             }?;
+ 
+-            let ret = cursor_buffer
+-                .map_mut::<_, Result<_, PixmanError>>(
+-                    0,
+-                    0,
+-                    cursor_buffer_size.w as u32,
+-                    cursor_buffer_size.h as u32,
+-                    |mbo| {
+-                        let plane_pixman_format = pixman::FormatCode::try_from(DrmFourcc::Argb8888).unwrap();
+-                        let mut cursor_dst = unsafe {
+-                            pixman::Image::from_raw_mut(
+-                                plane_pixman_format,
+-                                mbo.width() as usize,
+-                                mbo.height() as usize,
+-                                mbo.buffer_mut().as_mut_ptr() as *mut u32,
+-                                mbo.stride() as usize,
+-                                false,
+-                            )
+-                        }
+-                        .map_err(|_| PixmanError::ImportFailed)?;
+-                        let mut framebuffer = pixman_renderer.bind(&mut cursor_dst)?;
+-                        let mut frame =
+-                            pixman_renderer.render(&mut framebuffer, cursor_plane_size, output_transform)?;
+-                        frame.clear(Color32F::TRANSPARENT, &[Rectangle::from_size(cursor_plane_size)])?;
+-                        let src = element.src();
+-                        let dst = Rectangle::from_size(element_geometry.size);
+-                        frame.render_texture_from_to(
+-                            &cursor_texture,
+-                            src,
+-                            dst,
+-                            &[dst],
+-                            &[],
+-                            element.transform(),
+-                            element.alpha(),
+-                        )?;
+-                        let _ = frame.finish()?.wait(); // what can we do?
+-                        Ok(())
+-                    },
+-                )
+-                .expect("Lost track of cursor device");
++            // Render and color-transform in cached system RAM, then upload write-only to the
++            // cursor BO. Reading back from write-combined VRAM mappings stalls for ~30+ ms on
++            // discrete GPUs.
++            let width = cursor_buffer_size.w as usize;
++            let height = cursor_buffer_size.h as usize;
++            let stride = width * 4;
++            let staging_u32 = cursor_state.staging_buf.as_u32_mut(width * height);
++
++            let ret: Result<(), PixmanError> = (|| {
++                let plane_pixman_format = pixman::FormatCode::try_from(DrmFourcc::Argb8888).unwrap();
++                let mut cursor_dst = unsafe {
++                    pixman::Image::from_raw_mut(
++                        plane_pixman_format,
++                        width,
++                        height,
++                        staging_u32.as_mut_ptr(),
++                        stride,
++                        false,
++                    )
++                }
++                .map_err(|_| PixmanError::ImportFailed)?;
++                let mut framebuffer = pixman_renderer.bind(&mut cursor_dst)?;
++                let mut frame =
++                    pixman_renderer.render(&mut framebuffer, cursor_plane_size, output_transform)?;
++                frame.clear(Color32F::TRANSPARENT, &[Rectangle::from_size(cursor_plane_size)])?;
++                let src = element.src();
++                let dst = Rectangle::from_size(element_geometry.size);
++                frame.render_texture_from_to(
++                    &cursor_texture,
++                    src,
++                    dst,
++                    &[dst],
++                    &[],
++                    element.transform(),
++                    element.alpha(),
++                )?;
++                let _ = frame.finish()?.wait(); // what can we do?
++                Ok(())
++            })();
+ 
+             if let Err(err) = ret {
+                 debug!("{err}");
+                 return None;
+             }
+-        };
+ 
+-        if let Some(transform) = cursor_color_transform {
+-            let map_res = cursor_buffer.map_mut(
+-                0,
+-                0,
+-                cursor_buffer_size.w as u32,
+-                cursor_buffer_size.h as u32,
+-                |mbo| {
+-                    let width = mbo.width() as usize;
+-                    let height = mbo.height() as usize;
+-                    let stride = mbo.stride() as usize;
+-                    transform.apply_argb8888(mbo.buffer_mut(), width, height, stride);
+-                },
+-            );
+-            if let Err(err) = map_res {
+-                debug!("failed to map cursor buffer for HDR color transform: {err}");
++            // SAFETY: `staging_u32` has `width * height` initialized `u32`s (`stride * height` bytes).
++            let staging_bytes = unsafe {
++                std::slice::from_raw_parts_mut(staging_u32.as_mut_ptr().cast::<u8>(), stride * height)
++            };
++            if let Some(transform) = cursor_color_transform {
++                transform.apply_argb8888(staging_bytes, width, height, stride);
++            }
++
++            if !write_rows_to_cursor_bo(
++                &mut cursor_buffer,
++                cursor_plane_size,
++                staging_bytes,
++                stride,
++                height,
++            ) {
++                debug!("failed to upload cursor buffer");
+                 return None;
+             }
+-        }
++        };
+ 
+         let src = Rectangle::from_size(cursor_buffer_size).to_f64();
+         let dst = Rectangle::new(cursor_plane_location, cursor_plane_size);
+@@ -5066,13 +5102,53 @@ fn apply_output_transform(transform: Transform, output_transform: Transform) ->
+     }
+ }
+ 
++fn write_rows_to_cursor_bo(
++    bo: &mut GbmBuffer,
++    cursor_size: Size<i32, Physical>,
++    src: &[u8],
++    src_stride: usize,
++    src_height: usize,
++) -> bool {
++    if src_stride == 0 {
++        return false;
++    }
++    let copy_height = src_height
++        .min(cursor_size.h.max(0) as usize)
++        .min(src.len() / src_stride);
++    if copy_height == 0 {
++        return true;
++    }
++
++    let bo_stride = bo.stride() as usize;
++    if src_stride == bo_stride {
++        bo.write(&src[..src_stride * copy_height]).is_ok()
++    } else {
++        bo.map_mut(0, 0, cursor_size.w as u32, cursor_size.h as u32, |mbo| {
++            let dst_stride = mbo.stride() as usize;
++            let dst = mbo.buffer_mut();
++            let row_bytes = src_stride.min(dst_stride);
++            for row in 0..copy_height {
++                let src_row_start = row * src_stride;
++                let src_row_end = src_row_start + row_bytes;
++                let dst_row_start = row * dst_stride;
++                let dst_row_end = dst_row_start + row_bytes;
++                dst[dst_row_start..dst_row_end].copy_from_slice(&src[src_row_start..src_row_end]);
++            }
++        })
++        .is_ok()
++    }
++}
++
+ #[profiling::function]
++#[allow(clippy::too_many_arguments)]
+ fn copy_element_to_cursor_bo<R, E>(
+     renderer: &mut R,
+     element: &E,
+     element_size: Size<i32, Physical>,
+     cursor_size: Size<i32, Physical>,
+     output_transform: Transform,
++    cursor_color_transform: Option<CursorColorTransform>,
++    staging: &mut CursorStagingBuf,
+     bo: &mut GbmBuffer,
+ ) -> bool
+ where
+@@ -5097,26 +5173,24 @@ where
+     }
+ 
+     let bo_format = bo.format().code;
+-    let bo_stride = bo.stride();
+ 
+-    let mut copy_to_bo = |src, src_stride, src_height| {
+-        if src_stride == bo_stride as i32 {
+-            bo.write(src).is_ok()
+-        } else {
+-            let res = bo.map_mut(0, 0, cursor_size.w as u32, cursor_size.h as u32, |mbo| {
+-                let dst = mbo.buffer_mut();
+-                for row in 0..src_height {
+-                    let src_row_start = (row * src_stride) as usize;
+-                    let src_row_end = src_row_start + src_stride as usize;
+-                    let src_row = &src[src_row_start..src_row_end];
+-                    let dst_row_start = (row * bo_stride as i32) as usize;
+-                    let dst_row_end = dst_row_start + src_stride as usize;
+-                    let dst_row = &mut dst[dst_row_start..dst_row_end];
+-                    dst_row.copy_from_slice(src_row);
+-                }
+-            });
+-            res.is_ok()
++    let mut copy_to_bo = |src: &[u8], src_width: i32, src_stride: i32, src_height: i32| {
++        if src_width < 0 || src_stride <= 0 || src_height < 0 {
++            return false;
+         }
++        let width = src_width as usize;
++        let stride = src_stride as usize;
++        let height = src_height as usize;
++        let pixels = if let Some(transform) = cursor_color_transform {
++            // Transform in cached system RAM before writing to the cursor BO; reading back
++            // from write-combined VRAM stalls the CPU for ~30+ ms on discrete GPUs.
++            let buf = staging.copy_from_bytes(src);
++            transform.apply_argb8888(buf, width, height, stride);
++            &*buf
++        } else {
++            src
++        };
++        write_rows_to_cursor_bo(bo, cursor_size, pixels, stride, height)
+     };
+ 
+     match underlying_storage {
+@@ -5138,6 +5212,7 @@ where
+ 
+                 copy_to_bo(
+                     unsafe { std::slice::from_raw_parts(ptr.offset(data.offset as isize), expected_len) },
++                    data.width,
+                     data.stride,
+                     data.height,
+                 )
+@@ -5149,7 +5224,7 @@ where
+                 return false;
+             };
+ 
+-            copy_to_bo(memory, memory.stride(), memory.size().h)
++            copy_to_bo(memory, memory.size().w, memory.stride(), memory.size().h)
+         }
+         UnderlyingStorage::SolidColor(_) => false,
+     }
+@@ -5317,3 +5392,30 @@ fn drm_compositor_is_send() {
+     is_send::<DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>>(
+     );
+ }
++
++#[test]
++fn cursor_staging_buf_transforms_in_ram() {
++    let mut staging = CursorStagingBuf::default();
++    let src: Vec<u8> = [0x0000_0000u32, 0xFFFF_FFFF, 0xFF80_8080]
++        .iter()
++        .flat_map(|p| p.to_ne_bytes())
++        .collect();
++    let buf = staging.copy_from_bytes(&src);
++    let transform = CursorColorTransform::Linear {
++        srgb_eotf: false,
++        gamut_matrix: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
++        min_scale: 0.0,
++        saturation: 1.0,
++        target_to_lms: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
++        lms_to_target: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
++    };
++    transform.apply_argb8888(buf, 3, 1, 12);
++    let out: Vec<u32> = buf
++        .chunks_exact(4)
++        .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
++        .collect();
++    assert_eq!(out[0], 0x0000_0000);
++    assert_eq!(out[1], 0xFFFF_FFFF);
++    let grey = (out[2] >> 16) & 0xff;
++    assert!((54..=58).contains(&grey), "expected ~56, got {grey}");
++}
+-- 
+2.56.1
+
