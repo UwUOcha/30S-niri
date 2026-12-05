@@ -196,6 +196,7 @@ pub struct FramebufferEffectElement {
     corner_radius: CornerRadius,
     subregion: Option<TransformedRegion>,
     scale: f32,
+    alpha: f32,
     blur_options: Option<BlurOptions>,
     postprocess: PostprocessParams,
     halo: Option<Rc<RefCell<BackdropHaloSlot>>>,
@@ -281,6 +282,7 @@ impl FramebufferEffect {
             corner_radius,
             subregion: params.subregion,
             scale: params.scale as f32,
+            alpha: 1.,
             blur_options,
             postprocess,
             halo: None,
@@ -289,6 +291,20 @@ impl FramebufferEffect {
 }
 
 impl FramebufferEffectElement {
+    pub fn with_alpha(mut self, alpha: f32) -> Self {
+        self.alpha = alpha;
+        self
+    }
+
+    pub fn with_offset(mut self, offset: Point<f64, Logical>) -> Self {
+        self.geometry.loc += offset;
+        self.clip_geo.loc += offset;
+        if let Some(subregion) = &mut self.subregion {
+            subregion.offset += offset;
+        }
+        self
+    }
+
     fn compute_uniforms(
         &self,
         crop: Rectangle<f64, Logical>,
@@ -364,6 +380,10 @@ impl Element for FramebufferEffectElement {
 
     fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
         self.geometry.to_physical_precise_round(scale)
+    }
+
+    fn alpha(&self) -> f32 {
+        self.alpha
     }
 
     fn is_framebuffer_effect(&self) -> bool {
@@ -899,7 +919,7 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             &[],
             // The intermediate texture has the same transform as the frame.
             frame.transformation().invert(),
-            1.,
+            self.alpha,
             program.as_ref(),
             uniforms,
         )
@@ -1893,5 +1913,122 @@ mod tests {
             fb_effect.render_for_target(RenderTarget::Output, Some(2), params(), blur, postprocess);
         assert!(tiled.halo.is_some());
         assert!(BackdropHaloElement::for_element(&tiled, RenderTarget::Output, scale).is_some());
+    }
+
+    #[test]
+    fn with_alpha_and_offset_blends_and_moves_blur() {
+        let Some(mut renderer) = create_headless_renderer() else {
+            eprintln!("skipping GPU test: no headless EGL");
+            return;
+        };
+
+        let out_size = Size::<i32, Physical>::from((128, 128));
+        let scale = Scale::from(1.0);
+        let fb_effect = FramebufferEffect::new();
+        let blur = Some(BlurOptions {
+            passes: 2,
+            offset: 4.0,
+        });
+        let postprocess = PostprocessParams::default();
+
+        // Sharp split backdrop: left half red, right half blue.
+        let mut bg = vec![0u8; (out_size.w * out_size.h * 4) as usize];
+        for y in 0..out_size.h {
+            for x in 0..out_size.w {
+                let i = ((y * out_size.w + x) * 4) as usize;
+                if x < 64 {
+                    bg[i] = 255;
+                } else {
+                    bg[i + 2] = 255;
+                }
+                bg[i + 3] = 255;
+            }
+        }
+        let bg_tex = renderer
+            .import_memory(
+                &bg,
+                Fourcc::Abgr8888,
+                (out_size.w, out_size.h).into(),
+                false,
+            )
+            .unwrap();
+        let bg_buf = TextureBuffer::from_texture(&renderer, bg_tex, 1, Transform::Normal, None);
+
+        let make_elem = |alpha: f32| {
+            let params = RenderParams {
+                geometry: Rectangle::new((0., 0.).into(), (64., 64.).into()),
+                subregion: None,
+                clip: Some((
+                    Rectangle::new((0., 0.).into(), (64., 64.).into()),
+                    CornerRadius::default(),
+                )),
+                scale: 1.0,
+            };
+            without_backdrop_halo(|| {
+                fb_effect
+                    .render_for_target(RenderTarget::Output, None, params, blur, postprocess)
+                    .with_offset(Point::from((32., 32.)))
+                    .with_alpha(alpha)
+            })
+        };
+
+        let render_at = |renderer: &mut GlesRenderer, alpha: f32| -> [u8; 4] {
+            let mut target: GlesTexture = renderer
+                .create_buffer(Fourcc::Abgr8888, (out_size.w, out_size.h).into())
+                .unwrap();
+            let mut damage_tracker = OutputDamageTracker::new(out_size, scale, Transform::Normal);
+            let bg_elem = TextureRenderElement::from_texture_buffer(
+                Point::from((0., 0.)),
+                &bg_buf,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            );
+            let blur_elem = make_elem(alpha);
+            assert_eq!(blur_elem.alpha(), alpha);
+            assert_eq!(
+                blur_elem.geometry(scale),
+                Rectangle::new((32, 32).into(), (64, 64).into())
+            );
+
+            smithay::render_elements! {
+                TestElem<=GlesRenderer>;
+                Blur=FramebufferEffectElement,
+                Bg=TextureRenderElement<GlesTexture>,
+            }
+            let elements = [TestElem::Blur(blur_elem), TestElem::Bg(bg_elem)];
+            {
+                let mut fb = renderer.bind(&mut target).unwrap();
+                damage_tracker
+                    .render_output(renderer, &mut fb, 0, &elements, Color32F::TRANSPARENT)
+                    .unwrap();
+            }
+            let mapping = renderer
+                .copy_texture(
+                    &target,
+                    Rectangle::from_size((out_size.w, out_size.h).into()),
+                    Fourcc::Abgr8888,
+                )
+                .unwrap();
+            let pixels = renderer.map_texture(&mapping).unwrap();
+            // Sample just right of the red/blue seam inside the offset blur rect (x=66, y=64).
+            let idx = ((64 * out_size.w + 66) * 4) as usize;
+            [
+                pixels[idx],
+                pixels[idx + 1],
+                pixels[idx + 2],
+                pixels[idx + 3],
+            ]
+        };
+
+        let full = render_at(&mut renderer, 1.0);
+        let half = render_at(&mut renderer, 0.5);
+        // At x=66 (blue side), blurred red bleeds in; at alpha=0.5 it should be roughly half.
+        assert!(full[0] > 40, "expected red bleed at full alpha: {full:?}");
+        assert!(
+            half[0] > 15 && half[0] < full[0].saturating_sub(10),
+            "expected half-alpha blur to blend between sharp and blurred: full={full:?}, half={half:?}"
+        );
     }
 }

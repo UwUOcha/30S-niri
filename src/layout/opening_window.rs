@@ -13,6 +13,7 @@ use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
 
 use crate::animation::Animation;
 use crate::niri_render_elements;
+use crate::render_helpers::framebuffer_effect::FramebufferEffectElement;
 use crate::render_helpers::offscreen::{OffscreenBuffer, OffscreenData, OffscreenRenderElement};
 use crate::render_helpers::shader_element::ShaderRenderElement;
 use crate::render_helpers::shaders::{mat3_uniform, ProgramType, Shaders};
@@ -28,6 +29,7 @@ niri_render_elements! {
     OpeningWindowRenderElement => {
         Offscreen = RelocateRenderElement<RescaleRenderElement<OffscreenRenderElement>>,
         Shader = ShaderRenderElement,
+        FramebufferEffect = RelocateRenderElement<RescaleRenderElement<FramebufferEffectElement>>,
     }
 }
 
@@ -138,5 +140,45 @@ impl OpenAnimation {
         );
 
         Ok((elem.into(), data))
+    }
+
+    pub fn render_framebuffer_effect(
+        &self,
+        renderer: &mut GlesRenderer,
+        elem: FramebufferEffectElement,
+        geo_size: Size<f64, Logical>,
+        location: Point<f64, Logical>,
+        scale: Scale<f64>,
+        alpha: f32,
+    ) -> Option<OpeningWindowRenderElement> {
+        let progress = self.anim.value();
+        let clamped_progress = self.anim.clamped_value().clamp(0., 1.);
+        let eff_alpha = clamped_progress as f32 * alpha;
+        if eff_alpha <= 0. {
+            return None;
+        }
+
+        let (open_scale, center) = if Shaders::get(renderer).program(ProgramType::Open).is_some() {
+            (1., Point::new(0, 0))
+        } else {
+            let open_scale = (progress / 2. + 0.5).max(0.);
+            if open_scale <= 0. {
+                return None;
+            }
+            let center = geo_size
+                .to_point()
+                .downscale(2.)
+                .to_physical_precise_round(scale);
+            (open_scale, center)
+        };
+
+        let elem = elem.with_alpha(eff_alpha);
+        let elem = RescaleRenderElement::from_element(elem, center, open_scale);
+        let elem = RelocateRenderElement::from_element(
+            elem,
+            location.to_physical_precise_round(scale),
+            Relocate::Relative,
+        );
+        Some(elem.into())
     }
 }

@@ -1392,17 +1392,24 @@ impl<W: LayoutElement> Tile<W> {
         if let Some(open) = &self.open_animation {
             let mut ctx = ctx.as_gles();
             let mut elements = Vec::new();
+            let mut fb_effects = Vec::new();
             self.render_inner(
                 ctx.r(),
                 Point::new(0., 0.),
                 xray_pos,
                 focus_ring,
-                &mut |elem| elements.push(elem),
+                &mut |elem| match elem {
+                    TileRenderElement::BackgroundEffect(
+                        BackgroundEffectElement::FramebufferEffect(fb),
+                    ) => fb_effects.push(fb),
+                    elem => elements.push(elem),
+                },
             );
+            let geo_size = self.animated_tile_size();
             match open.render(
                 ctx.renderer,
                 &elements,
-                self.animated_tile_size(),
+                geo_size,
                 location,
                 scale,
                 tile_alpha,
@@ -1410,6 +1417,18 @@ impl<W: LayoutElement> Tile<W> {
                 Ok((elem, data)) => {
                     self.window().set_offscreen_data(Some(data));
                     push(elem.into());
+                    for fb in fb_effects {
+                        if let Some(fb) = open.render_framebuffer_effect(
+                            ctx.renderer,
+                            fb,
+                            geo_size,
+                            location,
+                            scale,
+                            tile_alpha,
+                        ) {
+                            push(fb.into());
+                        }
+                    }
                     pushed = true;
                 }
                 Err(err) => {
@@ -1419,12 +1438,18 @@ impl<W: LayoutElement> Tile<W> {
         } else if let Some(alpha) = &self.alpha_animation {
             let mut ctx = ctx.as_gles();
             let mut elements = Vec::new();
+            let mut fb_effects = Vec::new();
             self.render_inner(
                 ctx.r(),
                 Point::new(0., 0.),
                 xray_pos,
                 focus_ring,
-                &mut |elem| elements.push(elem),
+                &mut |elem| match elem {
+                    TileRenderElement::BackgroundEffect(
+                        BackgroundEffectElement::FramebufferEffect(fb),
+                    ) => fb_effects.push(fb),
+                    elem => elements.push(elem),
+                },
             );
             match alpha.offscreen.render(ctx.renderer, scale, &elements) {
                 Ok((elem, _sync, data)) => {
@@ -1433,6 +1458,16 @@ impl<W: LayoutElement> Tile<W> {
 
                     self.window().set_offscreen_data(Some(data));
                     push(elem.into());
+                    if tile_alpha > 0. {
+                        for fb in fb_effects {
+                            push(
+                                BackgroundEffectElement::from(
+                                    fb.with_offset(location).with_alpha(tile_alpha),
+                                )
+                                .into(),
+                            );
+                        }
+                    }
                     pushed = true;
                 }
                 Err(err) => {
