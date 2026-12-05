@@ -178,6 +178,19 @@ pub(super) struct AlphaAnimation {
     offscreen: OffscreenBuffer,
 }
 
+impl AlphaAnimation {
+    fn framebuffer_effect_alpha(&self) -> f32 {
+        // Keep full backdrop blur during semitransparent drags (e.g. 1.0 <-> 0.75) so the blurred
+        // backdrop isn't alpha-blended over the sharp background. Only fade the backdrop effect
+        // when the tile itself is fading to/from 0 (e.g. tabbed column transitions).
+        if self.anim.from() > 0. && self.anim.to() > 0. {
+            1.
+        } else {
+            self.anim.clamped_value() as f32
+        }
+    }
+}
+
 impl<W: LayoutElement> Tile<W> {
     pub fn new(
         window: W,
@@ -1385,6 +1398,10 @@ impl<W: LayoutElement> Tile<W> {
             .alpha_animation
             .as_ref()
             .map_or(1., |alpha| alpha.anim.clamped_value()) as f32;
+        let fb_alpha = self
+            .alpha_animation
+            .as_ref()
+            .map_or(1., AlphaAnimation::framebuffer_effect_alpha);
 
         let mut pushed = false;
         self.window().set_offscreen_data(None);
@@ -1424,7 +1441,7 @@ impl<W: LayoutElement> Tile<W> {
                             geo_size,
                             location,
                             scale,
-                            tile_alpha,
+                            fb_alpha,
                         ) {
                             push(fb.into());
                         }
@@ -1458,11 +1475,11 @@ impl<W: LayoutElement> Tile<W> {
 
                     self.window().set_offscreen_data(Some(data));
                     push(elem.into());
-                    if tile_alpha > 0. {
+                    if fb_alpha > 0. {
                         for fb in fb_effects {
                             push(
                                 BackgroundEffectElement::from(
-                                    fb.with_offset(location).with_alpha(tile_alpha),
+                                    fb.with_offset(location).with_alpha(fb_alpha),
                                 )
                                 .into(),
                             );
@@ -1644,5 +1661,54 @@ impl<W: LayoutElement> Tile<W> {
         let rounded = size.to_physical_precise_round(scale).to_logical(scale);
         assert_abs_diff_eq!(size.w, rounded.w, epsilon = 1e-5);
         assert_abs_diff_eq!(size.h, rounded.h, epsilon = 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::animation::Clock;
+
+    #[test]
+    fn drag_alpha_animation_keeps_full_framebuffer_effect_alpha() {
+        let mut clock = Clock::with_time(Duration::ZERO);
+        let config = niri_config::Animations::default().window_movement.0;
+
+        // Interactive move fade to 0.75 and hold.
+        let mut drag = AlphaAnimation {
+            anim: Animation::new(clock.clone(), 1., 0.75, 0., config),
+            hold_after_done: true,
+            offscreen: OffscreenBuffer::default(),
+        };
+        clock.set_complete_instantly(true);
+        assert_eq!(drag.anim.clamped_value(), 0.75);
+        assert_eq!(drag.framebuffer_effect_alpha(), 1.);
+
+        // Return from 0.75 to 1.0 after drop.
+        clock.set_complete_instantly(false);
+        drag.anim = Animation::new(clock.clone(), 0.75, 1., 0., config);
+        assert_eq!(drag.framebuffer_effect_alpha(), 1.);
+
+        // Tabbed column fade-out to 0 still fades the backdrop effect.
+        let fade_out = AlphaAnimation {
+            anim: Animation::new(clock.clone(), 1., 0., 0., config),
+            hold_after_done: false,
+            offscreen: OffscreenBuffer::default(),
+        };
+        clock.set_unadjusted(Duration::from_millis(50));
+        let alpha = fade_out.framebuffer_effect_alpha();
+        assert!(alpha > 0. && alpha < 1., "expected mid fade-out: {alpha}");
+
+        // Tabbed column fade-in from 0 still fades in the backdrop effect.
+        let fade_in = AlphaAnimation {
+            anim: Animation::new(clock.clone(), 0., 1., 0., config),
+            hold_after_done: false,
+            offscreen: OffscreenBuffer::default(),
+        };
+        clock.set_unadjusted(Duration::from_millis(100));
+        let alpha = fade_in.framebuffer_effect_alpha();
+        assert!(alpha > 0. && alpha < 1., "expected mid fade-in: {alpha}");
     }
 }
