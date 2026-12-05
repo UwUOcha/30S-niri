@@ -12,7 +12,7 @@ use smithay::backend::egl::EGLDevice;
 use smithay::backend::input::InputTime;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::backend::renderer::{DebugFlags, ImportDma, ImportEgl, Renderer};
+use smithay::backend::renderer::{Color32F, DebugFlags, ImportDma, ImportEgl, Renderer};
 use smithay::backend::winit::{self, WinitEvent, WinitGraphicsBackend};
 use smithay::input::keyboard::KeyboardSource;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
@@ -358,7 +358,7 @@ impl Winit {
             // let age = self.backend.buffer_age().unwrap();
             let age = 0;
             self.damage_tracker
-                .render_output(renderer, &mut framebuffer, age, &elements, [0.; 4])
+                .render_output(renderer, &mut framebuffer, age, &elements, Color32F::BLACK)
                 .unwrap()
         };
 
@@ -434,7 +434,7 @@ impl Winit {
                     &mut framebuffer,
                     0,
                     &[],
-                    [0.; 4],
+                    Color32F::BLACK,
                 )
                 .unwrap()
         };
