@@ -1,0 +1,302 @@
+From d7c84cba4593974e62de8791b8077102d27183ed Mon Sep 17 00:00:00 2001
+From: Mikhail <ochalitva@gmail.com>
+Date: Sun, 6 Dec 2026 12:03:23 +0300
+Subject: [PATCH] drm/colorop: reject NVIDIA non-FP color pipelines for FP16
+ buffers
+
+nvidia-drm exposes both integer ("NVIDIA Full", "NVIDIA Lite") and
+floating-point ("NVIDIA FP Full", "NVIDIA FP Lite") plane color pipelines
+in the same COLOR_PIPELINE enum, and atomic_check accepts the integer
+pipelines even for FP16 framebuffers (AB4H/XB4H). However, nvidia-modeset
+(EvoFlipC5Common) silently disables the hardware ILUT for FP16 surfaces,
+so DEGAMMA_TF (e.g. PQ 125 EOTF) never runs.
+
+Clients like mpv/libplacebo that present PQ BT.2020 in R16G16B16A16_SFLOAT
+were therefore scanned out through "NVIDIA Lite" without PQ decoding and
+re-encoded by the CRTC PQ stage, shifting reds to orange in fullscreen.
+
+Thread the framebuffer float flag into resolve_plane_color / choose_pipeline
+and include it in the PlaneColorCache key so FP16 buffers only use FP-capable
+NVIDIA pipelines. Linear FP16 (scRGB) continues to scan out through
+"NVIDIA FP Lite", while non-linear FP16 falls back to GPU compositing.
+---
+ src/backend/drm/colorop.rs        | 79 +++++++++++++++++++++++++------
+ src/backend/drm/compositor/mod.rs | 12 ++++-
+ src/backend/drm/surface/atomic.rs |  5 +-
+ src/backend/drm/surface/mod.rs    |  9 ++--
+ 4 files changed, 83 insertions(+), 22 deletions(-)
+
+diff --git a/src/backend/drm/colorop.rs b/src/backend/drm/colorop.rs
+index 2d7d4541..785b995f 100644
+--- a/src/backend/drm/colorop.rs
++++ b/src/backend/drm/colorop.rs
+@@ -437,13 +437,25 @@ fn plan_pipeline(pipeline: &ColorPipeline, t: &PlaneColorTransform) -> Option<Ve
+         .then_some(settings)
+ }
+ 
+-/// Picks the shortest pipeline expressing `t`.
++/// Whether `pipeline` executes all of its colorops on a framebuffer of the given sample kind.
++///
++/// On NVIDIA display engines, hardware ILUT (`DEGAMMA_TF` / `DEGAMMA_LUT`) and input format CTM
++/// are silently bypassed for FP16 surfaces (`AB4H`/`XB4H`), even though `nvidia-drm` accepts the
++/// integer pipelines (`"NVIDIA Full"` / `"NVIDIA Lite"`) in `atomic_check`. Only the FP pipelines
++/// (`"NVIDIA FP Full"` / `"NVIDIA FP Lite"`) match what the hardware actually runs on FP16.
++fn pipeline_supports_format(pipeline: &ColorPipeline, is_float: bool) -> bool {
++    !(is_float && pipeline.name.starts_with("NVIDIA ") && !pipeline.name.starts_with("NVIDIA FP"))
++}
++
++/// Picks the shortest pipeline expressing `t` for the framebuffer's sample kind.
+ fn choose_pipeline<'a>(
+     pipelines: &'a [ColorPipeline],
+     t: &PlaneColorTransform,
++    is_float: bool,
+ ) -> Option<(&'a ColorPipeline, Vec<OpSetting>)> {
+     pipelines
+         .iter()
++        .filter(|p| pipeline_supports_format(p, is_float))
+         .filter_map(|p| plan_pipeline(p, t).map(|s| (p, s)))
+         .min_by_key(|(p, _)| p.ops.len())
+ }
+@@ -511,7 +523,7 @@ fn lut1d_bytes(samples: &[f64]) -> Vec<u8> {
+ /// Per-surface cache of resolved plane colors and their blobs
+ #[derive(Debug, Default)]
+ pub(crate) struct PlaneColorCache {
+-    entries: HashMap<(plane::Handle, Vec<u64>), Option<Arc<PlaneColor>>>,
++    entries: HashMap<(plane::Handle, bool, Vec<u64>), Option<Arc<PlaneColor>>>,
+     blobs: HashMap<Vec<u8>, Weak<ColorBlob>>,
+ }
+ 
+@@ -533,8 +545,9 @@ impl PlaneColorCache {
+         plane: plane::Handle,
+         pipelines: &[ColorPipeline],
+         t: &PlaneColorTransform,
++        is_float: bool,
+     ) -> Option<Arc<PlaneColor>> {
+-        let key = (plane, t.key());
++        let key = (plane, is_float, t.key());
+         if let Some(entry) = self.entries.get(&key) {
+             return entry.clone();
+         }
+@@ -543,7 +556,7 @@ impl PlaneColorCache {
+             self.entries.clear();
+         }
+ 
+-        let resolved = self.build(fd, plane, pipelines, t);
++        let resolved = self.build(fd, plane, pipelines, t, is_float);
+         self.entries.insert(key, resolved.clone());
+         resolved
+     }
+@@ -554,11 +567,13 @@ impl PlaneColorCache {
+         plane: plane::Handle,
+         pipelines: &[ColorPipeline],
+         t: &PlaneColorTransform,
++        is_float: bool,
+     ) -> Option<Arc<PlaneColor>> {
+-        let Some((pipeline, settings)) = choose_pipeline(pipelines, t) else {
++        let Some((pipeline, settings)) = choose_pipeline(pipelines, t, is_float) else {
+             debug!(
+                 ?plane,
+                 ?t,
++                is_float,
+                 "no color pipeline can express the plane color transform"
+             );
+             return None;
+@@ -722,7 +737,7 @@ mod tests {
+             eotf: Some(PlaneEotf::Power(2.4)),
+             matrix: Some(IDENTITY_MATRIX),
+         };
+-        let (p, s) = choose_pipeline(&pipelines, &t).unwrap();
++        let (p, s) = choose_pipeline(&pipelines, &t, false).unwrap();
+         assert_eq!(p.name, "NVIDIA Lite");
+         assert_eq!(s[0], OpSetting::Bypass);
+         assert_eq!(s[1], OpSetting::Bypass);
+@@ -740,12 +755,43 @@ mod tests {
+             eotf: Some(PlaneEotf::Pq125),
+             matrix: Some(m),
+         };
+-        let (p, s) = choose_pipeline(&pipelines, &t).unwrap();
++        let (p, s) = choose_pipeline(&pipelines, &t, false).unwrap();
+         assert_eq!(p.name, "NVIDIA Lite");
+         assert_eq!(s[1], OpSetting::Curve(2));
+         assert_eq!(s[4], OpSetting::Ctm(m));
+     }
+ 
++    #[test]
++    fn fp16_rejects_nvidia_integer_pipelines_for_nonlinear_transforms() {
++        let pipelines = nvidia_primary();
++        let pq = PlaneColorTransform {
++            pre_matrix: None,
++            eotf: Some(PlaneEotf::Pq125),
++            matrix: Some(scale_matrix(IDENTITY_MATRIX, 80.0 / 60.0)),
++        };
++        // Integer PQ (e.g. AB30) uses NVIDIA Lite; FP16 PQ (e.g. mpv AB4H) must fall back to GPU
++        // compositing because nvidia-modeset silently disables ILUT on FP16 surfaces.
++        assert_eq!(choose_pipeline(&pipelines, &pq, false).unwrap().0.name, "NVIDIA Lite");
++        assert!(choose_pipeline(&pipelines, &pq, true).is_none());
++
++        let sdr = PlaneColorTransform {
++            pre_matrix: None,
++            eotf: Some(PlaneEotf::Power(2.2)),
++            matrix: Some(IDENTITY_MATRIX),
++        };
++        assert!(choose_pipeline(&pipelines, &sdr, true).is_none());
++
++        // Linear FP16 (scRGB) only needs BLEND_CTM and still scans out via NVIDIA FP Lite.
++        let scrgb = PlaneColorTransform {
++            pre_matrix: None,
++            eotf: None,
++            matrix: Some(scale_matrix(IDENTITY_MATRIX, 80.0 / 60.0)),
++        };
++        let (p, s) = choose_pipeline(&pipelines, &scrgb, true).unwrap();
++        assert_eq!(p.name, "NVIDIA FP Lite");
++        assert_eq!(s, vec![OpSetting::Ctm(scale_matrix(IDENTITY_MATRIX, 80.0 / 60.0))]);
++    }
++
+     #[test]
+     fn pq_lut_fallback_restores_scale() {
+         let mut pipelines = nvidia_primary();
+@@ -762,7 +808,7 @@ mod tests {
+             eotf: Some(PlaneEotf::Pq125),
+             matrix: None,
+         };
+-        let (_, s) = choose_pipeline(&pipelines, &t).unwrap();
++        let (_, s) = choose_pipeline(&pipelines, &t, false).unwrap();
+         let OpSetting::Lut1d(lut) = &s[2] else { panic!() };
+         assert!((lut[1023] - 1.0).abs() < 1e-9);
+         assert_eq!(s[4], OpSetting::Ctm(scale_matrix(IDENTITY_MATRIX, 125.0)));
+@@ -776,7 +822,7 @@ mod tests {
+             eotf: None,
+             matrix: Some(scale_matrix(IDENTITY_MATRIX, 0.5)),
+         };
+-        let (p, _) = choose_pipeline(&pipelines, &t).unwrap();
++        let (p, _) = choose_pipeline(&pipelines, &t, true).unwrap();
+         assert_eq!(p.name, "NVIDIA FP Lite");
+     }
+ 
+@@ -794,7 +840,7 @@ mod tests {
+             matrix: None,
+         };
+         // FP Lite's only matrix runs after blending setup, never for YCbCr.
+-        let (p, s) = choose_pipeline(&pipelines, &t).unwrap();
++        let (p, s) = choose_pipeline(&pipelines, &t, false).unwrap();
+         assert_eq!(p.name, "NVIDIA Lite");
+         assert_eq!(s[0], OpSetting::Ctm(yuv));
+     }
+@@ -819,14 +865,14 @@ mod tests {
+             eotf: Some(PlaneEotf::Pq125),
+             matrix: Some(scale_matrix(IDENTITY_MATRIX, 0.25)),
+         };
+-        let (_, s) = choose_pipeline(&pipelines, &t).unwrap();
++        let (_, s) = choose_pipeline(&pipelines, &t, false).unwrap();
+         assert_eq!(s[1], OpSetting::Multiplier(0.25));
+ 
+         // A gamut matrix cannot become a multiplier.
+         let mut m = IDENTITY_MATRIX;
+         m[1] = 0.1;
+         let t = PlaneColorTransform { matrix: Some(m), ..t };
+-        assert!(choose_pipeline(&pipelines, &t).is_none());
++        assert!(choose_pipeline(&pipelines, &t, false).is_none());
+     }
+ 
+     #[test]
+@@ -944,8 +990,13 @@ mod tests {
+                         .collect::<Vec<_>>()
+                 );
+             }
+-            for (name, t) in &transforms {
+-                match cache.resolve(&fd, plane, &pipelines, t) {
++            for (name, t, is_float) in [
++                (&transforms[0].0, &transforms[0].1, false),
++                (&transforms[1].0, &transforms[1].1, false),
++                (&transforms[2].0, &transforms[2].1, true),
++                (&transforms[3].0, &transforms[3].1, false),
++            ] {
++                match cache.resolve(&fd, plane, &pipelines, t, is_float) {
+                     Some(color) => {
+                         resolved_any = true;
+                         println!(
+diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
+index 218eb8bd..da5916a0 100644
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -4929,12 +4929,20 @@ where
+             None
+         };
+ 
+-        let yuv = is_yuv_format(element_config.properties.format.code)
+-            .then(|| element_config.buffer.buffer.yuv_conversion_hints());
++        let format = element_config.properties.format.code;
++        let yuv = is_yuv_format(format).then(|| element_config.buffer.buffer.yuv_conversion_hints());
++        let is_float = matches!(
++            format,
++            DrmFourcc::Abgr16161616f
++                | DrmFourcc::Xbgr16161616f
++                | DrmFourcc::Argb16161616f
++                | DrmFourcc::Xrgb16161616f
++        );
+         let color = match self.surface.resolve_plane_color(
+             plane.handle,
+             element_config.properties.color.as_ref(),
+             yuv,
++            is_float,
+         ) {
+             Ok(color) => color,
+             Err(err) => {
+diff --git a/src/backend/drm/surface/atomic.rs b/src/backend/drm/surface/atomic.rs
+index 3c7beb30..0a7c3c8e 100644
+--- a/src/backend/drm/surface/atomic.rs
++++ b/src/backend/drm/surface/atomic.rs
+@@ -942,12 +942,13 @@ impl AtomicDrmSurface {
+     }
+ 
+     /// Resolves the color programming `plane` needs to show a framebuffer with `transform`
+-    /// (`yuv` set for YCbCr framebuffers).
++    /// (`yuv` set for YCbCr framebuffers, `is_float` set for floating-point framebuffers).
+     pub fn resolve_plane_color(
+         &self,
+         plane: plane::Handle,
+         transform: Option<&PlaneColorTransform>,
+         yuv: Option<YuvConversionHints>,
++        is_float: bool,
+     ) -> Result<Option<Arc<PlaneColor>>, Error> {
+         let mapping = self.prop_mapping.read().unwrap();
+         let has_pipeline_prop = mapping.plane_prop_handle(plane, "COLOR_PIPELINE").is_ok();
+@@ -977,7 +978,7 @@ impl AtomicDrmSurface {
+         self.plane_colors
+             .lock()
+             .unwrap()
+-            .resolve(self.fd.device_fd(), plane, &pipelines, &transform)
++            .resolve(self.fd.device_fd(), plane, &pipelines, &transform, is_float)
+             .map(Some)
+             .ok_or(Error::UnsupportedPlaneConfiguration(plane))
+     }
+diff --git a/src/backend/drm/surface/mod.rs b/src/backend/drm/surface/mod.rs
+index f09d044f..2306c120 100644
+--- a/src/backend/drm/surface/mod.rs
++++ b/src/backend/drm/surface/mod.rs
+@@ -451,17 +451,18 @@ impl DrmSurface {
+ 
+     /// Resolves the color programming `plane` needs to show a framebuffer with `transform`.
+     ///
+-    /// `yuv` is set for YCbCr framebuffers. Returns `Ok(None)` when the plane shows the
+-    /// framebuffer without a pipeline, and an error when no pipeline of the plane can express the
+-    /// transform.
++    /// `yuv` is set for YCbCr framebuffers, `is_float` for floating-point framebuffers. Returns
++    /// `Ok(None)` when the plane shows the framebuffer without a pipeline, and an error when no
++    /// pipeline of the plane can express the transform.
+     pub fn resolve_plane_color(
+         &self,
+         plane: plane::Handle,
+         transform: Option<&PlaneColorTransform>,
+         yuv: Option<YuvConversionHints>,
++        is_float: bool,
+     ) -> Result<Option<Arc<PlaneColor>>, Error> {
+         match &*self.internal {
+-            DrmSurfaceInternal::Atomic(surf) => surf.resolve_plane_color(plane, transform, yuv),
++            DrmSurfaceInternal::Atomic(surf) => surf.resolve_plane_color(plane, transform, yuv, is_float),
+             DrmSurfaceInternal::Legacy(_) => {
+                 if transform.is_some_and(|t| !t.is_identity()) {
+                     Err(Error::UnsupportedPlaneConfiguration(plane))
+-- 
+2.56.1
+
