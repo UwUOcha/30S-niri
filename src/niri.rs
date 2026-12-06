@@ -1151,8 +1151,10 @@ impl State {
 
         // We do not show the pointer on programmatic or keyboard movement.
 
-        // FIXME: granular
-        self.niri.queue_redraw_all();
+        if !self.backend.try_move_cursor_async(&self.niri) {
+            // FIXME: granular
+            self.niri.queue_redraw_all();
+        }
     }
 
     /// Moves cursor within the specified rectangle, only adjusting coordinates if needed.

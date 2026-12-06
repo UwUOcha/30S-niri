@@ -251,6 +251,13 @@ impl Backend {
         }
     }
 
+    pub fn try_move_cursor_async(&mut self, niri: &Niri) -> bool {
+        match self {
+            Backend::Tty(tty) => tty.try_move_cursor_async(niri),
+            Backend::Winit(_) | Backend::Headless(_) => false,
+        }
+    }
+
     pub fn tty_checked(&mut self) -> Option<&mut Tty> {
         if let Self::Tty(v) = self {
             Some(v)

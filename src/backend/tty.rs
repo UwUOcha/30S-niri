@@ -39,6 +39,7 @@ use smithay::backend::renderer::gles::Capability;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::{GpuManager, MultiFrame, MultiRenderer};
+use smithay::backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserData};
 use smithay::backend::renderer::{
     Bind as _, DebugFlags, ImportDma, ImportEgl, PresentationMode, RendererSuper,
 };
@@ -47,7 +48,7 @@ use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{self, UdevBackend, UdevEvent};
 use smithay::backend::SwapBuffersError;
 use smithay::desktop::utils::OutputPresentationFeedback;
-use smithay::input::pointer::CursorImageStatus;
+use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::output::{Mode, Output, OutputModeSource, PhysicalProperties};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{Dispatcher, LoopHandle, RegistrationToken};
@@ -62,9 +63,10 @@ use smithay::reexports::gbm::Modifier;
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols;
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::Client;
-use smithay::utils::{DeviceFd, Transform};
+use smithay::reexports::wayland_server::{Client, Resource as _};
+use smithay::utils::{DeviceFd, Logical, Physical, Point, Scale, Transform};
 use smithay::wayland::compositor::{with_states, Barrier};
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal};
 use smithay::wayland::drm_lease::{
@@ -81,6 +83,7 @@ use crate::color::{
     white_balance_from_gamma_ramp, EdidColorCaps, HdrStaticMetadataInfo, OutputColorCapabilities,
     Primaries, SdrEotf, BT2408_REFERENCE_WHITE_NITS, DEFAULT_HDR_MAX_LUMINANCE,
 };
+use crate::cursor::{RenderCursor, XCursor};
 use crate::frame_clock::{FrameClock, ScheduledFrame};
 use crate::niri::{Niri, RedrawState, State};
 use crate::render_helpers::color_pipeline::{
@@ -407,6 +410,74 @@ struct TtyOutputState {
     crtc: crtc::Handle,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CursorFingerprint {
+    Named {
+        icon: CursorIcon,
+        scale: i32,
+        frame_idx: usize,
+    },
+    Surface {
+        id: ObjectId,
+        commit: CommitCounter,
+        hotspot: Point<i32, Logical>,
+    },
+}
+
+fn compute_cursor_state(
+    niri: &Niri,
+    output: &Output,
+) -> Option<(CursorFingerprint, Point<i32, Physical>)> {
+    let output_scale = output.current_scale();
+    let output_geo = niri.global_space.output_geometry(output)?;
+    let pointer_pos = niri
+        .tablet_cursor_location
+        .unwrap_or_else(|| niri.seat.get_pointer().unwrap().current_location());
+    let local_pos = pointer_pos - output_geo.loc.to_f64();
+
+    let cursor_scale = output_scale.integer_scale();
+    let render_cursor = niri.cursor_manager.get_render_cursor(cursor_scale);
+    let frac_scale = Scale::from(output_scale.fractional_scale());
+
+    match render_cursor {
+        RenderCursor::Hidden => None,
+        RenderCursor::Surface { surface, hotspot } => {
+            let commit = with_states(&surface, |states| {
+                states
+                    .data_map
+                    .get::<RendererSurfaceStateUserData>()
+                    .map(|d| d.lock().unwrap().current_commit())
+            })?;
+            let loc = (local_pos - hotspot.to_f64()).to_physical_precise_round(frac_scale);
+            Some((
+                CursorFingerprint::Surface {
+                    id: surface.id(),
+                    commit,
+                    hotspot,
+                },
+                loc,
+            ))
+        }
+        RenderCursor::Named {
+            icon,
+            scale,
+            cursor,
+        } => {
+            let (frame_idx, frame) = cursor.frame(niri.start_time.elapsed().as_millis() as u32);
+            let hotspot = XCursor::hotspot(frame).to_logical(scale);
+            let loc = (local_pos - hotspot.to_f64()).to_physical_precise_round(frac_scale);
+            Some((
+                CursorFingerprint::Named {
+                    icon,
+                    scale,
+                    frame_idx,
+                },
+                loc,
+            ))
+        }
+    }
+}
+
 struct Surface {
     name: OutputName,
     compositor: GbmDrmCompositor,
@@ -446,6 +517,9 @@ struct Surface {
     /// Render duration recorded synchronously at submit time (direct scanout or `needs_sync`)
     /// for the in-flight frame, consumed in `on_vblank()`.
     submitted_sync_render_time: Option<Duration>,
+    /// Cursor content fingerprint last scanned out on the hardware cursor plane (`None` when the
+    /// cursor was hidden, software-composited, or not on this output).
+    last_cursor_fingerprint: Option<CursorFingerprint>,
     /// Tracy frame that goes from vblank to vblank.
     vblank_frame: Option<tracy_client::Frame>,
     /// Frame name for the VBlank frame.
@@ -1787,6 +1861,7 @@ impl Tty {
             previous_wayland_buffer_timer: None,
             gpu_timer: GpuRenderTimer::new(),
             submitted_sync_render_time: None,
+            last_cursor_fingerprint: None,
             vblank_frame: None,
             vblank_frame_name,
             time_since_presentation_plot_name,
@@ -2352,6 +2427,7 @@ impl Tty {
         };
 
         // Hand them over to the DRM.
+        let rendered_cursor_fingerprint = compute_cursor_state(niri, output).map(|(fp, _)| fp);
         let kms_color_pipeline = output_color.kms_color_pipeline;
         let drm_compositor = &mut surface.compositor;
         drm_compositor.set_cursor_color_transform(output_color.cursor_color_transform());
@@ -2412,6 +2488,12 @@ impl Tty {
             },
         ) {
             Ok(res) => {
+                surface.last_cursor_fingerprint = if res.cursor_element.is_some() {
+                    rendered_cursor_fingerprint
+                } else {
+                    None
+                };
+
                 let is_direct_scanout =
                     matches!(res.primary_element, PrimaryPlaneElement::Element(_));
                 let needs_sync = res.needs_sync()
@@ -2846,6 +2928,94 @@ impl Tty {
 
     pub fn is_active(&self) -> bool {
         self.session.is_active()
+    }
+
+    pub fn try_move_cursor_async(&mut self, niri: &Niri) -> bool {
+        let _span = tracy_client::span!("Tty::try_move_cursor_async");
+
+        if !self.is_active()
+            || niri.dnd_icon.is_some()
+            || niri.screenshot_ui.is_open()
+            || niri.window_mru_ui.is_open()
+            || !niri.pointer_visibility.is_visible()
+            || niri.config.borrow().debug.disable_cursor_plane
+        {
+            return false;
+        }
+
+        let Some(pointer) = niri.seat.get_pointer() else {
+            return false;
+        };
+        if pointer.is_grabbed() {
+            return false;
+        }
+
+        if niri.screencopy_state.queues().any(|q| !q.is_empty())
+            || !niri.image_copy_capture_state.sessions().is_empty()
+            || !niri.image_copy_capture_state.cursor_sessions().is_empty()
+        {
+            return false;
+        }
+        #[cfg(feature = "xdp-gnome-screencast")]
+        if !niri.casting.casts.is_empty() {
+            return false;
+        }
+
+        let pointer_pos = niri
+            .tablet_cursor_location
+            .unwrap_or_else(|| pointer.current_location());
+        let Some((output, pos_within_output)) = niri.output_under(pointer_pos) else {
+            return false;
+        };
+
+        // On multi-monitor setups, fall back to normal redraw near output edges so a cursor
+        // straddling two outputs updates on both seamlessly.
+        let output_count = niri.global_space.outputs().count();
+        if output_count > 1 {
+            const EDGE_MARGIN: f64 = 64.0;
+            if let Some(geo) = niri.global_space.output_geometry(output) {
+                if pos_within_output.x < EDGE_MARGIN
+                    || pos_within_output.y < EDGE_MARGIN
+                    || pos_within_output.x > f64::from(geo.size.w) - EDGE_MARGIN
+                    || pos_within_output.y > f64::from(geo.size.h) - EDGE_MARGIN
+                {
+                    return false;
+                }
+            }
+        }
+
+        let Some((fingerprint, element_location)) = compute_cursor_state(niri, output) else {
+            return false;
+        };
+
+        let Some(tty_state) = output.user_data().get::<TtyOutputState>() else {
+            return false;
+        };
+
+        // If another output still has a hardware cursor plane active, a normal redraw is needed to
+        // clear it on the previous output.
+        for (&node, device) in &self.devices {
+            for (&crtc, surface) in &device.surfaces {
+                if (node != tty_state.node || crtc != tty_state.crtc)
+                    && surface.last_cursor_fingerprint.is_some()
+                {
+                    return false;
+                }
+            }
+        }
+
+        let Some(device) = self.devices.get_mut(&tty_state.node) else {
+            return false;
+        };
+        let Some(surface) = device.surfaces.get_mut(&tty_state.crtc) else {
+            return false;
+        };
+
+        if surface.last_cursor_fingerprint.as_ref() != Some(&fingerprint) {
+            return false;
+        }
+
+        surface.compositor.try_move_cursor_async(element_location)
     }
 
     pub fn set_output_on_demand_vrr(&mut self, niri: &mut Niri, output: &Output, enable_vrr: bool) {
