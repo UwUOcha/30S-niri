@@ -110,6 +110,14 @@ impl SeatHandler for State {
         if self.niri.screenshot_ui.is_open() {
             image = CursorImageStatus::Named(CursorIcon::Crosshair);
         }
+        let unchanged = match (self.niri.cursor_manager.cursor_image(), &image) {
+            (CursorImageStatus::Hidden, CursorImageStatus::Hidden) => true,
+            (CursorImageStatus::Named(a), CursorImageStatus::Named(b)) => a == b,
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
         self.niri.cursor_manager.set_cursor_image(image);
         // FIXME: more granular
         self.niri.queue_redraw_all();

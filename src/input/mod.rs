@@ -3087,12 +3087,8 @@ impl State {
         #[cfg(feature = "dbus")]
         self.a11y_notify_pointer_motion();
 
-        // Update cursor position asynchronously on the hardware cursor plane when possible,
-        // avoiding a full frame redraw / vblank wait.
-        if !self.backend.try_move_cursor_async(&self.niri) {
-            // FIXME: redraw only outputs overlapping the cursor.
-            self.niri.queue_redraw_all();
-        }
+        // Coalesce cursor plane updates to once per event loop iteration.
+        self.niri.cursor_move_pending = true;
     }
 
     fn on_pointer_motion_absolute<I: InputBackend>(
@@ -3189,12 +3185,8 @@ impl State {
         #[cfg(feature = "dbus")]
         self.a11y_notify_pointer_motion();
 
-        // Update cursor position asynchronously on the hardware cursor plane when possible,
-        // avoiding a full frame redraw / vblank wait.
-        if !self.backend.try_move_cursor_async(&self.niri) {
-            // FIXME: redraw only outputs overlapping the cursor.
-            self.niri.queue_redraw_all();
-        }
+        // Coalesce cursor plane updates to once per event loop iteration.
+        self.niri.cursor_move_pending = true;
     }
 
     fn find_pointer_bind(

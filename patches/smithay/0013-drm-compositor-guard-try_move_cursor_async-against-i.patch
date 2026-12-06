@@ -1,0 +1,159 @@
+From 52311e885caede908f86eb6ce126cacf75613be5 Mon Sep 17 00:00:00 2001
+From: Mikhail <ochalitva@gmail.com>
+Date: Sun, 6 Dec 2026 11:35:29 +0300
+Subject: [PATCH] drm-compositor: guard try_move_cursor_async against in-flight
+ frames
+
+---
+ src/backend/drm/compositor/mod.rs | 82 ++++++++++++++++---------------
+ 1 file changed, 42 insertions(+), 40 deletions(-)
+
+diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
+index e01aa312..218eb8bd 100644
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -1449,6 +1449,17 @@ where
+     span: tracing::Span,
+ }
+ 
++/// Outcome of [`DrmCompositor::try_move_cursor_async`].
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum AsyncCursorMove {
++    /// The cursor plane was already at the requested position; no DRM ioctl was issued.
++    Unchanged,
++    /// The cursor plane was moved asynchronously via DRM `move_cursor`.
++    Moved,
++    /// An asynchronous cursor move is not possible right now; fall back to a normal redraw.
++    NeedsRedraw,
++}
++
+ impl<A, F, U, G> DrmCompositor<A, F, U, G>
+ where
+     A: Allocator,
+@@ -3453,51 +3464,58 @@ where
+     /// output-local untransformed physical coordinates, matching `Element::location(scale)`) using
+     /// the legacy DRM `move_cursor` ioctl (`DRM_IOCTL_MODE_CURSOR`).
+     ///
+-    /// Returns `true` if the hardware cursor plane is active, unchanged in content/transform/scale,
+-    /// and was moved asynchronously (or was already at the target position) with internal plane
+-    /// state updated to match. Returns `false` if a normal frame render/commit is required.
+-    pub fn try_move_cursor_async(&mut self, element_location: Point<i32, Physical>) -> bool {
+-        if !self.surface.is_active() || self.reset_pending || self.next_frame.is_some() {
+-            return false;
++    /// Only runs when no frame is pending, queued, or waiting for a modeset/color commit on this
++    /// CRTC: on drivers without `atomic_async_update` (such as `nvidia-drm`), `move_cursor` goes
++    /// through a synchronous `drm_atomic_commit` that blocks until any in-flight page flip
++    /// completes.
++    pub fn try_move_cursor_async(&mut self, element_location: Point<i32, Physical>) -> AsyncCursorMove {
++        if !self.surface.is_active()
++            || self.reset_pending
++            || self.next_frame.is_some()
++            || self.pending_frame.is_some()
++            || self.queued_frame.is_some()
++            || self.surface.commit_pending()
++        {
++            return AsyncCursorMove::NeedsRedraw;
+         }
+ 
+         let Some(cursor_state) = self.cursor_state.as_ref() else {
+-            return false;
++            return AsyncCursorMove::NeedsRedraw;
+         };
+ 
+         if cursor_state.previous_cursor_color_transform != self.cursor_color_transform {
+-            return false;
++            return AsyncCursorMove::NeedsRedraw;
+         }
+ 
+         let Ok((output_size, output_scale, output_transform)): Result<
+             (Size<i32, Physical>, Scale<f64>, Transform),
+             _,
+         > = (&self.output_mode_source).try_into() else {
+-            return false;
++            return AsyncCursorMove::NeedsRedraw;
+         };
+ 
+         if cursor_state.previous_output_transform != Some(output_transform)
+             || cursor_state.previous_output_scale != Some(output_scale)
+         {
+-            return false;
++            return AsyncCursorMove::NeedsRedraw;
+         }
+ 
+-        let Some(plane_info) = self.surface.planes().cursor.first() else {
+-            return false;
++        let Some(plane_handle) = self
++            .planes
++            .cursor
++            .iter()
++            .map(|info| info.handle)
++            .find(|&handle| self.current_frame.is_assigned(handle))
++        else {
++            return AsyncCursorMove::NeedsRedraw;
+         };
+-        let plane_handle = plane_info.handle;
+-
+-        let active_frame = self
+-            .pending_frame
+-            .as_ref()
+-            .map(|pending| &pending.frame)
+-            .unwrap_or(&self.current_frame);
+ 
+-        let Some(cursor_plane_config) = active_frame
++        let Some(cursor_plane_config) = self
++            .current_frame
+             .plane_state(plane_handle)
+             .and_then(|state| state.config.as_ref())
+         else {
+-            return false;
++            return AsyncCursorMove::NeedsRedraw;
+         };
+ 
+         let cursor_plane_size = cursor_plane_config.properties.dst.size;
+@@ -3506,7 +3524,7 @@ where
+             - output_transform.transform_point_in(Point::default(), &cursor_plane_size);
+ 
+         if cursor_plane_config.properties.dst.loc == cursor_plane_location {
+-            return true;
++            return AsyncCursorMove::Unchanged;
+         }
+ 
+         #[allow(deprecated)]
+@@ -3517,7 +3535,7 @@ where
+         );
+         if let Err(err) = move_res {
+             trace!(?err, "async cursor move failed, falling back to redraw");
+-            return false;
++            return AsyncCursorMove::NeedsRedraw;
+         }
+ 
+         if let Some(config) = self
+@@ -3527,24 +3545,8 @@ where
+         {
+             config.properties.dst.loc = cursor_plane_location;
+         }
+-        if let Some(config) = self
+-            .pending_frame
+-            .as_mut()
+-            .and_then(|pending| pending.frame.plane_state_mut(plane_handle))
+-            .and_then(|state| state.config.as_mut())
+-        {
+-            config.properties.dst.loc = cursor_plane_location;
+-        }
+-        if let Some(config) = self
+-            .queued_frame
+-            .as_mut()
+-            .and_then(|queued| queued.prepared_frame.frame.plane_state_mut(plane_handle))
+-            .and_then(|state| state.config.as_mut())
+-        {
+-            config.properties.dst.loc = cursor_plane_location;
+-        }
+ 
+-        true
++        AsyncCursorMove::Moved
+     }
+ 
+     /// Post-blending color capabilities of the CRTC
+-- 
+2.56.1
+

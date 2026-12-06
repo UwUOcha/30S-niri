@@ -465,6 +465,8 @@ pub struct Niri {
     /// Used for limiting the notify to once per iteration, so that it's not spammed with high
     /// resolution mice.
     pub notified_activity_this_iteration: bool,
+    /// Whether the pointer moved this event loop iteration and needs a cursor plane update or redraw.
+    pub cursor_move_pending: bool,
     pub pointer_inside_hot_corner: bool,
     pub pointer_constraint_position_hint: Option<Point<f64, Logical>>,
     pub tablet_cursor_location: Option<Point<f64, Logical>>,
@@ -907,6 +909,11 @@ impl State {
         // build up (the 1 second frame callback timer will call this line).
         self.niri.advance_animations();
 
+        if self.niri.cursor_move_pending {
+            self.niri.cursor_move_pending = false;
+            self.backend.handle_cursor_move(&mut self.niri);
+        }
+
         self.niri.redraw_queued_outputs(&mut self.backend);
 
         {
@@ -1150,11 +1157,7 @@ impl State {
         self.niri.maybe_activate_pointer_constraint();
 
         // We do not show the pointer on programmatic or keyboard movement.
-
-        if !self.backend.try_move_cursor_async(&self.niri) {
-            // FIXME: granular
-            self.niri.queue_redraw_all();
-        }
+        self.niri.cursor_move_pending = true;
     }
 
     /// Moves cursor within the specified rectangle, only adjusting coordinates if needed.
@@ -3168,6 +3171,7 @@ impl Niri {
             pointer_inactivity_timer: None,
             pointer_inactivity_timer_got_reset: false,
             notified_activity_this_iteration: false,
+            cursor_move_pending: false,
             pointer_inside_hot_corner: false,
             pointer_constraint_position_hint: None,
             tablet_cursor_location: None,

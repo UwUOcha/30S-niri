@@ -251,10 +251,10 @@ impl Backend {
         }
     }
 
-    pub fn try_move_cursor_async(&mut self, niri: &Niri) -> bool {
+    pub fn handle_cursor_move(&mut self, niri: &mut Niri) {
         match self {
-            Backend::Tty(tty) => tty.try_move_cursor_async(niri),
-            Backend::Winit(_) | Backend::Headless(_) => false,
+            Backend::Tty(tty) => tty.handle_cursor_move(niri),
+            Backend::Winit(_) | Backend::Headless(_) => niri.queue_redraw_all(),
         }
     }
 

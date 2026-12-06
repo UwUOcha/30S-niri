@@ -23,7 +23,7 @@ use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::drm::colorop::DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE;
 use smithay::backend::drm::compositor::{
-    DrmCompositor, FrameError, FrameFlags, PrimaryPlaneElement,
+    AsyncCursorMove, DrmCompositor, FrameError, FrameFlags, PrimaryPlaneElement,
 };
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{
@@ -410,6 +410,11 @@ struct TtyOutputState {
     crtc: crtc::Handle,
 }
 
+/// Minimum interval between asynchronous DRM `move_cursor` ioctls on a single CRTC.
+/// Prevents high-polling-rate mice (e.g. 4–8 kHz) from hammering DRM/NVKMS locks while still
+/// updating well above monitor refresh rates (up to 1000 Hz).
+const ASYNC_CURSOR_MOVE_MIN_INTERVAL: Duration = Duration::from_millis(1);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CursorFingerprint {
     Named {
@@ -520,6 +525,11 @@ struct Surface {
     /// Cursor content fingerprint last scanned out on the hardware cursor plane (`None` when the
     /// cursor was hidden, software-composited, or not on this output).
     last_cursor_fingerprint: Option<CursorFingerprint>,
+    /// Monotonic timestamp of the last asynchronous DRM `move_cursor` ioctl on this CRTC.
+    last_async_cursor_move: Option<Duration>,
+    /// Deferred timer scheduled when an async cursor move is throttled by
+    /// `ASYNC_CURSOR_MOVE_MIN_INTERVAL`, ensuring the final resting position is never dropped.
+    async_cursor_move_timer: Option<RegistrationToken>,
     /// Tracy frame that goes from vblank to vblank.
     vblank_frame: Option<tracy_client::Frame>,
     /// Frame name for the VBlank frame.
@@ -1356,6 +1366,10 @@ impl Tty {
                     warn!("error resetting DrmCompositor state: {err:?}");
                 }
                 surface.compositor.reset_buffers();
+                surface.last_cursor_fingerprint = None;
+                if let Some(token) = surface.async_cursor_move_timer.take() {
+                    niri.event_loop.remove(token);
+                }
             }
         }
 
@@ -1862,6 +1876,8 @@ impl Tty {
             gpu_timer: GpuRenderTimer::new(),
             submitted_sync_render_time: None,
             last_cursor_fingerprint: None,
+            last_async_cursor_move: None,
+            async_cursor_move_timer: None,
             vblank_frame: None,
             vblank_frame_name,
             time_since_presentation_plot_name,
@@ -1929,6 +1945,9 @@ impl Tty {
         debug!("disconnecting connector: {:?}", surface.name.connector);
 
         if let Some(token) = surface.previous_wayland_buffer_timer {
+            niri.event_loop.remove(token);
+        }
+        if let Some(token) = surface.async_cursor_move_timer {
             niri.event_loop.remove(token);
         }
         if let Some(blob) = surface.hdr_metadata_blob {
@@ -2278,6 +2297,9 @@ impl Tty {
         // We'll put it back after successfully submitting a frame.
         // Otherwise, we won't be expecting a VBlank.
         let vblank_frame = surface.vblank_frame.take();
+        if let Some(token) = surface.async_cursor_move_timer.take() {
+            niri.event_loop.remove(token);
+        }
 
         if !device.drm.is_active() {
             // This branch hits any time we try to render while the user had switched to a
@@ -2488,7 +2510,7 @@ impl Tty {
             },
         ) {
             Ok(res) => {
-                surface.last_cursor_fingerprint = if res.cursor_element.is_some() {
+                let next_cursor_fingerprint = if res.cursor_element.is_some() {
                     rendered_cursor_fingerprint
                 } else {
                     None
@@ -2541,6 +2563,7 @@ impl Tty {
 
                     match drm_compositor.queue_frame(data) {
                         Ok(()) => {
+                            surface.last_cursor_fingerprint = next_cursor_fingerprint;
                             let cpu_total = get_monotonic_time().saturating_sub(redraw_start);
                             let output_state = niri.output_state.get_mut(output).unwrap();
                             surface.submitted_sync_render_time = None;
@@ -2601,13 +2624,16 @@ impl Tty {
                             // prevent us from submitting the same red frame.
                             linear_scene.clear();
                             drm_compositor.reset_buffer_ages();
+                            surface.last_cursor_fingerprint = None;
                         }
                     }
                 } else {
+                    surface.last_cursor_fingerprint = next_cursor_fingerprint;
                     rv = RenderResult::NoDamage;
                 }
             }
             Err(err) => {
+                surface.last_cursor_fingerprint = None;
                 // Can fail if we switched to a different TTY.
                 warn!("error rendering frame: {err}");
                 if kms_color_pipeline && device.drm.is_active() {
@@ -2919,6 +2945,7 @@ impl Tty {
 
         for device in self.devices.values_mut() {
             for surface in device.surfaces.values_mut() {
+                surface.last_cursor_fingerprint = None;
                 if let Err(err) = surface.compositor.clear() {
                     warn!("error clearing drm surface: {err:?}");
                 }
@@ -2930,92 +2957,177 @@ impl Tty {
         self.session.is_active()
     }
 
-    pub fn try_move_cursor_async(&mut self, niri: &Niri) -> bool {
-        let _span = tracy_client::span!("Tty::try_move_cursor_async");
+    pub fn handle_cursor_move(&mut self, niri: &mut Niri) {
+        let _span = tracy_client::span!("Tty::handle_cursor_move");
 
         if !self.is_active()
+            || !niri.monitors_active
             || niri.dnd_icon.is_some()
             || niri.screenshot_ui.is_open()
             || niri.window_mru_ui.is_open()
             || !niri.pointer_visibility.is_visible()
             || niri.config.borrow().debug.disable_cursor_plane
         {
-            return false;
+            niri.queue_redraw_all();
+            return;
         }
 
         let Some(pointer) = niri.seat.get_pointer() else {
-            return false;
+            niri.queue_redraw_all();
+            return;
         };
         if pointer.is_grabbed() {
-            return false;
+            niri.queue_redraw_all();
+            return;
         }
 
         if niri.screencopy_state.queues().any(|q| !q.is_empty())
             || !niri.image_copy_capture_state.sessions().is_empty()
             || !niri.image_copy_capture_state.cursor_sessions().is_empty()
         {
-            return false;
+            niri.queue_redraw_all();
+            return;
         }
         #[cfg(feature = "xdp-gnome-screencast")]
         if !niri.casting.casts.is_empty() {
-            return false;
+            niri.queue_redraw_all();
+            return;
         }
 
         let pointer_pos = niri
             .tablet_cursor_location
             .unwrap_or_else(|| pointer.current_location());
         let Some((output, pos_within_output)) = niri.output_under(pointer_pos) else {
-            return false;
+            niri.queue_redraw_all();
+            return;
         };
+        let output = output.clone();
 
         // On multi-monitor setups, fall back to normal redraw near output edges so a cursor
         // straddling two outputs updates on both seamlessly.
         let output_count = niri.global_space.outputs().count();
         if output_count > 1 {
             const EDGE_MARGIN: f64 = 64.0;
-            if let Some(geo) = niri.global_space.output_geometry(output) {
+            if let Some(geo) = niri.global_space.output_geometry(&output) {
                 if pos_within_output.x < EDGE_MARGIN
                     || pos_within_output.y < EDGE_MARGIN
                     || pos_within_output.x > f64::from(geo.size.w) - EDGE_MARGIN
                     || pos_within_output.y > f64::from(geo.size.h) - EDGE_MARGIN
                 {
-                    return false;
+                    niri.queue_redraw_all();
+                    return;
                 }
             }
         }
 
-        let Some((fingerprint, element_location)) = compute_cursor_state(niri, output) else {
-            return false;
+        let Some((fingerprint, element_location)) = compute_cursor_state(niri, &output) else {
+            niri.queue_redraw_all();
+            return;
         };
 
         let Some(tty_state) = output.user_data().get::<TtyOutputState>() else {
-            return false;
+            niri.queue_redraw_all();
+            return;
         };
+        let node = tty_state.node;
+        let crtc = tty_state.crtc;
 
         // If another output still has a hardware cursor plane active, a normal redraw is needed to
         // clear it on the previous output.
-        for (&node, device) in &self.devices {
-            for (&crtc, surface) in &device.surfaces {
-                if (node != tty_state.node || crtc != tty_state.crtc)
+        for (&dev_node, device) in &self.devices {
+            for (&dev_crtc, surface) in &device.surfaces {
+                if (dev_node != node || dev_crtc != crtc)
                     && surface.last_cursor_fingerprint.is_some()
                 {
-                    return false;
+                    niri.queue_redraw_all();
+                    return;
                 }
             }
         }
 
-        let Some(device) = self.devices.get_mut(&tty_state.node) else {
-            return false;
+        let Some(device) = self.devices.get_mut(&node) else {
+            niri.queue_redraw(&output);
+            return;
         };
-        let Some(surface) = device.surfaces.get_mut(&tty_state.crtc) else {
-            return false;
+        let Some(surface) = device.surfaces.get_mut(&crtc) else {
+            niri.queue_redraw(&output);
+            return;
         };
 
         if surface.last_cursor_fingerprint.as_ref() != Some(&fingerprint) {
-            return false;
+            if let Some(token) = surface.async_cursor_move_timer.take() {
+                niri.event_loop.remove(token);
+            }
+            niri.queue_redraw(&output);
+            return;
         }
 
-        surface.compositor.try_move_cursor_async(element_location)
+        // Only issue an out-of-band DRM move_cursor when this output is idle.
+        // - During WaitingForVBlank, a page flip is in flight; on nvidia-drm `move_cursor` runs a
+        //   blocking atomic commit that sleeps until that flip finishes.
+        // - During Queued / WaitingForRenderTimer, a normal atomic commit is already scheduled for
+        //   this frame and will reposition the cursor plane without an extra NVKMS flip.
+        let Some(output_state) = niri.output_state.get(&output) else {
+            return;
+        };
+        match output_state.redraw_state {
+            RedrawState::Idle | RedrawState::WaitingForEstimatedVBlank(_) => (),
+            RedrawState::WaitingForVBlank { .. } => {
+                if let Some(token) = surface.async_cursor_move_timer.take() {
+                    niri.event_loop.remove(token);
+                }
+                niri.queue_redraw(&output);
+                return;
+            }
+            RedrawState::Queued { .. }
+            | RedrawState::WaitingForRenderTimer { .. }
+            | RedrawState::WaitingForEstimatedVBlankAndQueued(_) => {
+                if let Some(token) = surface.async_cursor_move_timer.take() {
+                    niri.event_loop.remove(token);
+                }
+                return;
+            }
+        }
+
+        let now = get_monotonic_time();
+        if let Some(last) = surface.last_async_cursor_move {
+            let elapsed = now.saturating_sub(last);
+            if elapsed < ASYNC_CURSOR_MOVE_MIN_INTERVAL {
+                if surface.async_cursor_move_timer.is_none() {
+                    let delay = ASYNC_CURSOR_MOVE_MIN_INTERVAL - elapsed;
+                    let token = niri
+                        .event_loop
+                        .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                            if let Some(tty) = state.backend.tty_checked() {
+                                if let Some(device) = tty.devices.get_mut(&node) {
+                                    if let Some(surface) = device.surfaces.get_mut(&crtc) {
+                                        surface.async_cursor_move_timer = None;
+                                    }
+                                }
+                            }
+                            state.niri.cursor_move_pending = true;
+                            TimeoutAction::Drop
+                        })
+                        .unwrap();
+                    surface.async_cursor_move_timer = Some(token);
+                }
+                return;
+            }
+        }
+
+        if let Some(token) = surface.async_cursor_move_timer.take() {
+            niri.event_loop.remove(token);
+        }
+
+        match surface.compositor.try_move_cursor_async(element_location) {
+            AsyncCursorMove::Moved => {
+                surface.last_async_cursor_move = Some(now);
+            }
+            AsyncCursorMove::Unchanged => (),
+            AsyncCursorMove::NeedsRedraw => {
+                niri.queue_redraw(&output);
+            }
+        }
     }
 
     pub fn set_output_on_demand_vrr(&mut self, niri: &mut Niri, output: &Output, enable_vrr: bool) {
