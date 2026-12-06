@@ -14,6 +14,7 @@ pub struct Shaders {
     pub border: Option<ShaderProgram>,
     pub shadow: Option<ShaderProgram>,
     pub clipped_surface: Option<GlesTexProgram>,
+    pub clipped_solid: Option<ShaderProgram>,
     pub postprocess_and_clip: Option<GlesTexProgram>,
     pub color_surface: Option<GlesTexProgram>,
     pub color_clipped_surface: Option<GlesTexProgram>,
@@ -30,6 +31,7 @@ pub struct Shaders {
 pub enum ProgramType {
     Border,
     Shadow,
+    ClippedSolid,
     Resize,
     Close,
     Open,
@@ -89,6 +91,25 @@ impl Shaders {
         )
         .map_err(|err| {
             warn!("error compiling shadow shader: {err:?}");
+        })
+        .ok();
+
+        let clipped_solid = ShaderProgram::compile(
+            renderer,
+            concat!(
+                include_str!("clipped_solid.frag"),
+                include_str!("rounding_alpha.frag")
+            ),
+            &[
+                UniformName::new("solid_color", UniformType::_4f),
+                UniformName::new("geo_size", UniformType::_2f),
+                UniformName::new("corner_radius", UniformType::_4f),
+                UniformName::new("input_to_geo", UniformType::Matrix3x3),
+            ],
+            &[],
+        )
+        .map_err(|err| {
+            warn!("error compiling clipped solid shader: {err:?}");
         })
         .ok();
 
@@ -250,6 +271,7 @@ impl Shaders {
             border,
             shadow,
             clipped_surface,
+            clipped_solid,
             postprocess_and_clip,
             color_surface,
             color_clipped_surface,
@@ -309,6 +331,7 @@ impl Shaders {
         match program {
             ProgramType::Border => self.border.clone(),
             ProgramType::Shadow => self.shadow.clone(),
+            ProgramType::ClippedSolid => self.clipped_solid.clone(),
             ProgramType::Resize => self
                 .custom_resize
                 .borrow()

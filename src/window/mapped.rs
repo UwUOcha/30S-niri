@@ -15,6 +15,7 @@ use smithay::reexports::wayland_server::Resource as _;
 use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Serial, Size, Transform};
 use smithay::wayland::compositor::{remove_pre_commit_hook, with_states, HookId, SurfaceData};
 use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::shell::xdg::dialog::ToplevelDialogHint;
 use smithay::wayland::shell::xdg::{
     SurfaceCachedState, ToplevelCachedState, ToplevelConfigure, ToplevelSurface,
     XdgToplevelSurfaceData,
@@ -1360,6 +1361,12 @@ impl LayoutElement for Mapped {
 
     fn is_child_of(&self, parent: &Self) -> bool {
         self.toplevel().parent().as_ref() == Some(parent.toplevel().wl_surface())
+    }
+
+    fn is_modal(&self) -> bool {
+        with_toplevel_role(self.toplevel(), |role| {
+            role.dialog_hint == ToplevelDialogHint::Modal
+        })
     }
 
     fn refresh(&self) {

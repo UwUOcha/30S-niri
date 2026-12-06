@@ -582,3 +582,93 @@ fn new_wayland_globals_work_end_to_end() {
 
     drop(toplevel1);
 }
+
+#[test]
+fn xdg_dialog_modal_redirects_activation_and_floats_dynamically() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+
+    let mut client = TestClient::connect(&mut f);
+
+    // 1. Create parent tiled window.
+    let (_parent_surf, _parent_xdg, parent_top, _parent_vp, _parent_buf) =
+        client.create_mapped_window(&mut f, 400, 300, |_, _, _| {});
+    let parent_win = f.niri().layout.windows().next().unwrap().1.window.clone();
+    let parent_wl = parent_win.toplevel().unwrap().wl_surface().clone();
+
+    // 2. Create child window initially tiled (no parent/dialog yet), then set parent + modal after mapping.
+    let (_child_surf, _child_xdg, child_top, _child_vp, _child_buf) =
+        client.create_mapped_window(&mut f, 300, 200, |_, _, _| {});
+    let child_win = f
+        .niri()
+        .layout
+        .windows()
+        .find(|(_, m)| m.toplevel().wl_surface() != &parent_wl)
+        .unwrap()
+        .1
+        .window
+        .clone();
+
+    // Initially child is tiled.
+    assert!(
+        !f.niri()
+            .layout
+            .active_workspace()
+            .unwrap()
+            .is_floating(&child_win),
+        "child must start tiled before xdg_dialog"
+    );
+
+    // Focus parent, then attach parent and mark child as modal dialog dynamically.
+    f.niri().layout.activate_window(&parent_win);
+    assert_eq!(
+        f.niri().layout.focus().map(|m| m.window.clone()),
+        Some(parent_win.clone())
+    );
+
+    child_top.set_parent(Some(&parent_top));
+    let dialog = client
+        .state
+        .xdg_dialog
+        .as_ref()
+        .unwrap()
+        .get_xdg_dialog(&child_top, &client.qh, ());
+    dialog.set_modal();
+    client.roundtrip(&mut f);
+
+    assert!(
+        f.niri()
+            .layout
+            .active_workspace()
+            .unwrap()
+            .is_floating(&child_win),
+        "dynamic xdg-dialog-v1 must float the window"
+    );
+    assert_eq!(
+        f.niri().layout.focus().map(|m| m.window.clone()),
+        Some(child_win.clone()),
+        "modal dialog must take focus when parent is focused"
+    );
+
+    // Trying to activate parent redirects to modal child.
+    f.niri().layout.activate_window(&parent_win);
+    assert_eq!(
+        f.niri().layout.focus().map(|m| m.window.clone()),
+        Some(child_win.clone()),
+        "activating parent must redirect focus to modal child"
+    );
+
+    // After unsetting modal, activating parent succeeds.
+    dialog.unset_modal();
+    client.roundtrip(&mut f);
+    f.niri().layout.activate_window(&parent_win);
+    assert_eq!(
+        f.niri().layout.focus().map(|m| m.window.clone()),
+        Some(parent_win.clone()),
+        "after unset_modal, activating parent must focus parent"
+    );
+
+    drop(dialog);
+    drop(child_top);
+    drop(parent_top);
+}

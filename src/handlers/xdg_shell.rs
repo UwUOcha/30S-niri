@@ -41,11 +41,12 @@ use super::dmabuf_readiness::add_dmabuf_readiness_blocker_with_ready_callback;
 use crate::input::move_grab::MoveGrab;
 use crate::input::resize_grab::ResizeGrab;
 use crate::input::{AnyStartData, DOUBLE_CLICK_TIME};
-use crate::layout::ActivateWindow;
+use crate::layout::{ActivateWindow, LayoutElement as _};
 use crate::niri::{CastTarget, PopupGrabState, State};
 use crate::utils::transaction::Transaction;
 use crate::utils::{
-    get_monotonic_time, output_matches_name, send_scale_transform, update_tiled_state, ResizeEdge,
+    get_monotonic_time, output_matches_name, send_scale_transform, update_tiled_state,
+    with_toplevel_role, ResizeEdge,
 };
 use crate::window::{InitialConfigureState, ResolvedWindowRules, Unmapped, WindowRef};
 
@@ -981,6 +982,30 @@ impl XdgShellHandler for State {
                 }
             }
         }
+
+        let is_modal =
+            with_toplevel_role(&toplevel, |role| role.dialog_hint == ToplevelDialogHint::Modal);
+        if is_modal
+            && self
+                .niri
+                .layout
+                .focus()
+                .is_some_and(|w| w.toplevel().wl_surface() == &parent)
+        {
+            if let Some((mapped, output)) = self
+                .niri
+                .layout
+                .find_window_and_output(toplevel.wl_surface())
+            {
+                let window = mapped.window.clone();
+                let output = output.cloned();
+                self.niri.layout.activate_window(&window);
+                self.update_keyboard_focus();
+                if let Some(output) = output {
+                    self.niri.queue_redraw(&output);
+                }
+            }
+        }
     }
 }
 
@@ -1096,6 +1121,46 @@ impl XdgDialogHandler for State {
             ?hint,
             "xdg-dialog hint changed"
         );
+
+        if hint == ToplevelDialogHint::Unknown {
+            return;
+        }
+
+        let Some((mapped, output)) = self
+            .niri
+            .layout
+            .find_window_and_output(toplevel.wl_surface())
+        else {
+            return;
+        };
+
+        let window = mapped.window.clone();
+        let output = output.cloned();
+        let should_float = !mapped.is_floating() && mapped.rules().open_floating != Some(false);
+        let parent_is_focused = hint == ToplevelDialogHint::Modal
+            && toplevel.parent().as_ref().is_some_and(|parent| {
+                self.niri
+                    .layout
+                    .focus()
+                    .is_some_and(|w| w.toplevel().wl_surface() == parent)
+            });
+
+        let mut changed = false;
+        if should_float {
+            self.niri.layout.set_window_floating(Some(&window), true);
+            changed = true;
+        }
+        if parent_is_focused {
+            self.niri.layout.activate_window(&window);
+            changed = true;
+        }
+
+        if changed {
+            self.update_keyboard_focus();
+            if let Some(output) = output {
+                self.niri.queue_redraw(&output);
+            }
+        }
     }
 }
 

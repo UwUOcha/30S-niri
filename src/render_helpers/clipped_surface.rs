@@ -1,19 +1,26 @@
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use glam::{Mat3, Vec2};
 use niri_config::CornerRadius;
 use smithay::backend::renderer::buffer_y_inverted;
-use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+use smithay::backend::renderer::element::surface::{
+    WaylandSurfaceRenderElement, WaylandSurfaceTexture,
+};
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement, UnderlyingStorage};
 use smithay::backend::renderer::gles::{
     GlesError, GlesFrame, GlesRenderer, GlesTexProgram, Uniform,
 };
 use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
+use smithay::backend::renderer::Color32F;
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
 use super::color_pipeline::surface_color_uniforms;
 use super::damage::ExtraDamage;
 use super::renderer::{AsGlesFrame as _, NiriRenderer};
-use super::shaders::{mat3_uniform, Shaders};
+use super::shader_element::ShaderRenderElement;
+use super::shaders::{mat3_uniform, ProgramType, Shaders};
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 use crate::color::{OutputColorState, SurfaceColorState, SurfaceShaderColorParams};
 
@@ -175,6 +182,73 @@ impl<R: NiriRenderer> ClippedSurfaceRenderElement<R> {
         }
         frame.override_default_tex_program(self.program.clone(), self.compute_uniforms());
     }
+
+    fn draw_solid_clipped(
+        &self,
+        frame: &mut GlesFrame<'_, '_>,
+        color: Color32F,
+        src: Rectangle<f64, Buffer>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+        cache: Option<&UserDataMap>,
+    ) -> Result<(), GlesError> {
+        let scale = Scale::from(f64::from(self.scale));
+        let mut geo = self.geometry.to_physical_precise_round(scale);
+        let geo_loc = Vec2::new(geo.loc.x as f32, geo.loc.y as f32);
+        let geo_size = Vec2::new(geo.size.w as f32, geo.size.h as f32);
+
+        geo.loc -= dst.loc;
+        let clipped_damage: Vec<_> = damage
+            .iter()
+            .filter_map(|rect| rect.intersection(geo))
+            .collect();
+        if clipped_damage.is_empty() {
+            return Ok(());
+        }
+
+        let color = color * self.inner.alpha();
+        if self.corner_radius == CornerRadius::default() {
+            return frame.draw_solid(dst, &clipped_damage, color);
+        }
+
+        let dst_loc = Vec2::new(dst.loc.x as f32, dst.loc.y as f32);
+        let dst_size = Vec2::new(dst.size.w as f32, dst.size.h as f32);
+        if dst_size.x <= 0.0 || dst_size.y <= 0.0 || geo_size.x <= 0.0 || geo_size.y <= 0.0 {
+            return Ok(());
+        }
+
+        let solid_color = if let Some(output_color) = frame
+            .color_context()
+            .and_then(|c| c.downcast_ref::<OutputColorState>())
+        {
+            output_color.srgb_color_to_linear_scene(color)
+        } else {
+            color
+        };
+
+        let input_to_geo = Mat3::from_scale(dst_size / geo_size)
+            * Mat3::from_translation((dst_loc - geo_loc) / dst_size);
+        let logical_geo_size = (self.geometry.size.w as f32, self.geometry.size.h as f32);
+        let uniforms = Rc::from([
+            Uniform::new("solid_color", solid_color.components()),
+            Uniform::new("geo_size", logical_geo_size),
+            Uniform::new("corner_radius", <[f32; 4]>::from(self.corner_radius)),
+            mat3_uniform("input_to_geo", input_to_geo),
+        ]);
+
+        let elem = ShaderRenderElement::new(
+            ProgramType::ClippedSolid,
+            dst.size.to_f64().to_logical(scale),
+            None,
+            self.scale,
+            1.0,
+            uniforms,
+            HashMap::new(),
+            self.inner.kind(),
+        );
+        RenderElement::<GlesRenderer>::draw(&elem, frame, src, dst, &clipped_damage, opaque_regions, cache)
+    }
 }
 
 impl<R: NiriRenderer> Element for ClippedSurfaceRenderElement<R> {
@@ -261,6 +335,10 @@ impl RenderElement<GlesRenderer> for ClippedSurfaceRenderElement<GlesRenderer> {
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), GlesError> {
+        if let WaylandSurfaceTexture::SolidColor(color) = *self.inner.texture() {
+            return self.draw_solid_clipped(frame, color, src, dst, damage, opaque_regions, cache);
+        }
+
         self.override_program_for_frame(frame);
         RenderElement::<GlesRenderer>::draw(
             &self.inner,
@@ -294,6 +372,20 @@ impl<'render> RenderElement<TtyRenderer<'render>>
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), TtyRendererError<'render>> {
+        if let WaylandSurfaceTexture::SolidColor(color) = *self.inner.texture() {
+            return self
+                .draw_solid_clipped(
+                    frame.as_gles_frame(),
+                    color,
+                    src,
+                    dst,
+                    damage,
+                    opaque_regions,
+                    cache,
+                )
+                .map_err(Into::into);
+        }
+
         self.override_program_for_frame(frame.as_gles_frame());
         RenderElement::draw(&self.inner, frame, src, dst, damage, opaque_regions, cache)?;
         frame.as_gles_frame().clear_tex_program_override();

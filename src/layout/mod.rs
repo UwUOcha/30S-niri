@@ -324,6 +324,11 @@ pub trait LayoutElement {
 
     fn is_child_of(&self, parent: &Self) -> bool;
 
+    /// Returns whether this window is a modal dialog (e.g. via `xdg-dialog-v1`).
+    fn is_modal(&self) -> bool {
+        false
+    }
+
     fn rules(&self) -> &ResolvedWindowRules;
 
     /// Runs periodic clean-up tasks.
@@ -1564,7 +1569,38 @@ impl<W: LayoutElement> Layout<W> {
         ws_idx == mon.active_workspace_idx
     }
 
+    /// If `window` has an active modal descendant (recursively), returns the deepest modal child's
+    /// ID so focus/activation can be redirected to it.
+    pub fn modal_descendant(&self, window: &W::Id) -> Option<W::Id> {
+        let mut current = window.clone();
+        let mut visited = Vec::new();
+        loop {
+            let current_win = self.windows().find(|(_, win)| win.id() == &current)?.1;
+            let next = self
+                .windows()
+                .find(|(_, win)| {
+                    win.is_modal()
+                        && win.is_child_of(current_win)
+                        && !visited.contains(win.id())
+                        && win.id() != &current
+                })
+                .map(|(_, win)| win.id().clone());
+            match next {
+                Some(child_id) => {
+                    visited.push(current);
+                    current = child_id;
+                }
+                None => {
+                    return (current != *window).then_some(current);
+                }
+            }
+        }
+    }
+
     pub fn activate_window(&mut self, window: &W::Id) {
+        let modal = self.modal_descendant(window);
+        let window = modal.as_ref().unwrap_or(window);
+
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.tile.window().id() == window {
                 return;
@@ -1601,6 +1637,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn activate_window_without_raising(&mut self, window: &W::Id) {
+        let modal = self.modal_descendant(window);
+        let window = modal.as_ref().unwrap_or(window);
+
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.tile.window().id() == window {
                 return;

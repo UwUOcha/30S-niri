@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::utils::{import_surface, RendererSurfaceStateUserData};
-use smithay::backend::renderer::{ImportAll, Renderer};
+use smithay::backend::renderer::{ImportAll, ImportMem as _, Renderer};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Physical, Point, Scale};
 use smithay::wayland::compositor::{with_surface_tree_downward, TraversalAction};
+use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
 
 use super::color_pipeline::{
     surface_allows_direct_scanout, surface_allows_overlay_scanout, surface_plane_color_transform,
@@ -62,13 +64,29 @@ pub fn render_snapshot_from_surface_tree(
                 }
 
                 let data = data.lock().unwrap();
-                let Some(texture) = data.texture(renderer.context_id()) else {
+                let texture = if let Some(texture) = data.texture(renderer.context_id()) {
+                    texture.clone()
+                } else if let Some(spb) = data
+                    .buffer()
+                    .and_then(|buffer| get_single_pixel_buffer(buffer).ok())
+                {
+                    let rgba = spb
+                        .rgba32f()
+                        .map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+                    match renderer.import_memory(&rgba, Fourcc::Abgr8888, (1, 1).into(), false) {
+                        Ok(texture) => texture,
+                        Err(err) => {
+                            warn!("failed to import single-pixel buffer for snapshot: {err:?}");
+                            return;
+                        }
+                    }
+                } else {
                     return;
                 };
 
                 let mut buffer = TextureBuffer::from_texture(
                     renderer,
-                    texture.clone(),
+                    texture,
                     f64::from(data.buffer_scale()),
                     data.buffer_transform(),
                     Vec::new(),

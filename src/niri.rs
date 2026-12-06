@@ -118,7 +118,6 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::dialog::XdgDialogState;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shm::ShmState;
-#[cfg(test)]
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::socket::ListeningSocketSource;
 use smithay::wayland::tablet_manager::TabletManagerState;
@@ -395,13 +394,6 @@ pub struct Niri {
     /// Surfaces with commits held back by a commit timer.
     pub commit_timer_surfaces: Vec<Weak<WlSurface>>,
 
-    // This will not work as is outside of tests, so it is gated with #[cfg(test)] for now. In
-    // particular, shaders will need to learn about the single pixel buffer. Also, it must be
-    // verified that a black single-pixel-buffer background lets the foreground surface to be
-    // unredirected.
-    //
-    // https://github.com/niri-wm/niri/issues/619
-    #[cfg(test)]
     pub single_pixel_buffer_state: SinglePixelBufferState,
 
     pub seat: Seat<State>,
@@ -2909,8 +2901,6 @@ impl Niri {
         let commit_timing_manager_state =
             CommitTimingManagerState::unmanaged::<State>(&display_handle);
         let content_type_state = ContentTypeState::new::<State>(&display_handle);
-
-        #[cfg(test)]
         let single_pixel_buffer_state = SinglePixelBufferState::new::<State>(&display_handle);
 
         let mut seat: Seat<State> = seat_state.new_wl_seat(&display_handle, backend.seat_name());
@@ -3155,7 +3145,6 @@ impl Niri {
             commit_timers_dirty: false,
             commit_timer_wakeup: None,
             commit_timer_surfaces: Vec::new(),
-            #[cfg(test)]
             single_pixel_buffer_state,
 
             seat,
