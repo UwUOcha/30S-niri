@@ -106,6 +106,14 @@ macro_rules! niri_render_elements {
                 }
             }
 
+            fn scanout_color_transform(
+                &self,
+            ) -> Option<smithay::backend::renderer::element::scanout_color::PlaneColorTransform> {
+                match self {
+                    $($name::$variant(elem) => elem.scanout_color_transform()),+
+                }
+            }
+
             fn presentation_mode(&self) -> smithay::backend::renderer::PresentationMode {
                 match self {
                     $($name::$variant(elem) => elem.presentation_mode()),+
@@ -196,4 +204,92 @@ macro_rules! niri_render_elements {
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use smithay::backend::renderer::element::scanout_color::{PlaneColorTransform, PlaneEotf};
+    use smithay::backend::renderer::element::{Element, Id, RenderElement};
+    use smithay::backend::renderer::gles::{GlesError, GlesFrame, GlesRenderer};
+    use smithay::backend::renderer::utils::CommitCounter;
+    use smithay::utils::user_data::UserDataMap;
+    use smithay::utils::{Buffer, Physical, Rectangle, Scale};
+
+    use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
+
+    #[derive(Debug)]
+    pub struct ColorTransformElement {
+        id: Id,
+        transform: Option<PlaneColorTransform>,
+    }
+
+    impl Element for ColorTransformElement {
+        fn id(&self) -> &Id {
+            &self.id
+        }
+
+        fn current_commit(&self) -> CommitCounter {
+            CommitCounter::default()
+        }
+
+        fn src(&self) -> Rectangle<f64, Buffer> {
+            Rectangle::default()
+        }
+
+        fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+            Rectangle::default()
+        }
+
+        fn scanout_color_transform(&self) -> Option<PlaneColorTransform> {
+            self.transform
+        }
+    }
+
+    impl RenderElement<GlesRenderer> for ColorTransformElement {
+        fn draw(
+            &self,
+            _frame: &mut GlesFrame<'_, '_>,
+            _src: Rectangle<f64, Buffer>,
+            _dst: Rectangle<i32, Physical>,
+            _damage: &[Rectangle<i32, Physical>],
+            _opaque_regions: &[Rectangle<i32, Physical>],
+            _cache: Option<&UserDataMap>,
+        ) -> Result<(), GlesError> {
+            Ok(())
+        }
+    }
+
+    impl<'render> RenderElement<TtyRenderer<'render>> for ColorTransformElement {
+        fn draw(
+            &self,
+            _frame: &mut TtyFrame<'render, '_, '_>,
+            _src: Rectangle<f64, Buffer>,
+            _dst: Rectangle<i32, Physical>,
+            _damage: &[Rectangle<i32, Physical>],
+            _opaque_regions: &[Rectangle<i32, Physical>],
+            _cache: Option<&UserDataMap>,
+        ) -> Result<(), TtyRendererError<'render>> {
+            Ok(())
+        }
+    }
+
+    niri_render_elements! {
+        TestWrapper => {
+            Inner = ColorTransformElement,
+        }
+    }
+
+    #[test]
+    fn niri_render_elements_forwards_scanout_color_transform() {
+        let transform = PlaneColorTransform {
+            pre_matrix: None,
+            eotf: Some(PlaneEotf::Pq125),
+            matrix: None,
+        };
+        let wrapped = TestWrapper::Inner(ColorTransformElement {
+            id: Id::new(),
+            transform: Some(transform),
+        });
+        assert_eq!(wrapped.scanout_color_transform(), Some(transform));
+    }
 }
