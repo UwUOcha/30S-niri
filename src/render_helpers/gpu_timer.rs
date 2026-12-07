@@ -25,6 +25,23 @@ struct PendingQuery {
     cpu_total: Duration,
 }
 
+impl PendingQuery {
+    fn render_time(&self, ts_start: u64, ts_end: u64) -> Option<Duration> {
+        let wall = self
+            .gpu_clock_start
+            .and_then(|clk| ts_end.checked_sub(clk))
+            .map(Duration::from_nanos)
+            .filter(|&d| d < MAX_VALID_GPU_DURATION);
+        // Without an uncontended GPU wall clock, use only work between our own markers.
+        // CPU submission after begin overlaps that work; do not add it a second time.
+        let gpu = wall.or_else(|| {
+            let exec = Duration::from_nanos(ts_end.checked_sub(ts_start)?);
+            (exec < MAX_VALID_GPU_DURATION).then_some(exec)
+        })?;
+        Some(self.cpu_total.max(self.cpu_before_begin + gpu))
+    }
+}
+
 /// Token representing an in-progress GPU frame measurement started by [`GpuRenderTimer::begin`].
 pub struct GpuFrameStart {
     slot: usize,
@@ -69,6 +86,10 @@ impl GpuRenderTimer {
 
     pub fn has_pending(&self) -> bool {
         matches!(&self.state, TimerState::Active { pending, .. } if !pending.is_empty())
+    }
+
+    pub fn is_pending(&self, slot: usize) -> bool {
+        matches!(&self.state, TimerState::Active { pending, .. } if pending.iter().any(|q| q.slot == slot))
     }
 
     pub fn is_supported(&self) -> bool {
@@ -135,11 +156,13 @@ impl GpuRenderTimer {
     /// Starts measuring a frame on the GPU.
     ///
     /// Does not consume a pending slot until [`Self::commit_pending`] is called, so aborted or
-    /// non-composited frames incur no query leak.
+    /// non-composited frames incur no query leak. When another output has submitted work on
+    /// the shared renderer this turn, only use GPU-to-GPU markers, not queue latency.
     pub fn begin(
         &mut self,
         renderer: &mut GlesRenderer,
         redraw_start: Duration,
+        shared_queue_busy: bool,
     ) -> Option<GpuFrameStart> {
         self.ensure_initialized(renderer);
 
@@ -163,7 +186,7 @@ impl GpuRenderTimer {
         let res = renderer.with_context(|gl| unsafe {
             let cpu_before_begin = get_monotonic_time().saturating_sub(redraw_start);
 
-            let gpu_clock_start = if gl.GetInteger64v.is_loaded() {
+            let gpu_clock_start = if !shared_queue_busy && gl.GetInteger64v.is_loaded() {
                 while gl.GetError() != ffi::NO_ERROR {}
                 let mut ts: ffi::types::GLint64 = 0;
                 gl.GetInteger64v(ffi::TIMESTAMP_EXT, &mut ts);
@@ -221,18 +244,16 @@ impl GpuRenderTimer {
             .is_ok()
     }
 
-    /// Commits a started and GPU-ended frame into the pending ring buffer once queued to KMS.
-    pub fn commit_pending(&mut self, start: GpuFrameStart, cpu_total: Duration) {
+    /// Commits a started and GPU-ended frame once queued to KMS. The returned slot identifies
+    /// its sample until collection (no slot is reused while still pending).
+    pub fn commit_pending(&mut self, start: GpuFrameStart, cpu_total: Duration) -> usize {
         let TimerState::Active {
             pending, next_slot, ..
         } = &mut self.state
         else {
-            return;
+            unreachable!("begin and end_gpu succeeded on this context");
         };
-
-        if pending.len() >= POOL_SIZE {
-            return;
-        }
+        debug_assert!(pending.len() < POOL_SIZE);
 
         *next_slot = (start.slot + 1) % POOL_SIZE;
         pending.push_back(PendingQuery {
@@ -241,11 +262,16 @@ impl GpuRenderTimer {
             cpu_before_begin: start.cpu_before_begin,
             cpu_total,
         });
+        start.slot
     }
 
     /// Non-blockingly polls completed GPU timestamp queries and invokes `on_sample` with each
     /// measured total render duration (covering both CPU submission and GPU completion).
-    pub fn collect(&mut self, renderer: &mut GlesRenderer, mut on_sample: impl FnMut(Duration)) {
+    pub fn collect(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        mut on_sample: impl FnMut(usize, Duration),
+    ) {
         let context = renderer.egl_context().get_context_handle() as usize;
         let TimerState::Active {
             context: active_ctx,
@@ -304,23 +330,9 @@ impl GpuRenderTimer {
                     continue;
                 }
 
-                let gpu_wall = entry
-                    .gpu_clock_start
-                    .and_then(|clk| ts_end.checked_sub(clk))
-                    .map(Duration::from_nanos)
-                    .filter(|&d| d < MAX_VALID_GPU_DURATION);
-
-                let sample = if let Some(wall) = gpu_wall {
-                    (entry.cpu_before_begin + wall).max(entry.cpu_total)
-                } else {
-                    let gpu_exec = Duration::from_nanos(ts_end.saturating_sub(ts_start));
-                    if gpu_exec >= MAX_VALID_GPU_DURATION {
-                        continue;
-                    }
-                    entry.cpu_total + gpu_exec
-                };
-
-                on_sample(sample);
+                if let Some(sample) = entry.render_time(ts_start, ts_end) {
+                    on_sample(entry.slot, sample);
+                }
             }
         });
     }
@@ -413,6 +425,34 @@ mod tests {
     }
 
     #[test]
+    fn execution_only_sample_excludes_shared_queue_and_overlapping_submission() {
+        let mut entry = PendingQuery {
+            slot: 0,
+            gpu_clock_start: None,
+            cpu_before_begin: Duration::from_millis(1),
+            cpu_total: Duration::from_millis(3),
+        };
+        // 10 ms queued by another output, 4 ms of our own GPU work. Only the
+        // 1 ms CPU preparation *before* our start marker is additive.
+        assert_eq!(
+            entry.render_time(10_000_000, 14_000_000),
+            Some(Duration::from_millis(5))
+        );
+        entry.cpu_total = Duration::from_millis(7);
+        assert_eq!(
+            entry.render_time(10_000_000, 14_000_000),
+            Some(Duration::from_millis(7))
+        );
+        assert_eq!(entry.render_time(14, 10), None);
+        // An uncontended wall-clock sample still accounts for end-to-end latency.
+        entry.gpu_clock_start = Some(2_000_000);
+        assert_eq!(
+            entry.render_time(10_000_000, 14_000_000),
+            Some(Duration::from_millis(13))
+        );
+    }
+
+    #[test]
     fn gpu_render_timer_measures_real_frames_and_wraps_pool() {
         let Some(mut renderer) = create_headless_renderer() else {
             eprintln!("skipping gpu_render_timer test: no surfaceless EGL display available");
@@ -427,9 +467,10 @@ mod tests {
         let mut samples = Vec::new();
         let frames = POOL_SIZE * 2 + 3;
 
-        for _ in 0..frames {
+        for i in 0..frames {
+            let shared_queue_busy = i % 2 == 1;
             let redraw_start = get_monotonic_time();
-            let start = timer.begin(&mut renderer, redraw_start);
+            let start = timer.begin(&mut renderer, redraw_start, shared_queue_busy);
             if !timer.is_supported() {
                 eprintln!(
                     "skipping gpu_render_timer test: GL_EXT_disjoint_timer_query unsupported"
@@ -437,6 +478,9 @@ mod tests {
                 return;
             }
             let start = start.expect("timer slot available");
+            if shared_queue_busy {
+                assert_eq!(start.gpu_clock_start, None);
+            }
 
             {
                 let mut target = renderer.bind(&mut tex).expect("bind offscreen texture");
@@ -462,7 +506,7 @@ mod tests {
                 .with_context(|gl| unsafe { gl.Finish() })
                 .expect("glFinish");
 
-            timer.collect(&mut renderer, |d| samples.push(d));
+            timer.collect(&mut renderer, |_, d| samples.push(d));
         }
 
         assert_eq!(samples.len(), frames);

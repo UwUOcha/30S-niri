@@ -104,6 +104,7 @@ impl Backend {
         target_presentation_time: Duration,
         scheduled_frame: Option<ScheduledFrame>,
         redraw_start: Duration,
+        shared_gpu_busy: &mut bool,
     ) -> RenderResult {
         match self {
             Backend::Tty(tty) => tty.render(
@@ -112,6 +113,7 @@ impl Backend {
                 target_presentation_time,
                 scheduled_frame,
                 redraw_start,
+                shared_gpu_busy,
             ),
             Backend::Winit(winit) => winit.render(niri, output),
             Backend::Headless(headless) => headless.render(niri, output),

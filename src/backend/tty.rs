@@ -84,8 +84,8 @@ use crate::color::{
     Primaries, SdrEotf, BT2408_REFERENCE_WHITE_NITS, DEFAULT_HDR_MAX_LUMINANCE,
 };
 use crate::cursor::{RenderCursor, XCursor};
-use crate::frame_clock::{FrameClock, ScheduledFrame};
-use crate::niri::{Niri, RedrawState, State};
+use crate::frame_clock::{FrameClock, RenderTimeSample, ScheduledFrame};
+use crate::niri::{cursor_margin_touches, Niri, RedrawState, State};
 use crate::render_helpers::color_pipeline::{
     activate_linear_color_pipeline, set_overlay_plane_policy, set_scanout_color_policy,
     LinearSceneBuffer, OverlayPlanePolicy,
@@ -146,6 +146,14 @@ pub type TtyFrame<'render, 'frame, 'buffer> = MultiFrame<
 >;
 
 pub type TtyRendererError<'render> = <TtyRenderer<'render> as RendererSuper>::Error;
+
+#[derive(Default)]
+enum SubmittedTiming {
+    #[default]
+    Unmeasured,
+    Cpu(Duration),
+    GpuQuery(usize),
+}
 
 struct SubmittedFrameData {
     presentation_feedbacks: OutputPresentationFeedback,
@@ -519,9 +527,8 @@ struct Surface {
     previous_wayland_buffer_timer: Option<RegistrationToken>,
     /// Non-blocking GPU timestamp timer measuring compositor render duration.
     gpu_timer: GpuRenderTimer,
-    /// Render duration recorded synchronously at submit time (direct scanout or `needs_sync`)
-    /// for the in-flight frame, consumed in `on_vblank()`.
-    submitted_sync_render_time: Option<Duration>,
+    /// Timing of the frame queued to KMS, distinct from older, still-pending queries.
+    submitted_timing: SubmittedTiming,
     /// Cursor content fingerprint last scanned out on the hardware cursor plane (`None` when the
     /// cursor was hidden, software-composited, or not on this output).
     last_cursor_fingerprint: Option<CursorFingerprint>,
@@ -1874,7 +1881,7 @@ impl Tty {
             pending_gamma_change: None,
             previous_wayland_buffer_timer: None,
             gpu_timer: GpuRenderTimer::new(),
-            submitted_sync_render_time: None,
+            submitted_timing: SubmittedTiming::Unmeasured,
             last_cursor_fingerprint: None,
             last_async_cursor_move: None,
             async_cursor_move_timer: None,
@@ -2203,17 +2210,31 @@ impl Tty {
 
         // Collect completed GPU render timestamps before updating the frame clock and scheduling
         // the next frame so the just-presented frame's GPU time is already accounted for.
-        let mut collected_render_time = None;
-        if surface.gpu_timer.has_pending() {
-            if let Ok(mut renderer) = self.gpu_manager.single_renderer(&self.primary_render_node) {
-                surface.gpu_timer.collect(renderer.as_gles_renderer(), |d| {
-                    collected_render_time = Some(d);
-                    output_state.frame_clock.record_render_time(d);
-                });
+        let timing = mem::take(&mut surface.submitted_timing);
+        let actual_render_time = match timing {
+            SubmittedTiming::Cpu(d) => RenderTimeSample::Measured(d),
+            SubmittedTiming::Unmeasured => RenderTimeSample::Unmeasured,
+            SubmittedTiming::GpuQuery(submitted) => {
+                let mut sample = RenderTimeSample::Unmeasured;
+                if let Ok(mut renderer) =
+                    self.gpu_manager.single_renderer(&self.primary_render_node)
+                {
+                    surface
+                        .gpu_timer
+                        .collect(renderer.as_gles_renderer(), |slot, d| {
+                            output_state.frame_clock.record_render_time(d);
+                            if slot == submitted {
+                                sample = RenderTimeSample::Measured(d);
+                            }
+                        });
+                }
+                if surface.gpu_timer.is_pending(submitted) {
+                    RenderTimeSample::InFlight
+                } else {
+                    sample
+                }
             }
-        }
-        let actual_render_time =
-            collected_render_time.or_else(|| surface.submitted_sync_render_time.take());
+        };
 
         let (scheduled_frame, vrr_at_submit) =
             submitted_meta.unwrap_or((None, output_state.frame_clock.vrr()));
@@ -2276,6 +2297,7 @@ impl Tty {
         target_presentation_time: Duration,
         scheduled_frame: Option<ScheduledFrame>,
         redraw_start: Duration,
+        shared_gpu_busy: &mut bool,
     ) -> RenderResult {
         let span = tracy_client::span!("Tty::render");
 
@@ -2318,16 +2340,6 @@ impl Tty {
                 return rv;
             }
         };
-
-        if surface.gpu_timer.has_pending() {
-            let output_state = niri.output_state.get_mut(output).unwrap();
-            surface.gpu_timer.collect(renderer.as_gles_renderer(), |d| {
-                output_state.frame_clock.record_render_time(d);
-            });
-        }
-        let gpu_frame_start = surface
-            .gpu_timer
-            .begin(renderer.as_gles_renderer(), redraw_start);
 
         let output_color = niri.output_state.get(output).unwrap().color_state.clone();
         // HDR always needs the linear pipeline: the direct path cannot encode PQ, so a failure
@@ -2454,8 +2466,9 @@ impl Tty {
         let drm_compositor = &mut surface.compositor;
         drm_compositor.set_cursor_color_transform(output_color.cursor_color_transform());
         let linear_scene = &mut surface.linear_scene;
+        let queue_was_busy = *shared_gpu_busy;
         let mut did_gpu_composite = false;
-        let did_gpu_composite_ref = &mut did_gpu_composite;
+        let mut gpu_frame = None;
         match drm_compositor.render_frame_with::<_, _, _>(
             &mut renderer,
             &elements,
@@ -2463,6 +2476,22 @@ impl Tty {
             flags,
             presentation_mode,
             |renderer, damage_tracker, dmabuf, age, elements, clear_color| {
+                let mut on_render = |renderer: &mut TtyRenderer<'_>| {
+                    // The linear pipeline can issue both scene and finalize passes.
+                    if !mem::replace(&mut did_gpu_composite, true) {
+                        *shared_gpu_busy = true;
+                        // Retire stragglers from earlier vblanks only when compositing again.
+                        let timer = &mut surface.gpu_timer;
+                        if timer.has_pending() {
+                            let clock = &mut niri.output_state.get_mut(output).unwrap().frame_clock;
+                            timer.collect(renderer.as_gles_renderer(), |_, d| {
+                                clock.record_render_time(d)
+                            });
+                        }
+                        gpu_frame =
+                            timer.begin(renderer.as_gles_renderer(), redraw_start, queue_was_busy);
+                    }
+                };
                 let res = if kms_color_pipeline {
                     // The display engine encodes PQ, so the linear scene goes straight into the
                     // FP16 swapchain buffer without an Output Finalize pass.
@@ -2472,12 +2501,15 @@ impl Tty {
                         Arc::new(output_color.clone()),
                     );
                     let res = match renderer.bind(dmabuf) {
-                        Ok(mut fb) => damage_tracker.render_output(
+                        Ok(mut fb) => crate::render_helpers::on_render::render_output(
+                            damage_tracker,
                             renderer,
                             &mut fb,
                             age,
                             elements,
                             clear_color,
+                            None,
+                            &mut on_render,
                         ),
                         Err(err) => Err(smithay::backend::renderer::damage::Error::Rendering(err)),
                     };
@@ -2495,17 +2527,30 @@ impl Tty {
                         clear_color,
                         &output_color,
                         0,
+                        &mut on_render,
                     )
                 } else {
                     linear_scene.clear();
                     let mut fb = renderer
                         .bind(dmabuf)
                         .map_err(smithay::backend::renderer::damage::Error::Rendering)?;
-                    damage_tracker.render_output(renderer, &mut fb, age, elements, clear_color)
+                    crate::render_helpers::on_render::render_output(
+                        damage_tracker,
+                        renderer,
+                        &mut fb,
+                        age,
+                        elements,
+                        clear_color,
+                        None,
+                        &mut on_render,
+                    )
                 };
-                if res.as_ref().is_ok_and(|r| r.damage.is_some()) {
-                    *did_gpu_composite_ref = true;
-                }
+                // End on the same context before DRM bookkeeping or a synchronous fence wait.
+                gpu_frame = gpu_frame.take().filter(|start| {
+                    surface
+                        .gpu_timer
+                        .end_gpu(renderer.as_gles_renderer(), start)
+                });
                 res
             },
         ) {
@@ -2524,11 +2569,16 @@ impl Tty {
                         .borrow()
                         .debug
                         .wait_for_frame_completion_before_queueing;
+                let mut sync_wait = None;
                 if needs_sync {
                     if let PrimaryPlaneElement::Swapchain(element) = &res.primary_element {
                         let _span = tracy_client::span!("wait for completion");
-                        if let Err(err) = element.sync.wait() {
-                            warn!("error waiting for frame completion: {err:?}");
+                        let before_wait = get_monotonic_time();
+                        match element.sync.wait() {
+                            Ok(()) => {
+                                sync_wait = Some(get_monotonic_time().saturating_sub(before_wait))
+                            }
+                            Err(err) => warn!("error waiting for frame completion: {err:?}"),
                         }
                     }
                 }
@@ -2539,16 +2589,6 @@ impl Tty {
                 }
 
                 if !res.is_empty {
-                    let gpu_ended = if did_gpu_composite {
-                        gpu_frame_start.as_ref().is_some_and(|start| {
-                            surface
-                                .gpu_timer
-                                .end_gpu(renderer.as_gles_renderer(), start)
-                        })
-                    } else {
-                        false
-                    };
-
                     let presentation_feedbacks =
                         niri.take_presentation_feedbacks(output, &res.states);
                     let fifo_barriers = niri.get_fifo_barriers(output);
@@ -2566,19 +2606,25 @@ impl Tty {
                             surface.last_cursor_fingerprint = next_cursor_fingerprint;
                             let cpu_total = get_monotonic_time().saturating_sub(redraw_start);
                             let output_state = niri.output_state.get_mut(output).unwrap();
-                            surface.submitted_sync_render_time = None;
-                            if gpu_ended {
-                                surface
-                                    .gpu_timer
-                                    .commit_pending(gpu_frame_start.unwrap(), cpu_total);
-                            } else if is_direct_scanout || (did_gpu_composite && needs_sync) {
-                                // Direct scanout runs no compositor GPU shaders, and `needs_sync`
-                                // already waited for GPU completion, so `cpu_total` is complete.
-                                // Hardware-cursor-only updates are intentionally skipped so they
-                                // do not flush compositing durations out of the sliding window.
+                            surface.submitted_timing = if is_direct_scanout
+                                || (did_gpu_composite && sync_wait.is_some() && !queue_was_busy)
+                            {
+                                // CPU wall time is complete when there was no composition or
+                                // we synchronously waited for it; no query needs collecting.
                                 output_state.frame_clock.record_render_time(cpu_total);
-                                surface.submitted_sync_render_time = Some(cpu_total);
-                            }
+                                SubmittedTiming::Cpu(cpu_total)
+                            } else if let Some(start) = gpu_frame {
+                                // A contended fence can wait for the other output too. Its
+                                // GPU work is already excluded by our start/end markers.
+                                let cpu_submit =
+                                    cpu_total.saturating_sub(sync_wait.unwrap_or_default());
+                                SubmittedTiming::GpuQuery(
+                                    surface.gpu_timer.commit_pending(start, cpu_submit),
+                                )
+                            } else {
+                                // Don't evict compositing samples with cursor-plane-only updates.
+                                SubmittedTiming::Unmeasured
+                            };
 
                             let new_state = RedrawState::WaitingForVBlank {
                                 redraw_needed: false,
@@ -2997,27 +3043,41 @@ impl Tty {
         let pointer_pos = niri
             .tablet_cursor_location
             .unwrap_or_else(|| pointer.current_location());
-        let Some((output, pos_within_output)) = niri.output_under(pointer_pos) else {
+        let Some((output, _)) = niri.output_under(pointer_pos) else {
             niri.queue_redraw_all();
             return;
         };
         let output = output.clone();
 
-        // On multi-monitor setups, fall back to normal redraw near output edges so a cursor
-        // straddling two outputs updates on both seamlessly.
-        let output_count = niri.global_space.outputs().count();
-        if output_count > 1 {
-            const EDGE_MARGIN: f64 = 64.0;
-            if let Some(geo) = niri.global_space.output_geometry(&output) {
-                if pos_within_output.x < EDGE_MARGIN
-                    || pos_within_output.y < EDGE_MARGIN
-                    || pos_within_output.x > f64::from(geo.size.w) - EDGE_MARGIN
-                    || pos_within_output.y > f64::from(geo.size.h) - EDGE_MARGIN
-                {
-                    niri.queue_redraw_all();
-                    return;
-                }
+        // A normal redraw is needed on neighboring outputs the cursor can straddle, and
+        // on any old CRTC whose hardware cursor must be cleared after a jump. An outer
+        // edge has no such neighbor and stays on the async move path.
+        let peers: Vec<_> = niri
+            .global_space
+            .outputs()
+            .filter(|&peer| {
+                peer != &output
+                    && (niri
+                        .global_space
+                        .output_geometry(peer)
+                        .is_some_and(|geo| cursor_margin_touches(pointer_pos, geo))
+                        || niri.outputs_overlapping_pointer.contains(peer)
+                        || peer
+                            .user_data()
+                            .get::<TtyOutputState>()
+                            .and_then(|state| {
+                                self.devices.get(&state.node)?.surfaces.get(&state.crtc)
+                            })
+                            .is_some_and(|surface| surface.last_cursor_fingerprint.is_some()))
+            })
+            .cloned()
+            .collect();
+        if !peers.is_empty() {
+            for peer in peers {
+                niri.queue_redraw(&peer);
             }
+            niri.queue_redraw(&output);
+            return;
         }
 
         let Some((fingerprint, element_location)) = compute_cursor_state(niri, &output) else {
@@ -3031,19 +3091,6 @@ impl Tty {
         };
         let node = tty_state.node;
         let crtc = tty_state.crtc;
-
-        // If another output still has a hardware cursor plane active, a normal redraw is needed to
-        // clear it on the previous output.
-        for (&dev_node, device) in &self.devices {
-            for (&dev_crtc, surface) in &device.surfaces {
-                if (dev_node != node || dev_crtc != crtc)
-                    && surface.last_cursor_fingerprint.is_some()
-                {
-                    niri.queue_redraw_all();
-                    return;
-                }
-            }
-        }
 
         let Some(device) = self.devices.get_mut(&node) else {
             niri.queue_redraw(&output);

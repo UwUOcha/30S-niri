@@ -49,6 +49,15 @@ pub struct ScheduledFrame {
     pub predicted_render_time: Duration,
 }
 
+/// Render timing for the frame being presented, not for an older frame whose query just retired.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RenderTimeSample {
+    #[default]
+    Unmeasured,
+    Measured(Duration),
+    InFlight,
+}
+
 /// Result of asking [`FrameClock`] when the next redraw should start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderSchedule {
@@ -208,7 +217,7 @@ impl FrameClock {
         &mut self,
         presentation_time: Duration,
         scheduled: Option<ScheduledFrame>,
-        actual_render_time: Option<Duration>,
+        actual_render_time: RenderTimeSample,
         vrr_at_submit: bool,
         is_async: bool,
     ) {
@@ -257,17 +266,19 @@ impl FrameClock {
         {
             let lateness = presentation_time - scheduled.target_presentation_time;
             let spike_threshold = (self.safety_margin / 2).max(MIN_SPIKE_OVERSHOOT);
-            let render_spike = actual_render_time.is_some_and(|actual| {
-                actual >= refresh_interval
-                    || actual.saturating_sub(scheduled.predicted_render_time) > spike_threshold
-            });
+            let render_spike = match actual_render_time {
+                RenderTimeSample::InFlight => true,
+                RenderTimeSample::Unmeasured => false,
+                RenderTimeSample::Measured(actual) => actual >= refresh_interval
+                    || actual.saturating_sub(scheduled.predicted_render_time) > spike_threshold,
+            };
 
             self.on_time_streak = 0;
 
             if render_spike {
                 // The frame's own render time spiked well past its prediction (or exceeded the
                 // entire refresh interval). Don't ratchet safety_margin upward for an unpredicted
-                // render spike — `record_render_time()` already updated the predictor, and a
+                // render spike (including a query that has not finished yet). A
                 // short immediate-render fallback covers any sustained load transition.
                 self.fallback_frames_remaining =
                     self.fallback_frames_remaining.max(INITIAL_FALLBACK_FRAMES);
@@ -501,7 +512,13 @@ mod tests {
         );
 
         // Phase known, but no render time sample yet -> still immediate.
-        clock.presented(Duration::from_millis(100), None, None, false, false);
+        clock.presented(
+            Duration::from_millis(100),
+            None,
+            RenderTimeSample::Unmeasured,
+            false,
+            false,
+        );
         assert_eq!(
             clock.render_schedule_at(Duration::from_millis(100)),
             RenderSchedule::Now
@@ -526,7 +543,7 @@ mod tests {
     fn fixed_refresh_mid_interval_and_late_commit() {
         let mut clock = FrameClock::new(Some(REFRESH_60HZ), false);
         let t0 = Duration::from_millis(100);
-        clock.presented(t0, None, None, false, false);
+        clock.presented(t0, None, RenderTimeSample::Unmeasured, false, false);
         clock.record_render_time(Duration::from_millis(1));
         // Initial margin at 60Hz is 1.5ms, so total lead = 2.5ms.
 
@@ -547,7 +564,7 @@ mod tests {
     fn early_vblank_schedules_correctly() {
         let mut clock = FrameClock::new(Some(REFRESH_240HZ), false);
         let t0 = Duration::from_millis(100);
-        clock.presented(t0, None, None, false, false);
+        clock.presented(t0, None, RenderTimeSample::Unmeasured, false, false);
         clock.record_render_time(Duration::from_micros(700));
 
         // Early vblank: now is 100us before last_presentation_time.
@@ -564,7 +581,7 @@ mod tests {
     fn vrr_immediate_when_idle_and_delayed_within_min_period() {
         let mut clock = FrameClock::new(Some(REFRESH_240HZ), true);
         let t0 = Duration::from_millis(100);
-        clock.presented(t0, None, None, true, false);
+        clock.presented(t0, None, RenderTimeSample::Unmeasured, true, false);
         clock.record_render_time(Duration::from_micros(700));
 
         // Within min refresh interval (0.5ms after t0): cannot flip before t0 + 4.167ms, so delay.
@@ -586,7 +603,7 @@ mod tests {
     fn margin_miss_widens_margin_and_engages_fallback_with_backoff() {
         let mut clock = FrameClock::new(Some(REFRESH_240HZ), false);
         let mut t = Duration::from_millis(100);
-        clock.presented(t, None, None, false, false);
+        clock.presented(t, None, RenderTimeSample::Unmeasured, false, false);
         let pred = Duration::from_micros(700);
         clock.record_render_time(pred);
 
@@ -598,7 +615,7 @@ mod tests {
         clock.presented(
             t,
             Some(sched(target, pred)),
-            Some(Duration::from_micros(750)),
+            RenderTimeSample::Measured(Duration::from_micros(750)),
             false,
             false,
         );
@@ -612,7 +629,7 @@ mod tests {
             assert!(clock.in_fallback());
             assert_eq!(clock.render_schedule_at(t), RenderSchedule::Now);
             t += REFRESH_240HZ;
-            clock.presented(t, None, None, false, false);
+            clock.presented(t, None, RenderTimeSample::Unmeasured, false, false);
         }
         assert!(!clock.in_fallback());
 
@@ -622,7 +639,7 @@ mod tests {
         clock.presented(
             t,
             Some(sched(target2, pred)),
-            Some(Duration::from_micros(750)),
+            RenderTimeSample::Measured(Duration::from_micros(750)),
             false,
             false,
         );
@@ -633,7 +650,7 @@ mod tests {
     fn render_spike_miss_does_not_ratchet_safety_margin() {
         let mut clock = FrameClock::new(Some(REFRESH_240HZ), false);
         let mut t = Duration::from_millis(100);
-        clock.presented(t, None, None, false, false);
+        clock.presented(t, None, RenderTimeSample::Unmeasured, false, false);
         let pred = Duration::from_micros(800);
         for _ in 0..6 {
             clock.record_render_time(pred);
@@ -646,7 +663,7 @@ mod tests {
             clock.record_render_time(spike);
             let target = t + REFRESH_240HZ;
             t += REFRESH_240HZ * 2;
-            clock.presented(t, Some(sched(target, pred)), Some(spike), false, false);
+            clock.presented(t, Some(sched(target, pred)), RenderTimeSample::Measured(spike), false, false);
 
             assert_eq!(clock.safety_margin(), initial_margin);
             assert_eq!(clock.last_miss_margin, None);
@@ -656,21 +673,57 @@ mod tests {
             for _ in 0..INITIAL_FALLBACK_FRAMES {
                 t += REFRESH_240HZ;
                 clock.record_render_time(pred);
-                clock.presented(t, None, Some(pred), false, false);
+                clock.presented(t, None, RenderTimeSample::Measured(pred), false, false);
             }
         }
+    }
+
+    #[test]
+    fn in_flight_query_does_not_spend_the_margin_miss_backoff() {
+        let mut clock = FrameClock::new(Some(REFRESH_240HZ), false);
+        let mut t = Duration::from_secs(1);
+        let pred = Duration::from_micros(800);
+        clock.presented(t, None, RenderTimeSample::Unmeasured, false, false);
+        let margin = clock.safety_margin();
+        for _ in 0..3 {
+            let frame = sched(t + REFRESH_240HZ, pred);
+            t += 2 * REFRESH_240HZ;
+            clock.presented(t, Some(frame), RenderTimeSample::InFlight, false, false);
+            assert_eq!(clock.safety_margin(), margin);
+            assert_eq!(clock.last_miss_margin, None);
+            assert_eq!(clock.fallback_frames_remaining, INITIAL_FALLBACK_FRAMES);
+            assert_eq!(clock.fallback_backoff, INITIAL_FALLBACK_FRAMES);
+        }
+
+        // Without an outstanding query the same slip still detects a margin miss.
+        let frame = sched(t + REFRESH_240HZ, pred);
+        clock.presented(
+            t + 2 * REFRESH_240HZ,
+            Some(frame),
+            RenderTimeSample::Unmeasured,
+            false,
+            false,
+        );
+        assert!(clock.safety_margin() > margin);
+        assert_eq!(clock.fallback_backoff, 2 * INITIAL_FALLBACK_FRAMES);
     }
 
     #[test]
     fn undelayed_late_frame_does_not_trigger_miss() {
         let mut clock = FrameClock::new(Some(REFRESH_240HZ), false);
         let t0 = Duration::from_millis(100);
-        clock.presented(t0, None, None, false, false);
+        clock.presented(t0, None, RenderTimeSample::Unmeasured, false, false);
         clock.record_render_time(Duration::from_micros(700));
         let margin_before = clock.safety_margin();
 
         // scheduled = None (e.g. client woke idle output 0.1ms before vblank) -> no miss.
-        clock.presented(t0 + REFRESH_240HZ * 2, None, None, false, false);
+        clock.presented(
+            t0 + REFRESH_240HZ * 2,
+            None,
+            RenderTimeSample::Unmeasured,
+            false,
+            false,
+        );
         assert_eq!(clock.safety_margin(), margin_before);
         assert!(!clock.in_fallback());
     }
@@ -679,7 +732,7 @@ mod tests {
     fn vrr_miss_detected_on_slip_past_min_period() {
         let mut clock = FrameClock::new(Some(REFRESH_240HZ), true);
         let t0 = Duration::from_millis(100);
-        clock.presented(t0, None, None, true, false);
+        clock.presented(t0, None, RenderTimeSample::Unmeasured, true, false);
         let pred = Duration::from_micros(700);
         clock.record_render_time(pred);
         let margin_before = clock.safety_margin();
@@ -689,7 +742,7 @@ mod tests {
         clock.presented(
             target + Duration::from_millis(1),
             Some(sched(target, pred)),
-            Some(pred),
+            RenderTimeSample::Measured(pred),
             true,
             false,
         );
@@ -701,7 +754,7 @@ mod tests {
     fn outlier_resistant_prediction_and_margin_decay() {
         let mut clock = FrameClock::new(Some(REFRESH_60HZ), false);
         let mut t = Duration::from_millis(100);
-        clock.presented(t, None, None, false, false);
+        clock.presented(t, None, RenderTimeSample::Unmeasured, false, false);
 
         for _ in 0..4 {
             clock.record_render_time(Duration::from_micros(800));
@@ -746,7 +799,7 @@ mod tests {
             clock.presented(
                 t,
                 Some(sched(target, Duration::from_millis(2))),
-                Some(Duration::from_micros(800)),
+                RenderTimeSample::Measured(Duration::from_micros(800)),
                 false,
                 false,
             );
@@ -759,7 +812,7 @@ mod tests {
     fn idle_wakeup_renders_immediately_while_video_cadence_defers() {
         let mut clock = FrameClock::new(Some(REFRESH_240HZ), false);
         let t0 = Duration::from_millis(100);
-        clock.presented(t0, None, None, false, false);
+        clock.presented(t0, None, RenderTimeSample::Unmeasured, false, false);
         clock.record_render_time(Duration::from_micros(700));
 
         // 24 fps cadence (~41.7 ms gap) still defers cleanly.
@@ -783,7 +836,7 @@ mod tests {
     fn async_and_vrr_toggle_do_not_trigger_false_miss() {
         let mut clock = FrameClock::new(Some(REFRESH_240HZ), false);
         let t0 = Duration::from_millis(100);
-        clock.presented(t0, None, None, false, false);
+        clock.presented(t0, None, RenderTimeSample::Unmeasured, false, false);
         let pred = Duration::from_micros(700);
         clock.record_render_time(pred);
         let margin_before = clock.safety_margin();
@@ -793,7 +846,7 @@ mod tests {
         clock.presented(
             t0 + REFRESH_240HZ * 3,
             Some(sched(target, pred)),
-            Some(pred),
+            RenderTimeSample::Measured(pred),
             false,
             true,
         );
@@ -805,7 +858,7 @@ mod tests {
         clock.presented(
             t0 + REFRESH_240HZ * 5,
             Some(sched(target, pred)),
-            Some(pred),
+            RenderTimeSample::Measured(pred),
             false,
             false,
         );
@@ -817,28 +870,34 @@ mod tests {
     fn decay_slows_down_near_last_miss_margin_and_expires() {
         let mut clock = FrameClock::new(Some(REFRESH_60HZ), false);
         let mut t = Duration::from_millis(100);
-        clock.presented(t, None, None, false, false);
+        clock.presented(t, None, RenderTimeSample::Unmeasured, false, false);
         let pred = Duration::from_millis(1);
         clock.record_render_time(pred);
 
         // Margin miss at initial 1.5ms margin -> bumps by 1.5ms to 3.0ms, records floor = 1.5ms.
         let target = t + REFRESH_60HZ;
         t += REFRESH_60HZ * 2;
-        clock.presented(t, Some(sched(target, pred)), Some(pred), false, false);
+        clock.presented(
+            t,
+            Some(sched(target, pred)),
+            RenderTimeSample::Measured(pred),
+            false,
+            false,
+        );
         let after_miss = clock.safety_margin();
         assert_eq!(clock.last_miss_margin, Some(Duration::from_micros(1_500)));
 
         // Drain fallback.
         for _ in 0..INITIAL_FALLBACK_FRAMES {
             t += REFRESH_60HZ;
-            clock.presented(t, None, Some(pred), false, false);
+            clock.presented(t, None, RenderTimeSample::Measured(pred), false, false);
         }
 
         // Far above miss floor (3.0ms > 1.5ms + 0.3ms): 120 frames (2s at 60Hz) decays by 100us.
         for _ in 0..120 {
             let tgt = t + REFRESH_60HZ;
             t = tgt;
-            clock.presented(t, Some(sched(tgt, pred)), Some(pred), false, false);
+            clock.presented(t, Some(sched(tgt, pred)), RenderTimeSample::Measured(pred), false, false);
         }
         assert_eq!(clock.safety_margin(), after_miss - MARGIN_DECAY_STEP);
 
@@ -849,13 +908,19 @@ mod tests {
         for _ in 0..120 {
             let tgt = t + REFRESH_60HZ;
             t = tgt;
-            clock.presented(t, Some(sched(tgt, pred)), Some(pred), false, false);
+            clock.presented(t, Some(sched(tgt, pred)), RenderTimeSample::Measured(pred), false, false);
         }
         assert_eq!(clock.safety_margin(), Duration::from_micros(1_700));
 
         // After MISS_FLOOR_EXPIRY of miss-free wall time, the hysteresis floor expires cleanly.
         t += MISS_FLOOR_EXPIRY;
-        clock.presented(t, Some(sched(t, pred)), Some(pred), false, false);
+        clock.presented(
+            t,
+            Some(sched(t, pred)),
+            RenderTimeSample::Measured(pred),
+            false,
+            false,
+        );
         assert_eq!(clock.last_miss_margin, None);
         assert_eq!(clock.last_miss_time, None);
     }

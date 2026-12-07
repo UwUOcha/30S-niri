@@ -40,6 +40,7 @@ pub mod gpu_timer;
 pub mod gradient_fade_texture;
 pub mod memory;
 pub mod offscreen;
+pub(crate) mod on_render;
 pub mod primary_gpu_texture;
 pub mod render_elements;
 pub mod renderer;

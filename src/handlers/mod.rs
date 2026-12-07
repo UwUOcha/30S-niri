@@ -235,8 +235,7 @@ impl PointerConstraintsHandler for State {
 
         // Redraw to update the cursor position if it's visible.
         if self.niri.pointer_visibility.is_visible() {
-            // FIXME: redraw only outputs overlapping the cursor.
-            self.niri.queue_redraw_all();
+            self.niri.queue_redraw_at_cursor();
         }
     }
 }

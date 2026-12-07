@@ -465,8 +465,10 @@ pub struct Niri {
     /// Used for limiting the notify to once per iteration, so that it's not spammed with high
     /// resolution mice.
     pub notified_activity_this_iteration: bool,
-    /// Whether the pointer moved this event loop iteration and needs a cursor plane update or redraw.
+    /// Whether the pointer moved this event loop iteration and needs a cursor plane update or
+    /// redraw.
     pub cursor_move_pending: bool,
+    cursor_redraw_pending: bool,
     pub pointer_inside_hot_corner: bool,
     pub pointer_constraint_position_hint: Option<Point<f64, Logical>>,
     pub tablet_cursor_location: Option<Point<f64, Logical>>,
@@ -761,26 +763,55 @@ pub struct PendingMruCommit {
     stamp: Duration,
 }
 
+/// Conservative logical hotspot footprint used along with the actual cursor and DnD surface bounds.
+pub(crate) fn cursor_margin_touches(
+    pos: Point<f64, Logical>,
+    output: Rectangle<i32, Logical>,
+) -> bool {
+    const MARGIN: f64 = 64.;
+    let area = Rectangle::new(
+        pos - Point::from((MARGIN, MARGIN)),
+        (2. * MARGIN, 2. * MARGIN).into(),
+    );
+    area.overlaps_or_touches(output.to_f64())
+}
+
 impl RedrawState {
-    fn queue_redraw(self) -> Self {
+    fn ready_to_render(&self, allows_tearing: impl FnOnce() -> bool) -> bool {
         match self {
-            RedrawState::Idle => RedrawState::Queued {
-                immediate: false,
-                scheduled_frame: None,
-            },
-            RedrawState::WaitingForEstimatedVBlank(token) => {
-                RedrawState::WaitingForEstimatedVBlankAndQueued(token)
+            Self::Queued { .. } | Self::WaitingForEstimatedVBlankAndQueued(_) => true,
+            Self::WaitingForRenderTimer { .. } => allows_tearing(),
+            _ => false,
+        }
+    }
+
+    fn cancel_render_timer(&mut self) -> Option<RegistrationToken> {
+        let Self::WaitingForRenderTimer { token, .. } = *self else {
+            return None;
+        };
+        *self = Self::Queued {
+            immediate: true,
+            scheduled_frame: None,
+        };
+        Some(token)
+    }
+
+    fn queue_redraw(&mut self) {
+        match self {
+            Self::Idle => {
+                *self = Self::Queued {
+                    immediate: false,
+                    scheduled_frame: None,
+                }
             }
-
-            // A redraw is already queued or scheduled for the upcoming render deadline.
-            value @ (RedrawState::Queued { .. }
-            | RedrawState::WaitingForEstimatedVBlankAndQueued(_)
-            | RedrawState::WaitingForRenderTimer { .. }) => value,
-
-            // We're waiting for VBlank, request a redraw afterwards.
-            RedrawState::WaitingForVBlank { .. } => RedrawState::WaitingForVBlank {
-                redraw_needed: true,
-            },
+            Self::WaitingForEstimatedVBlank(token) => {
+                *self = Self::WaitingForEstimatedVBlankAndQueued(*token);
+            }
+            Self::WaitingForVBlank { redraw_needed } => *redraw_needed = true,
+            // Already queued. At dispatch, recheck tearing before honoring a render timer.
+            Self::Queued { .. }
+            | Self::WaitingForEstimatedVBlankAndQueued(_)
+            | Self::WaitingForRenderTimer { .. } => (),
         }
     }
 }
@@ -909,6 +940,10 @@ impl State {
         // build up (the 1 second frame callback timer will call this line).
         self.niri.advance_animations();
 
+        // A late pointer warp during refresh may have invalidated the footprint again.
+        if self.niri.cursor_redraw_pending {
+            self.niri.refresh_pointer_outputs();
+        }
         if self.niri.cursor_move_pending {
             self.niri.cursor_move_pending = false;
             self.backend.handle_cursor_move(&mut self.niri);
@@ -3173,6 +3208,7 @@ impl Niri {
             pointer_inactivity_timer_got_reset: false,
             notified_activity_this_iteration: false,
             cursor_move_pending: false,
+            cursor_redraw_pending: false,
             pointer_inside_hot_corner: false,
             pointer_constraint_position_hint: None,
             tablet_cursor_location: None,
@@ -4359,14 +4395,14 @@ impl Niri {
     /// Schedules an immediate redraw on all outputs if one is not already scheduled.
     pub fn queue_redraw_all(&mut self) {
         for state in self.output_state.values_mut() {
-            state.redraw_state = mem::take(&mut state.redraw_state).queue_redraw();
+            state.redraw_state.queue_redraw();
         }
     }
 
     /// Schedules an immediate redraw if one is not already scheduled.
     pub fn queue_redraw(&mut self, output: &Output) {
         let state = self.output_state.get_mut(output).unwrap();
-        state.redraw_state = mem::take(&mut state.redraw_state).queue_redraw();
+        state.redraw_state.queue_redraw();
     }
 
     pub fn redraw_queued_outputs(&mut self, backend: &mut Backend) {
@@ -4375,13 +4411,23 @@ impl Niri {
         let monitors_active = self.monitors_active && backend.is_active();
         let force_tearing = self.config.borrow().debug.force_tearing;
 
-        while let Some((output, _)) = self.output_state.iter().find(|(_, state)| {
-            matches!(
-                state.redraw_state,
-                RedrawState::Queued { .. } | RedrawState::WaitingForEstimatedVBlankAndQueued(_)
-            )
+        let mut shared_gpu_busy = false;
+        while let Some((output, _)) = self.output_state.iter().find(|(output, state)| {
+            state
+                .redraw_state
+                .ready_to_render(|| force_tearing || self.output_allows_tearing(output))
         }) {
             let output = output.clone();
+            // The async hint or fullscreen eligibility can change after the timer was armed.
+            if let Some(token) = self
+                .output_state
+                .get_mut(&output)
+                .unwrap()
+                .redraw_state
+                .cancel_render_timer()
+            {
+                self.event_loop.remove(token);
+            }
 
             let can_defer = monitors_active
                 && matches!(
@@ -4426,7 +4472,7 @@ impl Niri {
             }
 
             trace!("redrawing output");
-            self.redraw(backend, &output);
+            self.redraw(backend, &output, &mut shared_gpu_busy);
 
             let state = self.output_state.get(&output).unwrap();
             if matches!(state.redraw_state, RedrawState::Idle) {
@@ -4827,7 +4873,49 @@ impl Niri {
         None
     }
 
+    /// Coalesce cursor commits and tablet motion until the exact (possibly offset or very
+    /// large) surface bounds are refreshed, before this turn's redraw dispatch.
+    pub fn queue_redraw_at_cursor(&mut self) {
+        self.cursor_redraw_pending = true;
+    }
+
     pub fn refresh_pointer_outputs(&mut self) {
+        let redraw = mem::take(&mut self.cursor_redraw_pending);
+        if redraw {
+            // Damage the old footprint too (warp, shrinking cursor, disappearing DnD icon).
+            for output in &self.outputs_overlapping_pointer {
+                if let Some(state) = self.output_state.get_mut(output) {
+                    state.redraw_state.queue_redraw();
+                }
+            }
+        }
+
+        self.update_pointer_outputs();
+        if redraw {
+            let pos = self
+                .tablet_cursor_location
+                .unwrap_or_else(|| self.seat.get_pointer().unwrap().current_location());
+            let mut found = false;
+            for (output, state) in &mut self.output_state {
+                if self.outputs_overlapping_pointer.contains(output)
+                    || self
+                        .global_space
+                        .output_geometry(output)
+                        .is_some_and(|geo| cursor_margin_touches(pos, geo))
+                {
+                    state.redraw_state.queue_redraw();
+                    found = true;
+                }
+            }
+            if !found {
+                if let Some(output) = self.layout.active_output().cloned() {
+                    self.queue_redraw(&output);
+                }
+            }
+        }
+    }
+
+    fn update_pointer_outputs(&mut self) {
         self.outputs_overlapping_pointer.clear();
 
         if !self.pointer_visibility.is_visible() {
@@ -4987,9 +5075,9 @@ impl Niri {
 
                     // Check the cursor image itself.
                     if !overlaps {
-                        // For simplicity, we always use frame 0 for this computation. Let's hope
-                        // the hotspot doesn't change between frames.
-                        let frame = &cursor.frames()[0];
+                        // Match the footprint used by render_pointer(), even for an animated
+                        // cursor whose hotspot or size changes between frames.
+                        let (_, frame) = cursor.frame(self.start_time.elapsed().as_millis() as u32);
                         let hotspot = XCursor::hotspot(frame).to_logical(cursor_scale);
 
                         // Rounding matching render_pointer().
@@ -5760,7 +5848,7 @@ impl Niri {
         }
     }
 
-    fn redraw(&mut self, backend: &mut Backend, output: &Output) {
+    fn redraw(&mut self, backend: &mut Backend, output: &Output, shared_gpu_busy: &mut bool) {
         let _span = tracy_client::span!("Niri::redraw");
         let redraw_start = get_monotonic_time();
 
@@ -5815,6 +5903,7 @@ impl Niri {
                 target_presentation_time,
                 scheduled_frame,
                 redraw_start,
+                shared_gpu_busy,
             );
         } else {
             // Keep estimated VBlank timer from queueing unnecessary redraws during animations.

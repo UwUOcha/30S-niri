@@ -477,8 +477,7 @@ impl CompositorHandler for State {
                 });
             }
 
-            // FIXME: granular redraws for cursors.
-            self.niri.queue_redraw_all();
+            self.niri.queue_redraw_at_cursor();
             return;
         }
 
@@ -501,8 +500,7 @@ impl CompositorHandler for State {
                 });
             }
 
-            // FIXME: granular redraws for cursors.
-            self.niri.queue_redraw_all();
+            self.niri.queue_redraw_at_cursor();
             return;
         }
 

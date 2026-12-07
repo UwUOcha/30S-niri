@@ -1328,7 +1328,9 @@ mod tests {
     use smithay::backend::renderer::element::texture::{TextureBuffer, TextureRenderElement};
     use smithay::backend::renderer::element::Kind;
     use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
-    use smithay::backend::renderer::{Bind as _, Color32F, ExportMem as _, ImportMem as _, Renderer as _};
+    use smithay::backend::renderer::{
+        Bind as _, Color32F, ExportMem as _, ImportMem as _, Renderer as _,
+    };
     use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
     use super::*;

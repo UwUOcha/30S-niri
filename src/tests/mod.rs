@@ -12,6 +12,7 @@ mod commit_timing;
 mod floating;
 mod fullscreen;
 mod layer_shell;
+mod output_redraw;
 mod remove_output;
 mod transactions;
 mod virtual_pointer;

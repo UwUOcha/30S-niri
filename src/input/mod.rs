@@ -4065,9 +4065,8 @@ impl State {
             self.niri.tablet_cursor_location = Some(pos);
         }
 
-        // Redraw to update the cursor position.
-        // FIXME: redraw only outputs overlapping the cursor.
-        self.niri.queue_redraw_all();
+        // Redraw the old and new tablet cursor footprints.
+        self.niri.queue_redraw_at_cursor();
     }
 
     fn on_tablet_tool_tip<I: InputBackend>(&mut self, event: I::TabletToolTipEvent)

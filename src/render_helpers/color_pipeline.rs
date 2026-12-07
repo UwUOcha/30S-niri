@@ -339,6 +339,7 @@ impl LinearSceneBuffer {
         clear_color: Color32F,
         output_color: &OutputColorState,
         frame_index: u32,
+        on_render: &mut impl FnMut(&mut R),
     ) -> Result<RenderOutputResult<'d>, OutputDamageTrackerError<R::Error>>
     where
         R: FinalizeDmabufRenderer + smithay::backend::renderer::Bind<GlesTexture>,
@@ -416,13 +417,15 @@ impl LinearSceneBuffer {
         activate_linear_color_pipeline(renderer.as_gles_renderer(), output_color_arc);
         let render_res = {
             match renderer.bind(scene_tex) {
-                Ok(mut scene_fb) => damage_tracker.render_output_for_postprocess(
+                Ok(mut scene_fb) => super::on_render::render_output(
+                    damage_tracker,
                     renderer,
                     &mut scene_fb,
                     scene_age,
                     elements,
                     clear_color,
                     finalize_changed.then_some(full_output_rect),
+                    on_render,
                 ),
                 Err(err) => Err(OutputDamageTrackerError::Rendering(err)),
             }
@@ -481,6 +484,8 @@ impl LinearSceneBuffer {
         // Pass 2: Output Finalize — encode linear FP16 scene -> PQ / SDR + TPDF IGN dithering.
         let fin_uniforms = finalize_color_uniforms(&fin_params);
 
+        // The finalize parameters alone can change without damage to the scene pass.
+        on_render(renderer);
         let finalize_sync = renderer
             .render_finalize_pass(
                 self.texture.as_ref().unwrap(),
