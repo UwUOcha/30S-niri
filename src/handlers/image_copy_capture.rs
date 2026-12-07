@@ -26,6 +26,7 @@ use smithay::wayland::shm;
 use wayland_backend::server::Credentials;
 
 use crate::niri::{Niri, State};
+use crate::render_helpers::color_pipeline::CaptureSceneTracker;
 use crate::render_helpers::CaptureBuffer;
 use crate::utils::{get_credentials_for_client, CastSessionId, CastStreamId};
 use crate::window::mapped::{Mapped, MappedId};
@@ -34,6 +35,7 @@ use crate::window::mapped::{Mapped, MappedId};
 pub struct ImageCopySession {
     pub session: Session,
     pub damage_tracker: OutputDamageTracker,
+    pub capture_scene: CaptureSceneTracker,
     /// Frame waiting for output damage.
     pub pending_frame: Option<Frame>,
     /// Cast session id, shared with the cursor session of the same source.
@@ -335,6 +337,7 @@ impl ImageCopyCaptureHandler for State {
         self.niri.image_copy_sessions.push(ImageCopySession {
             session,
             damage_tracker,
+            capture_scene: CaptureSceneTracker::new(),
             pending_frame: None,
             session_id,
             stream_id: CastStreamId::next(),

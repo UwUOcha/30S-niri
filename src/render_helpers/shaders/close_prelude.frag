@@ -20,3 +20,8 @@ uniform float niri_random_seed;
 uniform float niri_alpha;
 uniform float niri_scale;
 
+uniform float niri_linear_input;
+uniform float niri_linear_output;
+uniform mat3 niri_srgb_to_target;
+uniform vec4 niri_sdr_params;
+

@@ -45,7 +45,8 @@ impl Shaders {
             renderer,
             concat!(
                 include_str!("border.frag"),
-                include_str!("rounding_alpha.frag")
+                include_str!("rounding_alpha.frag"),
+                include_str!("ui_color.glsl"),
             ),
             &[
                 UniformName::new("colorspace", UniformType::_1f),
@@ -61,6 +62,7 @@ impl Shaders {
                 UniformName::new("border_width", UniformType::_1f),
                 UniformName::new("niri_linear_output", UniformType::_1f),
                 UniformName::new("niri_srgb_to_target", UniformType::Matrix3x3),
+                UniformName::new("niri_sdr_params", UniformType::_4f),
             ],
             &[],
         )
@@ -73,7 +75,8 @@ impl Shaders {
             renderer,
             concat!(
                 include_str!("shadow.frag"),
-                include_str!("rounding_alpha.frag")
+                include_str!("rounding_alpha.frag"),
+                include_str!("ui_color.glsl"),
             ),
             &[
                 UniformName::new("shadow_color", UniformType::_4f),
@@ -86,6 +89,7 @@ impl Shaders {
                 UniformName::new("window_corner_radius", UniformType::_4f),
                 UniformName::new("niri_linear_output", UniformType::_1f),
                 UniformName::new("niri_srgb_to_target", UniformType::Matrix3x3),
+                UniformName::new("niri_sdr_params", UniformType::_4f),
             ],
             &[],
         )
@@ -152,6 +156,7 @@ impl Shaders {
                     UniformName::new("vibrancy_darkness", UniformType::_1f),
                     UniformName::new("niri_linear_input", UniformType::_1f),
                     UniformName::new("niri_linear_output", UniformType::_1f),
+                    UniformName::new("niri_sdr_eotf", UniformType::_1f),
                     UniformName::new("bg_color", UniformType::_4f),
                 ],
             )
@@ -249,11 +254,16 @@ impl Shaders {
 
         let gradient_fade = renderer
             .compile_custom_texture_shader(
-                include_str!("gradient_fade.frag"),
+                concat!(
+                    include_str!("gradient_fade.frag"),
+                    "\n",
+                    include_str!("ui_color.glsl"),
+                ),
                 &[
                     UniformName::new("cutoff", UniformType::_2f),
                     UniformName::new("niri_linear_output", UniformType::_1f),
                     UniformName::new("niri_srgb_to_target", UniformType::Matrix3x3),
+                    UniformName::new("niri_sdr_params", UniformType::_4f),
                 ],
             )
             .map_err(|err| {
@@ -406,6 +416,7 @@ fn compile_close_program(
     let mut program = include_str!("close_prelude.frag").to_string();
     program.push_str(src);
     program.push_str(include_str!("close_epilogue.frag"));
+    program.push_str(include_str!("ui_color.glsl"));
 
     ShaderProgram::compile(
         renderer,
@@ -417,6 +428,10 @@ fn compile_close_program(
             UniformName::new("niri_progress", UniformType::_1f),
             UniformName::new("niri_clamped_progress", UniformType::_1f),
             UniformName::new("niri_random_seed", UniformType::_1f),
+            UniformName::new("niri_linear_input", UniformType::_1f),
+            UniformName::new("niri_linear_output", UniformType::_1f),
+            UniformName::new("niri_srgb_to_target", UniformType::Matrix3x3),
+            UniformName::new("niri_sdr_params", UniformType::_4f),
         ],
         &["niri_tex"],
     )

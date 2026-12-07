@@ -102,10 +102,14 @@ impl RenderElement<GlesRenderer> for GradientFadeTextureRenderElement {
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), GlesError> {
-        let linear_output_color = frame
+        let output_color = frame
             .color_context()
-            .and_then(|c| c.downcast_ref::<OutputColorState>())
-            .map(|out| rgb_to_rgb_matrix(Primaries::SRGB, out.target_primaries, true));
+            .and_then(|c| c.downcast_ref::<OutputColorState>());
+        let linear_output_color =
+            output_color.map(|out| rgb_to_rgb_matrix(Primaries::SRGB, out.target_primaries, true));
+        let sdr_params = output_color
+            .map(OutputColorState::ui_sdr_shader_params)
+            .unwrap_or([0.0, 0.0, 1.0, 0.0]);
         let uniforms = vec![
             Uniform::new("cutoff", self.cutoff),
             Uniform::new(
@@ -120,6 +124,7 @@ impl RenderElement<GlesRenderer> for GradientFadeTextureRenderElement {
                 "niri_srgb_to_target",
                 linear_output_color.unwrap_or(Mat3::IDENTITY),
             ),
+            Uniform::new("niri_sdr_params", sdr_params),
         ];
         frame.override_default_tex_program(self.program.0.clone(), uniforms);
         RenderElement::<GlesRenderer>::draw(

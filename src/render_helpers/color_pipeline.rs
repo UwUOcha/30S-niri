@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use anyhow::Context as _;
 use glam::Mat3;
@@ -12,14 +13,14 @@ use smithay::backend::renderer::damage::{
 use smithay::backend::renderer::element::scanout_color::PlaneColorTransform;
 use smithay::backend::renderer::element::{RenderElement, RenderElementStates};
 use smithay::backend::renderer::gles::{
-    GlesRenderer, GlesTarget, GlesTexProgram, GlesTexture, Uniform,
+    GlesFrame, GlesRenderer, GlesTarget, GlesTexProgram, GlesTexture, Uniform,
 };
 use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::{
     Bind as _, Color32F, ContextId, Frame as _, Offscreen as _, Renderer as _,
 };
 use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as ContentType;
-use smithay::utils::{Buffer, Physical, Rectangle, Size, Transform};
+use smithay::utils::{Buffer, Physical, Rectangle, Scale, Size, Transform};
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::content_type::ContentTypeSurfaceCachedState;
 
@@ -252,13 +253,14 @@ pub fn with_optional_linear_color_pipeline<R>(
     }
 }
 
-/// Compact key identifying the linear scene parameters; if any of these change, the persistent
-/// FP16 scene texture is invalidated (`scene_age = 0`) so the whole frame re-renders cleanly.
+/// Compact key identifying the linear scene parameters; if any of these change, cached FP16
+/// scene/offscreen/effect textures are invalidated so the frame re-renders cleanly.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct LinearSceneKey {
+pub struct LinearSceneKey {
     hdr_active: bool,
     target_primaries: crate::color::Primaries,
     max_luminance_bits: u32,
+    target_max_nits_bits: u32,
     min_luminance_bits: u32,
     sdr_max_luminance_bits: u32,
     sdr_min_luminance_bits: u32,
@@ -267,17 +269,269 @@ pub(super) struct LinearSceneKey {
 }
 
 impl LinearSceneKey {
-    pub(super) fn from_output(out: &OutputColorState) -> Self {
+    pub fn from_output(out: &OutputColorState) -> Self {
         Self {
             hdr_active: out.hdr_active,
             target_primaries: out.target_primaries,
             max_luminance_bits: out.max_luminance.to_bits(),
+            target_max_nits_bits: out.target_max_nits().to_bits(),
             min_luminance_bits: out.min_luminance.to_bits(),
             sdr_max_luminance_bits: out.sdr_max_luminance.to_bits(),
             sdr_min_luminance_bits: out.sdr_min_luminance.to_bits(),
             sdr_eotf: out.sdr_eotf,
             sdr_saturation_bits: out.sdr_saturation.to_bits(),
         }
+    }
+
+    pub fn from_renderer(renderer: &GlesRenderer) -> Option<Self> {
+        renderer
+            .color_context()
+            .and_then(|c| c.downcast_ref::<OutputColorState>())
+            .map(Self::from_output)
+    }
+
+    pub fn from_frame(frame: &GlesFrame<'_, '_>) -> Option<Self> {
+        frame
+            .color_context()
+            .and_then(|c| c.downcast_ref::<OutputColorState>())
+            .map(Self::from_output)
+    }
+}
+
+static NEXT_CAPTURE_SCENE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Per-capture-session identity paired with an `OutputDamageTracker` so the shared
+/// `CaptureSceneCache` can retain an incremental FP16 scene texture across frames without ever
+/// serving stale pixels when damage tracking resets or multiple capture consumers run concurrently.
+#[derive(Debug)]
+pub struct CaptureSceneTracker {
+    id: u64,
+    generation: u64,
+    alive: Arc<()>,
+}
+
+impl Default for CaptureSceneTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CaptureSceneTracker {
+    pub fn new() -> Self {
+        Self {
+            id: NEXT_CAPTURE_SCENE_ID.fetch_add(1, Ordering::Relaxed),
+            generation: 0,
+            alive: Arc::new(()),
+        }
+    }
+
+    /// Invalidates any cached FP16 scene contents for this tracker (forcing `age = 0` on the next
+    /// capture while still allowing the underlying VRAM texture to be reused).
+    pub fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn owner(&self) -> CaptureSceneOwner {
+        CaptureSceneOwner {
+            id: self.id,
+            generation: self.generation,
+            alive: Arc::downgrade(&self.alive),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CaptureSceneOwner {
+    id: u64,
+    generation: u64,
+    alive: Weak<()>,
+}
+
+impl CaptureSceneOwner {
+    fn matches_identity(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+
+    fn matches_generation(&self, other: &Self) -> bool {
+        self.id == other.id && self.generation == other.generation
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.strong_count() > 0
+    }
+}
+
+const MAX_CAPTURE_SCENE_SLOTS: usize = 4;
+
+struct CaptureSceneSlot {
+    owner: Option<CaptureSceneOwner>,
+    texture: GlesTexture,
+    context_id: ContextId<GlesTexture>,
+    size: Size<i32, Buffer>,
+    scale: Scale<f64>,
+    transform: Transform,
+    key: Option<LinearSceneKey>,
+    has_valid_scene: bool,
+}
+
+#[derive(Default)]
+struct CaptureSceneCache(RefCell<Vec<CaptureSceneSlot>>);
+
+impl CaptureSceneCache {
+    fn prune_dead(slots: &mut Vec<CaptureSceneSlot>) {
+        // Release owned slots whose capture session ended; keep at most one unowned scratch slot
+        // alive so repeated screenshots/pick-color calls stay warm without pinning old full-screen
+        // screencast textures forever.
+        let mut kept_scratch = false;
+        slots.retain(|slot| {
+            if let Some(owner) = &slot.owner {
+                owner.is_alive()
+            } else if !kept_scratch {
+                kept_scratch = true;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn take_scratch(
+        renderer: &mut GlesRenderer,
+        buf_size: Size<i32, Buffer>,
+    ) -> Result<CaptureSceneSlot, smithay::backend::renderer::gles::GlesError> {
+        let gles_ctx_id = renderer.context_id();
+        let existing = {
+            let cache = renderer
+                .egl_context()
+                .user_data()
+                .get_or_insert(CaptureSceneCache::default);
+            let mut slots = cache.0.borrow_mut();
+            Self::prune_dead(&mut slots);
+
+            // Prefer an unowned scratch slot with matching size so active damage-tracked capture
+            // sessions keep their incremental FP16 scene intact.
+            if let Some(idx) = slots.iter().position(|s| {
+                s.owner.is_none() && s.size == buf_size && s.context_id == gles_ctx_id
+            }) {
+                Some(slots.remove(idx))
+            } else if let Some(idx) = slots.iter().position(|s| s.owner.is_none()) {
+                // Drop mismatched unowned scratch before allocating a new one.
+                slots.remove(idx);
+                None
+            } else {
+                if slots.len() >= MAX_CAPTURE_SCENE_SLOTS {
+                    slots.pop();
+                }
+                None
+            }
+        };
+
+        if let Some(mut slot) = existing {
+            slot.has_valid_scene = false;
+            slot.key = None;
+            return Ok(slot);
+        }
+
+        let texture = renderer.create_buffer(Fourcc::Abgr16161616f, buf_size)?;
+        Ok(CaptureSceneSlot {
+            owner: None,
+            texture,
+            context_id: gles_ctx_id,
+            size: buf_size,
+            scale: Scale::from(1.0),
+            transform: Transform::Normal,
+            key: None,
+            has_valid_scene: false,
+        })
+    }
+
+    fn take_for_owner(
+        renderer: &mut GlesRenderer,
+        owner: Option<&CaptureSceneOwner>,
+        buf_size: Size<i32, Buffer>,
+        scale: Scale<f64>,
+        transform: Transform,
+        key: &LinearSceneKey,
+    ) -> Result<(CaptureSceneSlot, bool), smithay::backend::renderer::gles::GlesError> {
+        let Some(owner) = owner else {
+            return Self::take_scratch(renderer, buf_size).map(|slot| (slot, false));
+        };
+
+        let gles_ctx_id = renderer.context_id();
+        let existing = {
+            let cache = renderer
+                .egl_context()
+                .user_data()
+                .get_or_insert(CaptureSceneCache::default);
+            let mut slots = cache.0.borrow_mut();
+            Self::prune_dead(&mut slots);
+
+            if let Some(idx) = slots
+                .iter()
+                .position(|s| s.owner.as_ref().is_some_and(|o| o.matches_identity(owner)))
+            {
+                let slot = slots.remove(idx);
+                if slot.size == buf_size && slot.context_id == gles_ctx_id {
+                    Some(slot)
+                } else {
+                    None
+                }
+            } else if let Some(idx) = slots.iter().position(|s| {
+                s.owner.is_none() && s.size == buf_size && s.context_id == gles_ctx_id
+            }) {
+                // Adopt an idle unowned scratch texture of the exact right size.
+                Some(slots.remove(idx))
+            } else {
+                if slots.len() >= MAX_CAPTURE_SCENE_SLOTS {
+                    slots.pop();
+                }
+                None
+            }
+        };
+
+        if let Some(mut slot) = existing {
+            let incremental_ok = slot.has_valid_scene
+                && slot
+                    .owner
+                    .as_ref()
+                    .is_some_and(|o| o.matches_generation(owner))
+                && slot.scale == scale
+                && slot.transform == transform
+                && slot.key.as_ref() == Some(key);
+            slot.owner = Some(owner.clone());
+            if !incremental_ok {
+                slot.has_valid_scene = false;
+            }
+            return Ok((slot, incremental_ok));
+        }
+
+        let texture = renderer.create_buffer(Fourcc::Abgr16161616f, buf_size)?;
+        Ok((
+            CaptureSceneSlot {
+                owner: Some(owner.clone()),
+                texture,
+                context_id: gles_ctx_id,
+                size: buf_size,
+                scale,
+                transform,
+                key: None,
+                has_valid_scene: false,
+            },
+            false,
+        ))
+    }
+
+    fn put_back(renderer: &GlesRenderer, slot: CaptureSceneSlot) {
+        let cache = renderer
+            .egl_context()
+            .user_data()
+            .get_or_insert(CaptureSceneCache::default);
+        let mut slots = cache.0.borrow_mut();
+        Self::prune_dead(&mut slots);
+        while slots.len() >= MAX_CAPTURE_SCENE_SLOTS {
+            slots.pop();
+        }
+        slots.insert(0, slot);
     }
 }
 
@@ -587,10 +841,10 @@ impl FinalizeDmabufRenderer for TtyRenderer<'_> {
     }
 }
 
-/// Renders elements through a temporary linear FP16 texture and finalizes them into an SDR
-/// `GlesTarget` matching `sdr_output` (used by screenshots, screencasts, `wlr-screencopy`, and
-/// screen transitions whenever HDR, `linear-compositing`, or WCG surfaces are active so captures
-/// match the live screen and BT.2390 tone-map HDR surfaces cleanly to SDR).
+/// Renders elements through a reusable linear FP16 scratch texture and finalizes them into a
+/// `GlesTarget` matching `capture_output` (used by screenshots, `pick-color`, and screen
+/// transitions whenever HDR, `linear-compositing`, or WCG surfaces are active so captures match
+/// the live screen and BT.2390 tone-map HDR surfaces cleanly to SDR).
 pub fn render_elements_tonemapped_to_sdr(
     renderer: &mut GlesRenderer,
     target: &mut GlesTarget<'_>,
@@ -598,7 +852,7 @@ pub fn render_elements_tonemapped_to_sdr(
     scale: smithay::utils::Scale<f64>,
     transform: Transform,
     elements: impl Iterator<Item = impl RenderElement<GlesRenderer>>,
-    sdr_output: &OutputColorState,
+    capture_output: &OutputColorState,
 ) -> anyhow::Result<SyncPoint> {
     let _span = tracy_client::span!("render_elements_tonemapped_to_sdr");
 
@@ -613,8 +867,8 @@ pub fn render_elements_tonemapped_to_sdr(
     };
 
     let buf_size = size.to_logical(1).to_buffer(1, Transform::Normal);
-    let mut scene_tex = match renderer.create_buffer(Fourcc::Abgr16161616f, buf_size) {
-        Ok(tex) => tex,
+    let mut slot = match CaptureSceneCache::take_scratch(renderer, buf_size) {
+        Ok(slot) => slot,
         Err(err) => {
             warn!("FP16 capture allocation failed ({err:?}), falling back to direct capture");
             return super::render_elements(renderer, target, size, scale, transform, elements)
@@ -622,53 +876,68 @@ pub fn render_elements_tonemapped_to_sdr(
         }
     };
 
-    let sdr_arc = Arc::new(sdr_output.clone());
+    let out_arc = Arc::new(capture_output.clone());
 
-    with_linear_color_pipeline(renderer, sdr_arc, |renderer| -> anyhow::Result<()> {
+    let render_res = with_linear_color_pipeline(renderer, out_arc, |renderer| -> anyhow::Result<()> {
         let mut scene_fb = renderer
-            .bind(&mut scene_tex)
+            .bind(&mut slot.texture)
             .context("error binding FP16 capture texture")?;
         let _ = super::render_elements(renderer, &mut scene_fb, size, scale, transform, elements)
             .context("error rendering capture elements into FP16")?;
         Ok(())
-    })?;
+    });
 
-    let fin_params = FinalizeShaderColorParams::from_output(sdr_output, 0);
+    if let Err(err) = render_res {
+        CaptureSceneCache::put_back(renderer, slot);
+        return Err(err);
+    }
+
+    let fin_params = FinalizeShaderColorParams::from_output(capture_output, 0);
     let fin_uniforms = finalize_color_uniforms(&fin_params);
     let src = Rectangle::from_size(buf_size.to_f64());
     let dst = Rectangle::from_size(size);
 
-    let mut frame = renderer
-        .render(target, size, Transform::Normal)
-        .context("error starting SDR capture finalize frame")?;
-    frame
-        .render_texture_from_to(
-            &scene_tex,
-            src,
-            dst,
-            &[dst],
-            &[dst],
-            Transform::Normal,
-            1.0,
-            Some(&finalize_program),
-            &fin_uniforms,
-        )
-        .context("error finalizing SDR capture")?;
-    frame.finish().context("error finishing SDR capture")
+    let finalize_res = (|| -> anyhow::Result<SyncPoint> {
+        let mut frame = renderer
+            .render(target, size, Transform::Normal)
+            .context("error starting capture finalize frame")?;
+        frame
+            .render_texture_from_to(
+                &slot.texture,
+                src,
+                dst,
+                &[dst],
+                &[dst],
+                Transform::Normal,
+                1.0,
+                Some(&finalize_program),
+                &fin_uniforms,
+            )
+            .context("error finalizing capture")?;
+        frame.finish().context("error finishing capture")
+    })();
+
+    CaptureSceneCache::put_back(renderer, slot);
+    finalize_res
 }
 
-/// Renders elements via `OutputDamageTracker::render_output_with_states` through a temporary
-/// linear FP16 texture and finalizes them into an SDR `GlesTarget` matching `sdr_output`
-/// (BT.2390 tone-mapping + configured SDR OETF + TPDF dithering). Used by PipeWire screencasts,
+/// Renders elements via `OutputDamageTracker::render_output_with_states` through a cached
+/// linear FP16 texture and finalizes them into a `GlesTarget` matching `capture_output`
+/// (BT.2390 tone-mapping + configured SDR/PQ OETF + TPDF dithering). Used by PipeWire screencasts,
 /// `wlr-screencopy`, and `ext-image-copy-capture` when HDR, `linear-compositing`, or WCG surfaces
 /// are active.
+///
+/// When `capture_scene` is provided and the cached FP16 texture still belongs to the same tracker
+/// generation, size, scale, transform, and `LinearSceneKey`, Pass 1 composites only incremental
+/// damage (`age = 2`, matching the damage just pushed by `damage_output(1, elements)`).
 pub fn render_output_with_states_tonemapped_to_sdr(
     renderer: &mut GlesRenderer,
     damage_tracker: &mut OutputDamageTracker,
     target: &mut GlesTarget<'_>,
     elements: &[impl RenderElement<GlesRenderer>],
     states: RenderElementStates,
-    sdr_output: &OutputColorState,
+    capture_output: &OutputColorState,
+    capture_scene: Option<&mut CaptureSceneTracker>,
 ) -> anyhow::Result<SyncPoint> {
     let _span = tracy_client::span!("render_output_with_states_tonemapped_to_sdr");
 
@@ -684,67 +953,99 @@ pub fn render_output_with_states_tonemapped_to_sdr(
         return Ok(res.sync);
     };
 
-    let (size, _scale, _transform) = damage_tracker.mode().try_into().unwrap();
+    let (size, scale, transform) = damage_tracker.mode().try_into().unwrap();
     let buf_size = size.to_logical(1).to_buffer(1, Transform::Normal);
-    let mut scene_tex = match renderer.create_buffer(Fourcc::Abgr16161616f, buf_size) {
-        Ok(tex) => tex,
-        Err(err) => {
-            warn!("FP16 capture allocation failed ({err:?}), falling back to direct capture");
-            let res = damage_tracker
-                .render_output_with_states(
-                    renderer,
-                    target,
-                    0,
-                    elements,
-                    Color32F::TRANSPARENT,
-                    states,
-                )
-                .context("error rendering elements")?;
-            return Ok(res.sync);
-        }
-    };
+    let key = LinearSceneKey::from_output(capture_output);
+    let owner = capture_scene.as_deref().map(CaptureSceneTracker::owner);
 
-    let sdr_arc = Arc::new(sdr_output.clone());
+    let (mut slot, incremental_ok) =
+        match CaptureSceneCache::take_for_owner(renderer, owner.as_ref(), buf_size, scale, transform, &key)
+        {
+            Ok(x) => x,
+            Err(err) => {
+                warn!("FP16 capture allocation failed ({err:?}), falling back to direct capture");
+                if let Some(tracker) = capture_scene {
+                    tracker.invalidate();
+                }
+                let res = damage_tracker
+                    .render_output_with_states(
+                        renderer,
+                        target,
+                        0,
+                        elements,
+                        Color32F::TRANSPARENT,
+                        states,
+                    )
+                    .context("error rendering elements")?;
+                return Ok(res.sync);
+            }
+        };
 
-    with_linear_color_pipeline(renderer, sdr_arc, |renderer| -> anyhow::Result<()> {
+    // Callers already ran `damage_tracker.damage_output(1, elements)`, which pushed this frame's
+    // damage to `old_damage[0]`. With `age = 2`, `render_output_with_states` replays `old_damage[0]`
+    // incrementally onto the retained FP16 scene buffer (and skips Pass 1 entirely if no main
+    // elements changed, e.g. cursor-only PipeWire updates).
+    let scene_age = if incremental_ok { 2 } else { 0 };
+    let out_arc = Arc::new(capture_output.clone());
+
+    let render_res = with_linear_color_pipeline(renderer, out_arc, |renderer| -> anyhow::Result<()> {
         let mut scene_fb = renderer
-            .bind(&mut scene_tex)
+            .bind(&mut slot.texture)
             .context("error binding FP16 capture texture")?;
         let _res = damage_tracker
             .render_output_with_states(
                 renderer,
                 &mut scene_fb,
-                0,
+                scene_age,
                 elements,
                 Color32F::TRANSPARENT,
                 states,
             )
             .context("error rendering capture elements into FP16")?;
         Ok(())
-    })?;
+    });
 
-    let fin_params = FinalizeShaderColorParams::from_output(sdr_output, 0);
+    if let Err(err) = render_res {
+        slot.has_valid_scene = false;
+        if let Some(tracker) = capture_scene {
+            tracker.invalidate();
+        }
+        CaptureSceneCache::put_back(renderer, slot);
+        return Err(err);
+    }
+
+    slot.scale = scale;
+    slot.transform = transform;
+    slot.key = Some(key);
+    slot.has_valid_scene = owner.is_some();
+
+    let fin_params = FinalizeShaderColorParams::from_output(capture_output, 0);
     let fin_uniforms = finalize_color_uniforms(&fin_params);
     let src = Rectangle::from_size(buf_size.to_f64());
     let dst = Rectangle::from_size(size);
 
-    let mut frame = renderer
-        .render(target, size, Transform::Normal)
-        .context("error starting SDR capture finalize frame")?;
-    frame
-        .render_texture_from_to(
-            &scene_tex,
-            src,
-            dst,
-            &[dst],
-            &[dst],
-            Transform::Normal,
-            1.0,
-            Some(&finalize_program),
-            &fin_uniforms,
-        )
-        .context("error finalizing SDR capture")?;
-    frame.finish().context("error finishing SDR capture")
+    let finalize_res = (|| -> anyhow::Result<SyncPoint> {
+        let mut frame = renderer
+            .render(target, size, Transform::Normal)
+            .context("error starting capture finalize frame")?;
+        frame
+            .render_texture_from_to(
+                &slot.texture,
+                src,
+                dst,
+                &[dst],
+                &[dst],
+                Transform::Normal,
+                1.0,
+                Some(&finalize_program),
+                &fin_uniforms,
+            )
+            .context("error finalizing capture")?;
+        frame.finish().context("error finishing capture")
+    })();
+
+    CaptureSceneCache::put_back(renderer, slot);
+    finalize_res
 }
 
 #[cfg(test)]
@@ -1188,6 +1489,7 @@ mod tests {
                     smithay::backend::renderer::gles::Uniform::new("vibrancy_darkness", 0.2f32),
                     smithay::backend::renderer::gles::Uniform::new("niri_linear_input", 1.0f32),
                     smithay::backend::renderer::gles::Uniform::new("niri_linear_output", 1.0f32),
+                    smithay::backend::renderer::gles::Uniform::new("niri_sdr_eotf", 0.0f32),
                     smithay::backend::renderer::gles::Uniform::new(
                         "bg_color",
                         [0.0f32, 0.0, 0.0, 0.0],
@@ -1385,5 +1687,259 @@ mod tests {
             (above_one - expected_above).abs() <= 2,
             "ext_srgb 1.25 should stay brighter than white (~{expected_above}), got {above_one} (1.0 -> {one})"
         );
+    }
+
+    #[test]
+    fn linear_scene_key_invalidates_on_all_color_parameters() {
+        use super::LinearSceneKey;
+
+        let mut base = OutputColorState::new_sdr(SdrEotf::Gamma22, 8);
+        base.hdr_active = true;
+        base.target_primaries = Primaries::BT2020;
+        base.max_luminance = 1000.0;
+        base.min_luminance = 0.0;
+        base.sdr_max_luminance = 200.0;
+        base.sdr_min_luminance = 0.0;
+        base.sdr_saturation = 1.0;
+
+        let k_base = LinearSceneKey::from_output(&base);
+
+        // Non-scene finalize-only parameters must NOT invalidate LinearSceneKey.
+        let mut same = base.clone();
+        same.dithering = !base.dithering;
+        same.output_bpc = 10;
+        assert_eq!(LinearSceneKey::from_output(&same), k_base);
+
+        // Every scene-affecting parameter MUST invalidate LinearSceneKey.
+        let mut diff = base.clone();
+        diff.hdr_active = false;
+        assert_ne!(LinearSceneKey::from_output(&diff), k_base);
+
+        let mut diff = base.clone();
+        diff.target_primaries = Primaries::SRGB;
+        assert_ne!(LinearSceneKey::from_output(&diff), k_base);
+
+        let mut diff = base.clone();
+        diff.max_luminance = 600.0;
+        assert_ne!(LinearSceneKey::from_output(&diff), k_base);
+
+        let mut diff = base.clone();
+        diff.min_luminance = 0.05;
+        assert_ne!(LinearSceneKey::from_output(&diff), k_base);
+
+        let mut diff = base.clone();
+        diff.sdr_max_luminance = 120.0;
+        assert_ne!(LinearSceneKey::from_output(&diff), k_base);
+
+        let mut diff = base.clone();
+        diff.sdr_min_luminance = 0.5;
+        assert_ne!(LinearSceneKey::from_output(&diff), k_base);
+
+        let mut diff = base.clone();
+        diff.sdr_eotf = SdrEotf::Srgb;
+        assert_ne!(LinearSceneKey::from_output(&diff), k_base);
+
+        let mut diff = base.clone();
+        diff.sdr_saturation = 1.15;
+        assert_ne!(LinearSceneKey::from_output(&diff), k_base);
+    }
+
+    #[test]
+    fn offscreen_effect_capture_caches_and_close_shader() {
+        use smithay::backend::renderer::damage::OutputDamageTracker;
+        use smithay::backend::renderer::element::Kind;
+        use smithay::utils::{Point, Scale};
+
+        use super::{
+            render_elements_tonemapped_to_sdr, render_output_with_states_tonemapped_to_sdr,
+            CaptureSceneCache, CaptureSceneTracker, LinearSceneKey,
+        };
+        use crate::render_helpers::effect_buffer::EffectBuffer;
+        use crate::render_helpers::offscreen::OffscreenBuffer;
+        use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
+
+        let Some(mut renderer) = create_headless_renderer() else {
+            eprintln!("skipping GPU cache test: no headless EGL display available");
+            return;
+        };
+
+        // 1. Custom close shader compiles & links with linear/SDR color uniforms + ui_color.glsl.
+        shaders::set_custom_close_program(
+            &mut renderer,
+            Some(
+                "vec4 close_color(vec3 coords_geo, vec3 size_geo) {\n\
+                 vec3 coords_tex = niri_geo_to_tex * coords_geo;\n\
+                 return texture2D(niri_tex, coords_tex.st) * (1.0 - niri_clamped_progress);\n\
+                 }",
+            ),
+        );
+        assert!(
+            Shaders::get(&mut renderer)
+                .program(shaders::ProgramType::Close)
+                .is_some(),
+            "custom close shader failed to compile/link"
+        );
+        shaders::set_custom_close_program(&mut renderer, None);
+
+        // 2. OffscreenBuffer 2-slot cache retains BOTH live HDR and SDR capture textures without
+        //    thrashing across alternating renders, and invalidates when sdr_eotf/sdr_saturation change.
+        let hdr_output = OutputColorState {
+            hdr_supported: true,
+            hdr_active: true,
+            target_primaries: Primaries::BT2020,
+            max_luminance: 1000.0,
+            sdr_max_luminance: 100.0,
+            sdr_eotf: SdrEotf::Gamma22,
+            ..OutputColorState::new_sdr(SdrEotf::Gamma22, 10)
+        };
+        let sdr_capture = OutputColorState::new_sdr(SdrEotf::Gamma22, 8);
+        let mut sdr_saturated = sdr_capture.clone();
+        sdr_saturated.sdr_saturation = 1.25;
+
+        let solid_buf = SolidColorBuffer::new((16.0, 16.0), Color32F::new(0.5, 0.3, 0.2, 1.0));
+        let elem = SolidColorRenderElement::from_buffer(
+            &solid_buf,
+            Point::from((0.0, 0.0)),
+            1.0,
+            Kind::Unspecified,
+        );
+        let elements = [elem];
+        let offscreen = OffscreenBuffer::default();
+        let scale = Scale::from(1.0);
+
+        let hdr_tex1 = with_linear_color_pipeline(&mut renderer, Arc::new(hdr_output.clone()), |r| {
+            offscreen.render(r, scale, &elements).unwrap().0.texture().tex_id()
+        });
+        assert_eq!(offscreen.cached_slot_count(), 1);
+
+        let sdr_tex1 = with_linear_color_pipeline(&mut renderer, Arc::new(sdr_capture.clone()), |r| {
+            offscreen.render(r, scale, &elements).unwrap().0.texture().tex_id()
+        });
+        assert_eq!(offscreen.cached_slot_count(), 2);
+        assert_ne!(hdr_tex1, sdr_tex1);
+
+        // Alternating back to HDR and SDR must reuse the exact same textures (zero thrashing).
+        let hdr_tex2 = with_linear_color_pipeline(&mut renderer, Arc::new(hdr_output.clone()), |r| {
+            offscreen.render(r, scale, &elements).unwrap().0.texture().tex_id()
+        });
+        let sdr_tex2 = with_linear_color_pipeline(&mut renderer, Arc::new(sdr_capture.clone()), |r| {
+            offscreen.render(r, scale, &elements).unwrap().0.texture().tex_id()
+        });
+        assert_eq!(hdr_tex1, hdr_tex2, "HDR offscreen slot was thrashed");
+        assert_eq!(sdr_tex1, sdr_tex2, "SDR offscreen slot was thrashed");
+
+        // Changing sdr_saturation must create a new texture and keep slot count capped at 2.
+        let sat_tex = with_linear_color_pipeline(&mut renderer, Arc::new(sdr_saturated.clone()), |r| {
+            offscreen.render(r, scale, &elements).unwrap().0.texture().tex_id()
+        });
+        assert_eq!(offscreen.cached_slot_count(), 2);
+        assert_ne!(sat_tex, hdr_tex2);
+        assert_ne!(sat_tex, sdr_tex2);
+
+        // 3. EffectBuffer 2-slot cache retains both HDR and SDR slots and invalidates on key change.
+        let mut effect = EffectBuffer::new();
+        effect.update_size(Size::from((16, 16)), scale);
+
+        effect.elements().clear();
+        with_linear_color_pipeline(&mut renderer, Arc::new(hdr_output.clone()), |r| {
+            assert!(effect.prepare(r, false));
+        });
+        assert_eq!(effect.cached_slot_count(), 1);
+
+        effect.elements().clear();
+        with_linear_color_pipeline(&mut renderer, Arc::new(sdr_capture.clone()), |r| {
+            assert!(effect.prepare(r, false));
+        });
+        assert_eq!(effect.cached_slot_count(), 2);
+
+        effect.elements().clear();
+        with_linear_color_pipeline(&mut renderer, Arc::new(sdr_saturated), |r| {
+            assert!(effect.prepare(r, false));
+        });
+        assert_eq!(effect.cached_slot_count(), 2);
+
+        // 4. CaptureSceneCache reuses FP16 textures across repeated frames, preserves incremental
+        //    damage for owned trackers, and isolates scratch captures from owned sessions.
+        let size = Size::<i32, Physical>::from((16, 16));
+        let buf_size = Size::from((16, 16));
+        let mut out_tex: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, buf_size).unwrap();
+        let mut damage_tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
+        let mut tracker = CaptureSceneTracker::new();
+
+        let (_, states1) = damage_tracker.damage_output(1, &elements).unwrap();
+        {
+            let mut target = renderer.bind(&mut out_tex).unwrap();
+            let _ = render_output_with_states_tonemapped_to_sdr(
+                &mut renderer,
+                &mut damage_tracker,
+                &mut target,
+                &elements,
+                states1,
+                &sdr_capture,
+                Some(&mut tracker),
+            )
+            .unwrap();
+        }
+
+        // Verify the slot is owned and marked valid for incremental reuse.
+        let key = LinearSceneKey::from_output(&sdr_capture);
+        let (slot_after_1, inc_1) = CaptureSceneCache::take_for_owner(
+            &mut renderer,
+            Some(&tracker.owner()),
+            buf_size,
+            scale,
+            Transform::Normal,
+            &key,
+        )
+        .unwrap();
+        let owned_tex_id = slot_after_1.texture.tex_id();
+        assert!(inc_1, "second frame for same tracker must be incremental");
+        CaptureSceneCache::put_back(&renderer, slot_after_1);
+
+        // An intervening unowned scratch capture (screenshot/pick-color) must NOT invalidate
+        // the owned screencast slot.
+        {
+            let mut target = renderer.bind(&mut out_tex).unwrap();
+            let _ = render_elements_tonemapped_to_sdr(
+                &mut renderer,
+                &mut target,
+                size,
+                scale,
+                Transform::Normal,
+                elements.iter(),
+                &sdr_capture,
+            )
+            .unwrap();
+        }
+        let (slot_after_scratch, inc_after_scratch) = CaptureSceneCache::take_for_owner(
+            &mut renderer,
+            Some(&tracker.owner()),
+            buf_size,
+            scale,
+            Transform::Normal,
+            &key,
+        )
+        .unwrap();
+        assert_eq!(slot_after_scratch.texture.tex_id(), owned_tex_id);
+        assert!(
+            inc_after_scratch,
+            "scratch capture must not invalidate owned capture scene"
+        );
+        CaptureSceneCache::put_back(&renderer, slot_after_scratch);
+
+        // Invalidating the tracker forces age=0 while still reusing the same VRAM texture.
+        tracker.invalidate();
+        let (slot_after_inv, inc_after_inv) = CaptureSceneCache::take_for_owner(
+            &mut renderer,
+            Some(&tracker.owner()),
+            buf_size,
+            scale,
+            Transform::Normal,
+            &key,
+        )
+        .unwrap();
+        assert_eq!(slot_after_inv.texture.tex_id(), owned_tex_id);
+        assert!(!inc_after_inv, "invalidated tracker must require age=0");
+        CaptureSceneCache::put_back(&renderer, slot_after_inv);
     }
 }

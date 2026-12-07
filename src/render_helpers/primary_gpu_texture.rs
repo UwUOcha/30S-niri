@@ -1,12 +1,16 @@
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement, UnderlyingStorage};
 use smithay::backend::renderer::gles::{GlesError, GlesFrame, GlesRenderer, GlesTexture};
 use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
+use smithay::backend::renderer::Frame as _;
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Physical, Rectangle, Scale, Transform};
 
+use super::color_pipeline::{finalize_color_uniforms, LinearSceneKey};
 use super::renderer::AsGlesFrame;
+use super::shaders::Shaders;
 use super::texture::TextureRenderElement;
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
+use crate::color::{FinalizeShaderColorParams, OutputColorState};
 
 /// Wrapper for a texture from the primary GPU for rendering with the primary GPU.
 #[derive(Debug, Clone)]
@@ -65,6 +69,49 @@ impl RenderElement<GlesRenderer> for PrimaryGpuTextureRenderElement {
         cache: Option<&UserDataMap>,
     ) -> Result<(), GlesError> {
         let gles_frame = frame.as_gles_frame();
+
+        if let Some(linear_scene) = self.0.buffer().linear_scene() {
+            if gles_frame.context_id() != *self.0.buffer().renderer_context_id() {
+                warn!("trying to render texture from different renderer");
+                return Ok(());
+            }
+
+            if gles_frame.is_color_pipeline_active() {
+                if LinearSceneKey::from_frame(gles_frame).as_ref() == Some(&linear_scene.key) {
+                    let passthrough = gles_frame.passthrough_tex_program();
+                    return gles_frame.render_texture_from_to(
+                        self.0.buffer().texture(),
+                        src,
+                        dst,
+                        damage,
+                        opaque_regions,
+                        self.0.buffer().texture_transform(),
+                        self.0.alpha(),
+                        Some(&passthrough),
+                        &[],
+                    );
+                }
+            } else if let Some(finalize_program) =
+                Shaders::get_from_frame(gles_frame).color_finalize.clone()
+            {
+                let mut sdr = OutputColorState::new_sdr(linear_scene.sdr_eotf, 8);
+                sdr.dithering = linear_scene.dithering;
+                let fin_params = FinalizeShaderColorParams::from_output(&sdr, 0);
+                let fin_uniforms = finalize_color_uniforms(&fin_params);
+                return gles_frame.render_texture_from_to(
+                    self.0.buffer().texture(),
+                    src,
+                    dst,
+                    damage,
+                    opaque_regions,
+                    self.0.buffer().texture_transform(),
+                    self.0.alpha(),
+                    Some(&finalize_program),
+                    &fin_uniforms,
+                );
+            }
+        }
+
         RenderElement::<GlesRenderer>::draw(
             &self.0,
             gles_frame,

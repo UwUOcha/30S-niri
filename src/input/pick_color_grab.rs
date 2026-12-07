@@ -13,7 +13,8 @@ use smithay::input::SeatHandler;
 use smithay::utils::{Logical, Physical, Point, Scale, Size, Transform};
 
 use crate::niri::State;
-use crate::render_helpers::{render_and_download, RenderCtx, RenderTarget};
+use crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline;
+use crate::render_helpers::{render_and_download_tonemapped, RenderCtx, RenderTarget};
 
 pub struct PickColorGrab {
     start_data: PointerGrabStartData<State>,
@@ -49,15 +50,27 @@ impl PickColorGrab {
                 let pos = pos_within_output.to_physical_precise_floor(scale);
                 let size = Size::<i32, Physical>::from((1, 1));
 
-                let ctx = RenderCtx {
-                    renderer,
-                    // This is an interactive operation so we can render without blocking out.
-                    target: RenderTarget::Output,
-                    xray: None,
-                };
-                let elements = data.niri.render_to_vec(ctx, &output, false);
+                let mut capture_color = data.niri.capture_color_state_for_output(&output);
+                if let Some(color) = &mut capture_color {
+                    // Keep picked RGB deterministic instead of adding TPDF dither noise.
+                    color.dithering = false;
+                }
 
-                let mapping = match render_and_download(
+                let elements = with_optional_linear_color_pipeline(
+                    renderer,
+                    capture_color.as_ref(),
+                    |renderer| {
+                        let ctx = RenderCtx {
+                            renderer,
+                            // This is an interactive operation so we can render without blocking out.
+                            target: RenderTarget::Output,
+                            xray: None,
+                        };
+                        data.niri.render_to_vec(ctx, &output, false)
+                    },
+                );
+
+                let mapping = match render_and_download_tonemapped(
                     renderer,
                     size,
                     scale,
@@ -67,6 +80,7 @@ impl PickColorGrab {
                         let offset = pos.upscale(-1);
                         RelocateRenderElement::from_element(elem, offset, Relocate::Relative)
                     }),
+                    capture_color.as_ref(),
                 ) {
                     Ok(mapping) => mapping,
                     Err(_) => return None,

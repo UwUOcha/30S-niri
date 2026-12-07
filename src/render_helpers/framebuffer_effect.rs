@@ -17,6 +17,7 @@ use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
+use crate::color::OutputColorState;
 use crate::render_helpers::background_effect::{PostprocessParams, RenderParams};
 use crate::render_helpers::blur::{scale_buffer_rect, Blur, BlurOptions};
 use crate::render_helpers::renderer::AsGlesFrame as _;
@@ -415,7 +416,8 @@ impl FramebufferEffectElement {
         transform: Transform,
         linear_input: bool,
         linear_output: bool,
-    ) -> [Uniform<'static>; 13] {
+        sdr_eotf: f32,
+    ) -> [Uniform<'static>; 14] {
         let offset = crop.loc - (self.clip_geo.loc - self.geometry.loc);
         let offset = Vec2::new(offset.x as f32, offset.y as f32);
         let crop_size = Vec2::new(crop.size.w as f32, crop.size.h as f32);
@@ -460,6 +462,7 @@ impl FramebufferEffectElement {
                 "niri_linear_output",
                 if linear_output { 1.0f32 } else { 0.0 },
             ),
+            Uniform::new("niri_sdr_eotf", sdr_eotf),
             Uniform::new("bg_color", [0f32, 0., 0., 0.]),
         ]
     }
@@ -1053,6 +1056,10 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
 
         let linear_input = texture.format() == Some(Fourcc::Abgr16161616f);
         let linear_output = frame.is_color_pipeline_active();
+        let sdr_eotf = frame
+            .color_context()
+            .and_then(|c| c.downcast_ref::<OutputColorState>())
+            .map_or(0.0f32, OutputColorState::sdr_eotf_shader_flag);
         let program = Shaders::get_from_frame(frame).postprocess_and_clip.clone();
         let capture_src = inner.capture_src;
         let uniforms = program.is_some().then(|| {
@@ -1063,6 +1070,7 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                 frame.transformation(),
                 linear_input,
                 linear_output,
+                sdr_eotf,
             )
         });
         let uniforms = uniforms.as_ref().map_or(&[][..], |x| &x[..]);

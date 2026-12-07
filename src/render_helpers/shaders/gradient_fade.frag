@@ -24,6 +24,9 @@ uniform float tint;
 uniform vec2 cutoff;
 uniform float niri_linear_output;
 uniform mat3 niri_srgb_to_target;
+uniform vec4 niri_sdr_params;
+
+vec3 niri_ui_sdr_to_linear_scene(vec3 unpremul, mat3 srgb_to_target, vec4 sdr_params);
 
 void main() {
     // Sample the texture.
@@ -34,12 +37,7 @@ void main() {
 
     if (niri_linear_output > 0.5 && color.a > 0.0) {
         vec3 unpremul = clamp(color.rgb / color.a, 0.0, 1.0);
-        vec3 lin = vec3(
-            unpremul.r > 0.0 ? pow(unpremul.r, 2.2) : 0.0,
-            unpremul.g > 0.0 ? pow(unpremul.g, 2.2) : 0.0,
-            unpremul.b > 0.0 ? pow(unpremul.b, 2.2) : 0.0
-        );
-        color.rgb = max(niri_srgb_to_target * lin, vec3(0.0)) * color.a;
+        color.rgb = niri_ui_sdr_to_linear_scene(unpremul, niri_srgb_to_target, niri_sdr_params) * color.a;
     }
 
     if (cutoff.x < cutoff.y) {

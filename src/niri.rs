@@ -2524,43 +2524,51 @@ impl State {
         // elements, so they need to be updated.
         self.niri.update_xray_render_elements(output);
 
+        let live_color = output.and_then(|o| self.niri.live_linear_color_state_for_output(o));
         self.backend.with_primary_renderer(|renderer| {
-            if let Some(output) = output {
-                let mut ctx = RenderCtx {
-                    target: RenderTarget::Output,
-                    renderer,
-                    xray: None,
-                };
+            crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
+                renderer,
+                live_color.as_ref(),
+                |renderer| {
+                    if let Some(output) = output {
+                        let mut ctx = RenderCtx {
+                            target: RenderTarget::Output,
+                            renderer,
+                            xray: None,
+                        };
 
-                self.niri.fill_xray_elements(ctx.r(), output);
+                        self.niri.fill_xray_elements(ctx.r(), output);
 
-                // If any background layer has block_out_from, also fill the Screencast xray
-                // buffer so the unmap snapshot can render a buffer with blocked-out background.
-                //
-                // This will be used in Tile::render_snapshot().
-                let has_blocked_out = self.niri.has_blocked_out_background_layers(output);
-                if has_blocked_out {
-                    let screencast_ctx = RenderCtx {
-                        target: RenderTarget::Screencast,
-                        ..ctx.r()
-                    };
-                    self.niri.fill_xray_elements(screencast_ctx, output);
-                }
+                        // If any background layer has block_out_from, also fill the Screencast xray
+                        // buffer so the unmap snapshot can render a buffer with blocked-out
+                        // background.
+                        //
+                        // This will be used in Tile::render_snapshot().
+                        let has_blocked_out = self.niri.has_blocked_out_background_layers(output);
+                        if has_blocked_out {
+                            let screencast_ctx = RenderCtx {
+                                target: RenderTarget::Screencast,
+                                ..ctx.r()
+                            };
+                            self.niri.fill_xray_elements(screencast_ctx, output);
+                        }
 
-                let state = self.niri.output_state.get_mut(output).unwrap();
-                self.niri.layout.store_unmap_snapshot(
-                    renderer,
-                    Some(&mut state.xray),
-                    has_blocked_out,
-                    window,
-                );
+                        let state = self.niri.output_state.get_mut(output).unwrap();
+                        self.niri.layout.store_unmap_snapshot(
+                            renderer,
+                            Some(&mut state.xray),
+                            has_blocked_out,
+                            window,
+                        );
 
-                self.niri.clear_xray_elements(output);
-            } else {
-                self.niri
-                    .layout
-                    .store_unmap_snapshot(renderer, None, false, window);
-            }
+                        self.niri.clear_xray_elements(output);
+                    } else {
+                        self.niri
+                            .layout
+                            .store_unmap_snapshot(renderer, None, false, window);
+                    }
+                },
+            );
         });
     }
 
@@ -6212,6 +6220,19 @@ impl Niri {
         false
     }
 
+    /// Returns the live output `OutputColorState` when `output` renders through the linear FP16
+    /// color pipeline (HDR, KMS color pipeline, `linear-compositing`, SDR saturation adjustment,
+    /// or color-managed surfaces), or `None` when using the non-linear SDR fast path.
+    pub fn live_linear_color_state_for_output(&self, output: &Output) -> Option<OutputColorState> {
+        let live = &self.output_state.get(output)?.color_state;
+        let use_linear = live.hdr_active
+            || live.kms_color_pipeline
+            || live.linear_compositing
+            || live.adjusts_sdr_saturation()
+            || self.output_has_color_managed_surfaces(output);
+        use_linear.then(|| live.clone())
+    }
+
     /// Returns the SDR `OutputColorState` to use when capturing `output` (screenshots,
     /// screencopy, screencasts, screen transitions) so captures run through the same linear FP16
     /// pipeline as the live screen whenever HDR, `linear-compositing`, or color-managed surfaces
@@ -6230,6 +6251,25 @@ impl Niri {
         sdr.dithering = live.dithering;
         sdr.linear_compositing = live.linear_compositing;
         Some(sdr)
+    }
+
+    /// Returns a 10-bit BT.2020 PQ `OutputColorState` for native HDR PipeWire screencasts.
+    /// Matches the live HDR output's `LinearSceneKey` when HDR is active so cached offscreen and
+    /// effect buffers are shared directly with live rendering.
+    pub fn hdr_capture_color_state_for_output(&self, output: &Output) -> OutputColorState {
+        let mut hdr = self
+            .output_state
+            .get(output)
+            .map(|s| s.color_state.clone())
+            .unwrap_or_else(|| OutputColorState::new_sdr(crate::color::SdrEotf::default(), 10));
+        hdr.hdr_active = true;
+        hdr.target_primaries = crate::color::Primaries::BT2020;
+        hdr.output_bpc = 10;
+        hdr.gamma_white_balance = [1.0, 1.0, 1.0];
+        if hdr.max_luminance <= hdr.sdr_max_luminance {
+            hdr.max_luminance = crate::color::DEFAULT_HDR_MAX_LUMINANCE;
+        }
+        hdr
     }
 
     /// Same as [`Self::capture_color_state_for_output`] for single-window captures.
@@ -7161,7 +7201,7 @@ impl Niri {
 
         let capture_color = self.capture_color_state_for_output(output);
         screencopy_state.with_queues_mut(|queue| {
-            let (damage_tracker, screencopy) = queue.split();
+            let (damage_tracker, capture_scene, screencopy) = queue.split();
             if let Some(screencopy) = screencopy {
                 if screencopy.output() == output {
                     let offset = screencopy.region_loc().upscale(-1);
@@ -7212,6 +7252,7 @@ impl Niri {
                             &elements,
                             states,
                             capture_color.as_ref(),
+                            Some(capture_scene),
                         );
                         match render_result {
                             Ok(sync) => {
@@ -7221,6 +7262,7 @@ impl Niri {
                                 // Recreate damage tracker to report full damage next check.
                                 *damage_tracker =
                                     OutputDamageTracker::new((0, 0), 1.0, Transform::Normal);
+                                capture_scene.invalidate();
                                 queue.pop();
                                 warn!("error rendering for screencopy: {err:?}");
                             }
@@ -7271,7 +7313,8 @@ impl Niri {
             },
         );
 
-        let Some(damage_tracker) = self.screencopy_state.damage_tracker(manager) else {
+        let Some((damage_tracker, capture_scene)) = self.screencopy_state.damage_tracker(manager)
+        else {
             error!("screencopy queue must not be deleted as long as frames exist");
             bail!("screencopy queue missing");
         };
@@ -7284,12 +7327,14 @@ impl Niri {
             &elements,
             states,
             capture_color.as_ref(),
+            Some(capture_scene),
         );
         let res = res.map(|sync| screencopy.submit_after_sync(false, sync, &self.event_loop));
 
         if res.is_err() {
             // Recreate damage tracker to report full damage next check.
             *damage_tracker = OutputDamageTracker::new((0, 0), 1.0, Transform::Normal);
+            capture_scene.invalidate();
         }
 
         res
@@ -7324,6 +7369,7 @@ impl Niri {
             elements,
             states,
             capture_color,
+            Some(&mut s.capture_scene),
         );
         match res {
             Ok(sync) => {
@@ -7435,6 +7481,7 @@ impl Niri {
             ) {
                 // Report full damage next time.
                 s.damage_tracker = OutputDamageTracker::new(size, scale, transform);
+                s.capture_scene.invalidate();
             }
         }
 
@@ -7539,6 +7586,7 @@ impl Niri {
             ) {
                 // Report full damage next time.
                 s.damage_tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
+                s.capture_scene.invalidate();
             }
         }
 

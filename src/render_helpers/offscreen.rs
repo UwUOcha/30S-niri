@@ -18,32 +18,33 @@ use smithay::backend::renderer::{
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
+use super::color_pipeline::LinearSceneKey;
 use super::encompassing_geo;
 use super::renderer::AsGlesFrame as _;
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
-use crate::color::{OutputColorState, Primaries};
+
+const MAX_OFFSCREEN_SLOTS: usize = 2;
 
 /// Buffer for offscreen rendering.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct OffscreenBuffer {
-    id: Id,
-
-    /// The cached texture buffer.
-    ///
-    /// Lazily created when `render` is called. Recreated when necessary.
-    inner: RefCell<Option<Inner>>,
+    /// Up to 2 cached texture buffers in MRU order (index 0 is most recently used) so live HDR
+    /// rendering and concurrent SDR capture/screencast each retain their own cached FP16 texture.
+    slots: RefCell<Vec<Inner>>,
 }
 
 #[derive(Debug)]
 struct Inner {
+    /// Unique element ID for this cached slot.
+    id: Id,
     /// The texture with offscreened contents.
     texture: GlesTexture,
     /// Id of the renderer context that the texture comes from.
     renderer_context_id: ContextId<GlesTexture>,
     /// Scale of the texture.
     scale: Scale<f64>,
-    /// Linear pipeline color key (`(hdr_active, target_primaries)`) active when rendered.
-    color_key: Option<(bool, Primaries)>,
+    /// Linear pipeline color key active when rendered (`None` for non-linear SDR).
+    color_key: Option<LinearSceneKey>,
     /// Damage tracker for drawing to the texture.
     damage: OutputDamageTracker,
     /// Damage of this offscreen element itself facing outside.
@@ -95,12 +96,9 @@ impl OffscreenBuffer {
         let src_size = src_size.to_logical(1).to_buffer(1, Transform::Normal);
         let offset = geo.loc.to_f64().to_logical(scale);
 
-        let mut inner = self.inner.borrow_mut();
+        let mut slots = self.slots.borrow_mut();
 
-        let desired_color_key = renderer
-            .color_context()
-            .and_then(|c| c.downcast_ref::<OutputColorState>())
-            .map(|out| (out.hdr_active, out.target_primaries));
+        let desired_color_key = LinearSceneKey::from_renderer(renderer);
         let is_linear = desired_color_key.is_some();
         let desired_format = if is_linear {
             Fourcc::Abgr16161616f
@@ -108,44 +106,48 @@ impl OffscreenBuffer {
             Fourcc::Abgr8888
         };
 
-        // Check if we need to create or recreate the texture.
+        // Look up an existing cached slot matching the desired color key.
         let size_string;
         let mut reason = "";
-        if let Some(Inner {
-            texture,
-            renderer_context_id,
-            color_key,
-            ..
-        }) = inner.as_mut()
+        let mut reused_slot = None;
+        if let Some(idx) = slots
+            .iter()
+            .position(|slot| slot.color_key == desired_color_key)
         {
-            let old_size = texture.size();
+            let slot = &mut slots[idx];
+            let old_size = slot.texture.size();
             if old_size.w < src_size.w || old_size.h < src_size.h {
                 size_string = format!(
                     "size increased from {} × {} to {} × {}",
                     old_size.w, old_size.h, src_size.w, src_size.h
                 );
                 reason = &size_string;
-
-                *inner = None;
-            } else if texture.format() != Some(desired_format) || *color_key != desired_color_key {
-                reason = "color space changed";
-
-                *inner = None;
-            } else if !texture.is_unique_reference() {
+                slots.remove(idx);
+            } else if slot.texture.format() != Some(desired_format) {
+                reason = "format changed";
+                slots.remove(idx);
+            } else if !slot.texture.is_unique_reference() {
                 reason = "not unique";
-
-                *inner = None;
-            } else if *renderer_context_id != renderer.context_id() {
+                slots.remove(idx);
+            } else if slot.renderer_context_id != renderer.context_id() {
                 reason = "renderer id changed";
-
-                *inner = None;
+                slots.remove(idx);
+            } else {
+                // Promote matching slot to MRU position (index 0).
+                if idx != 0 {
+                    let slot = slots.remove(idx);
+                    slots.insert(0, slot);
+                }
+                reused_slot = Some(0);
             }
-        } else {
+        } else if slots.is_empty() {
             reason = "first render";
+        } else {
+            reason = "color space changed";
         }
 
-        let inner = if let Some(inner) = inner.as_mut() {
-            inner
+        let inner = if let Some(idx) = reused_slot {
+            &mut slots[idx]
         } else {
             trace!("creating new texture: {reason}");
             let span = tracy_client::span!("creating offscreen buffer");
@@ -159,14 +161,22 @@ impl OffscreenBuffer {
             let buffer_size = src_size.to_logical(1, Transform::Normal).to_physical(1);
             let damage = OutputDamageTracker::new(buffer_size, scale, Transform::Normal);
 
-            inner.insert(Inner {
-                texture,
-                renderer_context_id: renderer.context_id(),
-                scale,
-                color_key: desired_color_key,
-                damage,
-                outer_damage: DamageBag::default(),
-            })
+            while slots.len() >= MAX_OFFSCREEN_SLOTS {
+                slots.pop();
+            }
+            slots.insert(
+                0,
+                Inner {
+                    id: Id::new(),
+                    texture,
+                    renderer_context_id: renderer.context_id(),
+                    scale,
+                    color_key: desired_color_key,
+                    damage,
+                    outer_damage: DamageBag::default(),
+                },
+            );
+            &mut slots[0]
         };
 
         // When leaving the old texture as is, its size might be bigger than src_size.
@@ -203,7 +213,7 @@ impl OffscreenBuffer {
         }
 
         let elem = OffscreenRenderElement {
-            id: self.id.clone(),
+            id: inner.id.clone(),
             texture: inner.texture.clone(),
             renderer_context_id: inner.renderer_context_id.clone(),
             scale,
@@ -216,20 +226,16 @@ impl OffscreenBuffer {
         };
 
         let data = OffscreenData {
-            id: self.id.clone(),
+            id: inner.id.clone(),
             states: res.states,
         };
 
         Ok((elem, res.sync, data))
     }
-}
 
-impl Default for OffscreenBuffer {
-    fn default() -> Self {
-        OffscreenBuffer {
-            inner: RefCell::new(None),
-            id: Id::new(),
-        }
+    #[cfg(test)]
+    pub(crate) fn cached_slot_count(&self) -> usize {
+        self.slots.borrow().len()
     }
 }
 

@@ -6,6 +6,7 @@ uniform float vibrancy;
 uniform float vibrancy_darkness;
 uniform float niri_linear_input;
 uniform float niri_linear_output;
+uniform float niri_sdr_eotf;
 uniform vec4 bg_color;
 
 // Sin-less white noise by David Hoskins (MIT License).
@@ -22,6 +23,31 @@ vec3 pp_safe_pow3(vec3 v, float p) {
         v.y > 0.0 ? pow(v.y, p) : 0.0,
         v.z > 0.0 ? pow(v.z, p) : 0.0
     );
+}
+
+float pp_srgb_oetf_1(float v) {
+    float c = clamp(v, 0.0, 1.0);
+    return c <= 0.0031308 ? (c * 12.92) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
+}
+
+float pp_srgb_eotf_1(float c) {
+    return c <= 0.04045 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
+}
+
+vec3 pp_linear_to_perceptual(vec3 v) {
+    vec3 c = clamp(v, 0.0, 1.0);
+    if (niri_sdr_eotf > 0.5) {
+        return vec3(pp_srgb_oetf_1(c.x), pp_srgb_oetf_1(c.y), pp_srgb_oetf_1(c.z));
+    }
+    return pp_safe_pow3(c, 1.0 / 2.2);
+}
+
+vec3 pp_perceptual_to_linear(vec3 v) {
+    vec3 c = clamp(v, 0.0, 1.0);
+    if (niri_sdr_eotf > 0.5) {
+        return vec3(pp_srgb_eotf_1(c.x), pp_srgb_eotf_1(c.y), pp_srgb_eotf_1(c.z));
+    }
+    return pp_safe_pow3(c, 2.2);
 }
 
 vec3 pp_rgb2hsl(vec3 col) {
@@ -108,7 +134,7 @@ vec4 postprocess(vec4 color) {
         if (niri_linear_input > 0.5) {
             float max_c = max(rgb.r, max(rgb.g, rgb.b));
             hdr_gain = max(max_c, 1.0);
-            rgb = pp_safe_pow3(clamp(rgb / hdr_gain, 0.0, 1.0), 1.0 / 2.2);
+            rgb = pp_linear_to_perceptual(rgb / hdr_gain);
         }
 
         if (vibrancy > 0.0) {
@@ -146,7 +172,7 @@ vec4 postprocess(vec4 color) {
         }
 
         if (niri_linear_output > 0.5) {
-            rgb = pp_safe_pow3(rgb, 2.2) * hdr_gain;
+            rgb = pp_perceptual_to_linear(rgb) * hdr_gain;
         }
 
         color.rgb = rgb * a;

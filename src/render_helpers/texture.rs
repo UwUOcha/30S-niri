@@ -8,7 +8,22 @@ use smithay::backend::renderer::{ContextId, Frame as _, ImportMem, Renderer, Tex
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
+use super::color_pipeline::LinearSceneKey;
 use super::memory::MemoryBuffer;
+use crate::color::{
+    AlphaMode, ColorRepresentation, ImageDescription, ImageDescriptionId, Luminances,
+    MasteringMetadata, OutputColorState, SdrEotf, SurfaceColorState, TransferFunction,
+    WindowsEncoding, BT2408_REFERENCE_WHITE_NITS,
+};
+
+/// Metadata attached to a `TextureBuffer` that was rendered directly in the linear FP16 scene
+/// pipeline (e.g. a `ClosingWindow` snapshot).
+#[derive(Debug, Clone)]
+pub struct LinearSceneSnapshot {
+    pub key: LinearSceneKey,
+    pub sdr_eotf: SdrEotf,
+    pub dithering: bool,
+}
 
 /// Smithay's texture buffer, but with fractional scale.
 #[derive(Debug, Clone)]
@@ -18,6 +33,7 @@ pub struct TextureBuffer<T: Texture> {
     renderer_context_id: ContextId<T>,
     texture: T,
     surface_color: Option<Arc<crate::color::SurfaceColorState>>,
+    linear_scene: Option<LinearSceneSnapshot>,
     scale: Scale<f64>,
     transform: Transform,
     opaque_regions: Vec<Rectangle<i32, Buffer>>,
@@ -48,6 +64,7 @@ impl<T: Texture> TextureBuffer<T> {
             renderer_context_id: renderer.context_id(),
             texture,
             surface_color: None,
+            linear_scene: None,
             scale: scale.into(),
             transform,
             opaque_regions,
@@ -92,6 +109,49 @@ impl<T: Texture> TextureBuffer<T> {
 
     pub(super) fn set_surface_color(&mut self, color: crate::color::SurfaceColorState) {
         self.surface_color = color.needs_color_pipeline().then(|| Arc::new(color));
+    }
+
+    /// Marks this texture as already encoded in `output_color`'s linear FP16 scene space
+    /// (premultiplied optical, `1.0 = scene_white_nits`).
+    pub fn set_linear_scene(&mut self, output_color: &OutputColorState) {
+        let headroom =
+            (output_color.target_max_nits() / output_color.scene_white_nits().max(1.0)).max(1.0);
+        let desc = ImageDescription {
+            id: ImageDescriptionId::next(),
+            primaries: output_color.target_primaries,
+            named_primaries: None,
+            tf: TransferFunction::ExtLinear,
+            luminances: Luminances {
+                min: 0.0,
+                max: BT2408_REFERENCE_WHITE_NITS * headroom,
+                reference: BT2408_REFERENCE_WHITE_NITS,
+            },
+            luminances_explicit: true,
+            mastering: MasteringMetadata::default(),
+            windows_encoding: WindowsEncoding::None,
+        };
+        let state = SurfaceColorState {
+            image_description: Some(Arc::new(desc)),
+            representation: ColorRepresentation {
+                alpha_mode: AlphaMode::PremultipliedOptical,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        self.surface_color = Some(Arc::new(state));
+        self.linear_scene = Some(LinearSceneSnapshot {
+            key: LinearSceneKey::from_output(output_color),
+            sdr_eotf: output_color.sdr_eotf,
+            dithering: output_color.dithering,
+        });
+    }
+
+    pub fn linear_scene(&self) -> Option<&LinearSceneSnapshot> {
+        self.linear_scene.as_ref()
+    }
+
+    pub fn renderer_context_id(&self) -> &ContextId<T> {
+        &self.renderer_context_id
     }
 
     pub fn is_color_managed(&self) -> bool {

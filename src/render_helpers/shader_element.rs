@@ -375,10 +375,17 @@ impl RenderElement<GlesRenderer> for ShaderRenderElement {
 
         let has_debug = !frame.debug_flags().is_empty();
         let has_tint = frame.debug_flags().contains(DebugFlags::TINT);
-        let linear_output_color = frame
+        let output_color = frame
             .color_context()
             .and_then(|c| c.downcast_ref::<OutputColorState>())
+            .cloned();
+        let linear_output_color = output_color
+            .as_ref()
             .map(|out| rgb_to_rgb_matrix(Primaries::SRGB, out.target_primaries, true));
+        let sdr_params = output_color
+            .as_ref()
+            .map(OutputColorState::ui_sdr_shader_params)
+            .unwrap_or([0.0, 0.0, 1.0, 0.0]);
 
         // render
         let span_loc = smithay::gpu_span_location!("draw shader");
@@ -458,6 +465,15 @@ impl RenderElement<GlesRenderer> for ShaderRenderElement {
                 if let Some(desc) = program.additional_uniforms.get("niri_srgb_to_target") {
                     let mat = linear_output_color.unwrap_or(Mat3::IDENTITY);
                     gl.UniformMatrix3fv(desc.location, 1, ffi::FALSE, mat.as_ref().as_ptr());
+                }
+                if let Some(desc) = program.additional_uniforms.get("niri_sdr_params") {
+                    gl.Uniform4f(
+                        desc.location,
+                        sdr_params[0],
+                        sdr_params[1],
+                        sdr_params[2],
+                        sdr_params[3],
+                    );
                 }
 
                 gl.EnableVertexAttribArray(program.attrib_vert as u32);

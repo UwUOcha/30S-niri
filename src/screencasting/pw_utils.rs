@@ -55,6 +55,7 @@ use zbus::object_server::SignalEmitter;
 
 use crate::dbus::mutter_screen_cast::{self, CursorMode};
 use crate::niri::{CastTarget, State};
+use crate::render_helpers::color_pipeline::CaptureSceneTracker;
 use crate::render_helpers::{
     clear_dmabuf, encompassing_geo, render_and_download,
     render_and_download_with_damage_tonemapped, render_to_dmabuf_tonemapped,
@@ -105,6 +106,7 @@ pub struct Cast {
     pub dynamic_target: bool,
     formats: FormatSet,
     offer_alpha: bool,
+    offer_hdr: bool,
     cursor_mode: CursorMode,
     last_frame_time: Duration,
     last_frame_interval: Duration,
@@ -133,6 +135,12 @@ struct CastInner {
     rendering_buffers: Vec<(NonNull<pw_buffer>, SyncPoint)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoColorimetry {
+    SdrBt709Srgb,
+    HdrPqBt2020,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DmaNegotiation {
     modifier: Modifier,
@@ -149,15 +157,18 @@ enum CastState {
     },
     ConfirmationPending {
         size: Size<u32, Physical>,
-        alpha: bool,
+        fourcc: Fourcc,
+        colorimetry: VideoColorimetry,
         dma_negotiation: Option<DmaNegotiation>,
     },
     Ready {
         size: Size<u32, Physical>,
-        alpha: bool,
+        fourcc: Fourcc,
+        colorimetry: VideoColorimetry,
         dma_negotiation: Option<DmaNegotiation>,
         // Lazily-initialized to keep the initialization to a single place.
         damage_tracker: Option<OutputDamageTracker>,
+        capture_scene: CaptureSceneTracker,
         cursor_damage_tracker: Option<OutputDamageTracker>,
         last_cursor_location: Option<Point<i32, Physical>>,
     },
@@ -222,11 +233,24 @@ impl<'a, E: Element> CursorData<'a, E> {
     }
 }
 
+fn video_format_to_fourcc(format: VideoFormat) -> Option<(Fourcc, bool)> {
+    match format {
+        VideoFormat::BGRA => Some((Fourcc::Argb8888, true)),
+        VideoFormat::BGRx => Some((Fourcc::Xrgb8888, false)),
+        VideoFormat::ABGR_210LE => Some((Fourcc::Abgr2101010, true)),
+        VideoFormat::xBGR_210LE => Some((Fourcc::Xbgr2101010, false)),
+        VideoFormat::ARGB_210LE => Some((Fourcc::Argb2101010, true)),
+        VideoFormat::xRGB_210LE => Some((Fourcc::Xrgb2101010, false)),
+        _ => None,
+    }
+}
+
 fn make_video_params(
     format: VideoFormat,
     modifiers: &[Modifier],
     size: Size<u32, Physical>,
     refresh: u32,
+    colorimetry: VideoColorimetry,
 ) -> pod::Object {
     let mut properties = vec![
         pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
@@ -260,7 +284,46 @@ fn make_video_params(
             }
         ),
         pod::property!(FormatProperties::VideoFormat, Id, format),
+        Property {
+            key: FormatProperties::VideoColorRange.as_raw(),
+            flags: PropertyFlags::empty(),
+            value: pod::Value::Id(spa::utils::Id(SPA_VIDEO_COLOR_RANGE_0_255)),
+        },
+        Property {
+            key: FormatProperties::VideoColorMatrix.as_raw(),
+            flags: PropertyFlags::empty(),
+            value: pod::Value::Id(spa::utils::Id(SPA_VIDEO_COLOR_MATRIX_RGB)),
+        },
     ];
+
+    match colorimetry {
+        VideoColorimetry::SdrBt709Srgb => {
+            properties.push(Property {
+                key: FormatProperties::VideoColorPrimaries.as_raw(),
+                flags: PropertyFlags::empty(),
+                value: pod::Value::Id(spa::utils::Id(SPA_VIDEO_COLOR_PRIMARIES_BT709)),
+            });
+            properties.push(Property {
+                key: FormatProperties::VideoTransferFunction.as_raw(),
+                flags: PropertyFlags::empty(),
+                value: pod::Value::Id(spa::utils::Id(SPA_VIDEO_TRANSFER_SRGB)),
+            });
+        }
+        VideoColorimetry::HdrPqBt2020 => {
+            // Mark HDR BT.2020 + PQ as MANDATORY so SDR-only PipeWire consumers that omit
+            // colorimetry cleanly reject these pods and fall back to SDR `BGRA`/`BGRx`.
+            properties.push(Property {
+                key: FormatProperties::VideoColorPrimaries.as_raw(),
+                flags: PropertyFlags::MANDATORY,
+                value: pod::Value::Id(spa::utils::Id(SPA_VIDEO_COLOR_PRIMARIES_BT2020)),
+            });
+            properties.push(Property {
+                key: FormatProperties::VideoTransferFunction.as_raw(),
+                flags: PropertyFlags::MANDATORY,
+                value: pod::Value::Id(spa::utils::Id(SPA_VIDEO_TRANSFER_SMPTE2084)),
+            });
+        }
+    }
 
     if !modifiers.is_empty() {
         let dont_fixate = if modifiers.len() > 1 {
@@ -301,10 +364,37 @@ fn make_initial_video_params(
     size: Size<u32, Physical>,
     refresh: u32,
     alpha: bool,
+    offer_hdr: bool,
 ) -> Vec<pod::Object> {
     let mut rv = Vec::new();
 
-    let mut push_alpha = |alpha| {
+    if offer_hdr {
+        let mut push_hdr = |format: VideoFormat, fourcc: Fourcc| {
+            let modifiers: Vec<_> = possible_modifiers
+                .iter()
+                .filter_map(|f| (f.code == fourcc).then_some(f.modifier))
+                .collect();
+            if !modifiers.is_empty() {
+                trace!("offering HDR {format:?}: {modifiers:?}");
+                rv.push(make_video_params(
+                    format,
+                    &modifiers,
+                    size,
+                    refresh,
+                    VideoColorimetry::HdrPqBt2020,
+                ));
+            }
+        };
+
+        if alpha {
+            push_hdr(VideoFormat::ABGR_210LE, Fourcc::Abgr2101010);
+            push_hdr(VideoFormat::ARGB_210LE, Fourcc::Argb2101010);
+        }
+        push_hdr(VideoFormat::xBGR_210LE, Fourcc::Xbgr2101010);
+        push_hdr(VideoFormat::xRGB_210LE, Fourcc::Xrgb2101010);
+    }
+
+    let mut push_sdr = |alpha| {
         let format = if alpha {
             VideoFormat::BGRA
         } else {
@@ -322,26 +412,38 @@ fn make_initial_video_params(
             .filter_map(|f| (f.code == fourcc).then_some(f.modifier))
             .collect();
 
-        trace!("offering: {modifiers:?}");
+        trace!("offering SDR {format:?}: {modifiers:?}");
 
         if !modifiers.is_empty() {
-            rv.push(make_video_params(format, &modifiers, size, refresh));
+            rv.push(make_video_params(
+                format,
+                &modifiers,
+                size,
+                refresh,
+                VideoColorimetry::SdrBt709Srgb,
+            ));
         }
-        rv.push(make_video_params(format, &[], size, refresh));
+        rv.push(make_video_params(
+            format,
+            &[],
+            size,
+            refresh,
+            VideoColorimetry::SdrBt709Srgb,
+        ));
     };
 
     if alpha {
-        push_alpha(true);
+        push_sdr(true);
     }
-    push_alpha(false);
+    push_sdr(false);
 
     rv
 }
 
 macro_rules! make_params {
-    ($params:ident, $formats:expr, $size:expr, $refresh:expr, $alpha:expr) => {
-        let $params = make_initial_video_params($formats, $size, $refresh, $alpha);
-        let mut bufs = [const { Vec::new() }; 4]; // Maximum possible params len.
+    ($params:ident, $formats:expr, $size:expr, $refresh:expr, $alpha:expr, $offer_hdr:expr) => {
+        let $params = make_initial_video_params($formats, $size, $refresh, $alpha, $offer_hdr);
+        let mut bufs = vec![Vec::new(); $params.len()];
         let mut $params: Vec<_> = $params
             .into_iter()
             .zip(&mut bufs)
@@ -408,6 +510,7 @@ impl PipeWire {
         size: Size<i32, Physical>,
         refresh: u32,
         alpha: bool,
+        offer_hdr: bool,
         mut cursor_mode: CursorMode,
         signal_ctx: SignalEmitter<'static>,
     ) -> anyhow::Result<Cast> {
@@ -601,11 +704,20 @@ impl PipeWire {
                             return;
                         }
 
-                        let format_has_alpha = format.format() == VideoFormat::BGRA;
-                        let fourcc = if format_has_alpha {
-                            Fourcc::Argb8888
+                        let Some((fourcc, format_has_alpha)) =
+                            video_format_to_fourcc(format.format())
+                        else {
+                            warn!("unsupported negotiated format: {:?}", format.format());
+                            stop_cast();
+                            return;
+                        };
+                        let colorimetry = if format.transfer_function()
+                            == SPA_VIDEO_TRANSFER_SMPTE2084
+                            && format.color_primaries() == SPA_VIDEO_COLOR_PRIMARIES_BT2020
+                        {
+                            VideoColorimetry::HdrPqBt2020
                         } else {
-                            Fourcc::Xrgb8888
+                            VideoColorimetry::SdrBt709Srgb
                         };
 
                         let max_frame_rate = format.max_framerate();
@@ -686,7 +798,8 @@ impl PipeWire {
 
                                 *state = CastState::ConfirmationPending {
                                     size: format_size,
-                                    alpha: format_has_alpha,
+                                    fourcc,
+                                    colorimetry,
                                     dma_negotiation: Some(DmaNegotiation {
                                         modifier,
                                         plane_count: plane_count as i32,
@@ -698,6 +811,7 @@ impl PipeWire {
                                     &[modifier],
                                     format_size,
                                     inner.refresh,
+                                    colorimetry,
                                 );
                                 let mut b = Vec::new();
                                 let pod = make_pod(&mut b, o);
@@ -707,7 +821,8 @@ impl PipeWire {
                                     &formats,
                                     format_size,
                                     inner.refresh,
-                                    format_has_alpha
+                                    format_has_alpha,
+                                    offer_hdr
                                 );
                                 params.insert(0, pod);
 
@@ -722,45 +837,65 @@ impl PipeWire {
                         }
 
                         let o1 = if prop_modifier.is_some() {
-                            // Verify that alpha and modifier didn't change.
-                            let plane_count = match &*state {
+                            // Verify that format, colorimetry, and modifier didn't change.
+                            let plane_count = match &mut *state {
                                 CastState::ConfirmationPending {
                                     size,
-                                    alpha,
+                                    fourcc: prev_fourcc,
+                                    colorimetry: prev_colorimetry,
                                     dma_negotiation: Some(dma_negotiation),
-                                }
-                                | CastState::Ready {
-                                    size,
-                                    alpha,
-                                    dma_negotiation: Some(dma_negotiation),
-                                    ..
-                                } if *alpha == format_has_alpha
+                                } if *prev_fourcc == fourcc
+                                    && *prev_colorimetry == colorimetry
                                     && dma_negotiation.modifier
                                         == Modifier::from(format.modifier()) =>
                                 {
                                     let size = *size;
-                                    let alpha = *alpha;
                                     let dma_negotiation = *dma_negotiation;
-
-                                    let (damage_tracker, cursor_damage_tracker) =
-                                        if let CastState::Ready {
-                                            damage_tracker,
-                                            cursor_damage_tracker,
-                                            ..
-                                        } = &mut *state
-                                        {
-                                            (damage_tracker.take(), cursor_damage_tracker.take())
-                                        } else {
-                                            (None, None)
-                                        };
 
                                     debug!("moving to ready state");
 
                                     *state = CastState::Ready {
                                         size,
-                                        alpha,
+                                        fourcc,
+                                        colorimetry,
+                                        dma_negotiation: Some(dma_negotiation),
+                                        damage_tracker: None,
+                                        capture_scene: CaptureSceneTracker::new(),
+                                        cursor_damage_tracker: None,
+                                        last_cursor_location: None,
+                                    };
+
+                                    dma_negotiation.plane_count
+                                }
+                                CastState::Ready {
+                                    size,
+                                    fourcc: prev_fourcc,
+                                    colorimetry: prev_colorimetry,
+                                    dma_negotiation: Some(dma_negotiation),
+                                    damage_tracker,
+                                    capture_scene,
+                                    cursor_damage_tracker,
+                                    ..
+                                } if *prev_fourcc == fourcc
+                                    && *prev_colorimetry == colorimetry
+                                    && dma_negotiation.modifier
+                                        == Modifier::from(format.modifier()) =>
+                                {
+                                    let size = *size;
+                                    let dma_negotiation = *dma_negotiation;
+                                    let damage_tracker = damage_tracker.take();
+                                    let capture_scene = mem::take(capture_scene);
+                                    let cursor_damage_tracker = cursor_damage_tracker.take();
+
+                                    debug!("moving to ready state");
+
+                                    *state = CastState::Ready {
+                                        size,
+                                        fourcc,
+                                        colorimetry,
                                         dma_negotiation: Some(dma_negotiation),
                                         damage_tracker,
+                                        capture_scene,
                                         cursor_damage_tracker,
                                         last_cursor_location: None,
                                     };
@@ -774,7 +909,7 @@ impl PipeWire {
                                         return;
                                     };
 
-                                    // We're negotiating a single modifier, or alpha or modifier
+                                    // We're negotiating a single modifier, or format/modifier
                                     // changed, so we need to do a test allocation.
                                     let (modifier, plane_count) = match find_preferred_modifier(
                                         gbm,
@@ -798,12 +933,14 @@ impl PipeWire {
 
                                     *state = CastState::Ready {
                                         size: format_size,
-                                        alpha: format_has_alpha,
+                                        fourcc,
+                                        colorimetry,
                                         dma_negotiation: Some(DmaNegotiation {
                                             modifier,
                                             plane_count: plane_count as i32,
                                         }),
                                         damage_tracker: None,
+                                        capture_scene: CaptureSceneTracker::new(),
                                         cursor_damage_tracker: None,
                                         last_cursor_location: None,
                                     };
@@ -846,9 +983,11 @@ impl PipeWire {
 
                             *state = CastState::Ready {
                                 size: format_size,
-                                alpha: format_has_alpha,
+                                fourcc,
+                                colorimetry,
                                 dma_negotiation: None,
                                 damage_tracker: None,
+                                capture_scene: CaptureSceneTracker::new(),
                                 cursor_damage_tracker: None,
                                 last_cursor_location: None,
                             };
@@ -961,7 +1100,7 @@ impl PipeWire {
 
         trace!("starting pw stream with size={pending_size:?}, refresh={refresh:?}");
 
-        make_params!(params, &formats, pending_size, refresh, alpha);
+        make_params!(params, &formats, pending_size, refresh, alpha, offer_hdr);
         stream
             .connect(
                 Direction::Output,
@@ -981,6 +1120,7 @@ impl PipeWire {
             dynamic_target: false,
             formats,
             offer_alpha: alpha,
+            offer_hdr,
             cursor_mode,
             last_frame_time: Duration::ZERO,
             last_frame_interval: Duration::ZERO,
@@ -995,6 +1135,16 @@ impl PipeWire {
 impl Cast {
     pub fn is_active(&self) -> bool {
         self.inner.borrow().is_active
+    }
+
+    pub fn is_hdr_negotiated(&self) -> bool {
+        matches!(
+            self.inner.borrow().state,
+            CastState::Ready {
+                colorimetry: VideoColorimetry::HdrPqBt2020,
+                ..
+            }
+        )
     }
 
     pub fn node_id(&self) -> Option<u32> {
@@ -1028,7 +1178,8 @@ impl Cast {
             &self.formats,
             new_size,
             inner.refresh,
-            self.offer_alpha
+            self.offer_alpha,
+            self.offer_hdr
         );
         self.stream
             .update_params(&mut params)
@@ -1049,7 +1200,14 @@ impl Cast {
         inner.refresh = refresh;
 
         let size = inner.state.expected_format_size();
-        make_params!(params, &self.formats, size, refresh, self.offer_alpha);
+        make_params!(
+            params,
+            &self.formats,
+            size,
+            refresh,
+            self.offer_alpha,
+            self.offer_hdr
+        );
         self.stream
             .update_params(&mut params)
             .context("error updating stream params")?;
@@ -1256,6 +1414,7 @@ impl Cast {
 
         let CastState::Ready {
             damage_tracker,
+            capture_scene,
             cursor_damage_tracker,
             last_cursor_location,
             ..
@@ -1280,6 +1439,7 @@ impl Cast {
         };
         if *t_scale != scale {
             *damage_tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
+            capture_scene.invalidate();
             *cursor_damage_tracker = OutputDamageTracker::new(
                 Size::from((CURSOR_WIDTH as _, CURSOR_HEIGHT as _)),
                 scale,
@@ -1296,6 +1456,7 @@ impl Cast {
             elements = &elements[cursor_data.elem_count..];
         }
         let (damage, states) = damage_tracker.damage_output(1, elements).unwrap();
+        let has_scene_damage = damage.is_some();
 
         if self.cursor_mode == CursorMode::Metadata {
             let (damage, _states) = cursor_damage_tracker
@@ -1306,7 +1467,7 @@ impl Cast {
                 redraw_cursor || *last_cursor_location != Some(cursor_data.location);
         }
 
-        if damage.is_none() && !has_cursor_update {
+        if !has_scene_damage && !has_cursor_update {
             trace!("no damage, skipping frame");
             return false;
         }
@@ -1315,6 +1476,11 @@ impl Cast {
 
         let Some(pw_buffer) = self.dequeue_available_buffer() else {
             warn!("no available buffer in pw stream, skipping frame");
+            if has_scene_damage {
+                if let CastState::Ready { capture_scene, .. } = &mut self.inner.borrow_mut().state {
+                    capture_scene.invalidate();
+                }
+            }
             return false;
         };
         let buffer = pw_buffer.as_ptr();
@@ -1323,14 +1489,15 @@ impl Cast {
         let inner_ = &mut *inner;
         let CastState::Ready {
             damage_tracker,
-            alpha,
+            capture_scene,
+            fourcc,
             ..
         } = &mut inner_.state
         else {
             unreachable!()
         };
         let damage_tracker = damage_tracker.as_mut().unwrap();
-        let alpha = *alpha;
+        let fourcc = *fourcc;
 
         unsafe {
             let spa_buffer = (*buffer).buffer;
@@ -1354,17 +1521,12 @@ impl Cast {
                         elements,
                         states,
                         capture_color,
+                        Some(capture_scene),
                     )
                     .map(|x| (x, SharingBuf::Dma))
                 }
                 x if x == DataType::MemFd.as_raw() => {
                     let shmbuf = &inner_.shmbufs[&fd];
-
-                    let fourcc = if alpha {
-                        Fourcc::Argb8888
-                    } else {
-                        Fourcc::Xrgb8888
-                    };
 
                     render_to_shmbuf(
                         renderer,
@@ -1374,6 +1536,7 @@ impl Cast {
                         elements,
                         states,
                         capture_color,
+                        Some(capture_scene),
                     )
                     .map(|()| (SyncPoint::signaled(), SharingBuf::Shm(shmbuf.layout)))
                 }
@@ -1405,11 +1568,13 @@ impl Cast {
         // Clear out the damage tracker if we're in Ready state.
         if let CastState::Ready {
             damage_tracker,
+            capture_scene,
             cursor_damage_tracker,
             ..
         } = &mut inner.state
         {
             *damage_tracker = None;
+            capture_scene.invalidate();
             *cursor_damage_tracker = None;
         };
         drop(inner);
@@ -1470,7 +1635,7 @@ impl CastInner {
     ) -> anyhow::Result<bool> {
         let CastState::Ready {
             size,
-            alpha,
+            fourcc,
             dma_negotiation,
             ..
         } = self.state
@@ -1483,7 +1648,7 @@ impl CastInner {
             Some(DmaNegotiation { modifier, .. }) => {
                 trace!(
                     "pw stream: add_buffer (dma), size={size:?}, \
-                     alpha={alpha}, modifier={modifier:?}"
+                     fourcc={fourcc}, modifier={modifier:?}"
                 );
 
                 let Some(gbm) = gbm else {
@@ -1493,12 +1658,6 @@ impl CastInner {
 
                 unsafe {
                     let spa_buffer = (*buffer).buffer;
-
-                    let fourcc = if alpha {
-                        Fourcc::Argb8888
-                    } else {
-                        Fourcc::Xrgb8888
-                    };
 
                     let dmabuf = allocate_dmabuf(gbm, size, fourcc, modifier)
                         .context("error allocating dmabuf")?;
@@ -1539,7 +1698,7 @@ impl CastInner {
                 Ok(self.dmabufs.len() == 1)
             }
             None => {
-                trace!("pw stream: add_buffer (shm), size={size:?}, alpha={alpha}");
+                trace!("pw stream: add_buffer (shm), size={size:?}, fourcc={fourcc}");
                 unsafe {
                     let spa_buffer = (*buffer).buffer;
 
@@ -1965,6 +2124,7 @@ fn render_to_shmbuf(
     elements: &[impl RenderElement<GlesRenderer>],
     states: RenderElementStates,
     capture_color: Option<&crate::color::OutputColorState>,
+    capture_scene: Option<&mut CaptureSceneTracker>,
 ) -> anyhow::Result<()> {
     let _span = tracy_client::span!();
     let (size, _scale, _transform) = damage_tracker.mode().try_into().unwrap();
@@ -1981,6 +2141,7 @@ fn render_to_shmbuf(
         elements,
         states,
         capture_color,
+        capture_scene,
     )?;
 
     let bytes = renderer
@@ -2007,5 +2168,90 @@ mod tests {
 
         assert!(ShmLayout::new(Size::from((536_870_912, 1))).is_err());
         assert!(ShmLayout::new(Size::from((500_000_000, 3))).is_err());
+    }
+
+    #[test]
+    fn video_params_include_colorimetry_and_hdr_mandatory_flags() {
+        use smithay::backend::allocator::Format;
+
+        let formats: FormatSet = [
+            Format {
+                code: Fourcc::Xbgr2101010,
+                modifier: Modifier::Linear,
+            },
+            Format {
+                code: Fourcc::Xrgb8888,
+                modifier: Modifier::Linear,
+            },
+        ]
+        .into_iter()
+        .collect();
+        let size = Size::from((1920, 1080));
+
+        // SDR stream advertises BT.709 + sRGB + Full range without MANDATORY on colorimetry.
+        let sdr_objs = make_initial_video_params(&formats, size, 60_000, false, false);
+        assert_eq!(sdr_objs.len(), 2); // BGRx dmabuf + BGRx shm
+        for obj in &sdr_objs {
+            let primaries = obj
+                .properties
+                .iter()
+                .find(|p| p.key == FormatProperties::VideoColorPrimaries.as_raw())
+                .expect("missing color primaries");
+            assert!(!primaries.flags.contains(PropertyFlags::MANDATORY));
+            assert_eq!(
+                primaries.value,
+                pod::Value::Id(spa::utils::Id(SPA_VIDEO_COLOR_PRIMARIES_BT709))
+            );
+            let tf = obj
+                .properties
+                .iter()
+                .find(|p| p.key == FormatProperties::VideoTransferFunction.as_raw())
+                .expect("missing transfer function");
+            assert!(!tf.flags.contains(PropertyFlags::MANDATORY));
+            assert_eq!(
+                tf.value,
+                pod::Value::Id(spa::utils::Id(SPA_VIDEO_TRANSFER_SRGB))
+            );
+            let mut buf = Vec::new();
+            let _pod = make_pod(&mut buf, obj.clone());
+        }
+
+        // HDR stream advertises 10-bit PQ BT.2020 first (MANDATORY colorimetry) + SDR fallback.
+        let hdr_objs = make_initial_video_params(&formats, size, 60_000, false, true);
+        assert_eq!(hdr_objs.len(), 3); // xBGR_210LE HDR dmabuf + BGRx SDR dmabuf + BGRx SDR shm
+        let first = &hdr_objs[0];
+        let fmt_prop = first
+            .properties
+            .iter()
+            .find(|p| p.key == FormatProperties::VideoFormat.as_raw())
+            .unwrap();
+        assert_eq!(
+            fmt_prop.value,
+            pod::Value::Id(spa::utils::Id(VideoFormat::xBGR_210LE.as_raw()))
+        );
+        let primaries = first
+            .properties
+            .iter()
+            .find(|p| p.key == FormatProperties::VideoColorPrimaries.as_raw())
+            .unwrap();
+        assert!(primaries.flags.contains(PropertyFlags::MANDATORY));
+        assert_eq!(
+            primaries.value,
+            pod::Value::Id(spa::utils::Id(SPA_VIDEO_COLOR_PRIMARIES_BT2020))
+        );
+        let tf = first
+            .properties
+            .iter()
+            .find(|p| p.key == FormatProperties::VideoTransferFunction.as_raw())
+            .unwrap();
+        assert!(tf.flags.contains(PropertyFlags::MANDATORY));
+        assert_eq!(
+            tf.value,
+            pod::Value::Id(spa::utils::Id(SPA_VIDEO_TRANSFER_SMPTE2084))
+        );
+        for obj in hdr_objs {
+            let mut buf = Vec::new();
+            let _pod = make_pod(&mut buf, obj);
+        }
     }
 }

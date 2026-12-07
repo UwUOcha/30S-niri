@@ -19,6 +19,7 @@ use crate::color::OutputColorState;
 use crate::render_helpers::background_effect::{PostprocessParams, RenderParams};
 use crate::render_helpers::blur::scale_buffer_rect;
 use crate::render_helpers::clipped_surface::ClippedSurfaceRenderElement;
+use crate::render_helpers::color_pipeline::LinearSceneKey;
 use crate::render_helpers::effect_buffer::EffectBuffer;
 use crate::render_helpers::renderer::AsGlesFrame as _;
 use crate::render_helpers::shaders::{mat3_uniform, Shaders};
@@ -73,6 +74,7 @@ impl Default for XrayPos {
 pub struct XrayElement {
     buffer: Rc<RefCell<EffectBuffer>>,
     id: Id,
+    color_key: Option<LinearSceneKey>,
     geometry: Rectangle<f64, Logical>,
     clip_geo: Rectangle<f64, Logical>,
     clip_corner_radius: CornerRadius,
@@ -127,14 +129,15 @@ impl Xray {
 
         let mut skip_backdrop = intersection_with_backdrop.is_none();
 
+        let color_key = LinearSceneKey::from_renderer(ctx.renderer);
         let mut background = self.background[ctx.target as usize].borrow_mut();
         let bg_has_elements = background.has_elements();
         let needs_background =
             bg_has_elements || self.workspaces.iter().any(|(_, c)| c.a() > 0.0);
         if needs_background {
-            let prev = background.commit();
+            let prev = background.commit_for(&color_key);
             if background.prepare(ctx.renderer, blur) {
-                if background.commit() != prev {
+                if background.commit_for(&color_key) != prev {
                     trace!("background damaged");
                 }
 
@@ -201,7 +204,8 @@ impl Xray {
 
                     let elem = XrayElement {
                         buffer: self.background[ctx.target as usize].clone(),
-                        id: background.id().clone(),
+                        id: background.id_for(&color_key),
+                        color_key: color_key.clone(),
                         geometry,
                         clip_geo,
                         clip_corner_radius: corner_radius,
@@ -227,9 +231,9 @@ impl Xray {
             return;
         }
 
-        let prev = backdrop.commit();
+        let prev = backdrop.commit_for(&color_key);
         if backdrop.prepare(ctx.renderer, blur) {
-            if backdrop.commit() != prev {
+            if backdrop.commit_for(&color_key) != prev {
                 trace!("backdrop damaged");
             }
 
@@ -254,7 +258,8 @@ impl Xray {
 
             let elem = XrayElement {
                 buffer: self.backdrop[ctx.target as usize].clone(),
-                id: backdrop.id().clone(),
+                id: backdrop.id_for(&color_key),
+                color_key,
                 geometry: params.geometry,
                 clip_geo,
                 clip_corner_radius: corner_radius,
@@ -280,11 +285,12 @@ impl XrayElement {
         output_color: Option<&OutputColorState>,
         linear_input: bool,
         linear_output: bool,
-    ) -> [Uniform<'static>; 13] {
+    ) -> [Uniform<'static>; 14] {
         let bg_color = match output_color {
             Some(out) => out.srgb_color_to_linear_scene(self.bg_color),
             None => self.bg_color,
         };
+        let sdr_eotf = output_color.map_or(0.0f32, OutputColorState::sdr_eotf_shader_flag);
         [
             Uniform::new("niri_scale", self.scale),
             Uniform::new("geo_size", <[f32; 2]>::from(self.clip_geo_size)),
@@ -301,6 +307,7 @@ impl XrayElement {
                 "niri_linear_output",
                 if linear_output { 1.0f32 } else { 0.0 },
             ),
+            Uniform::new("niri_sdr_eotf", sdr_eotf),
             Uniform::new("bg_color", bg_color.components()),
         ]
     }
@@ -312,7 +319,7 @@ impl Element for XrayElement {
     }
 
     fn current_commit(&self) -> CommitCounter {
-        self.buffer.borrow().commit()
+        self.buffer.borrow().commit_for(&self.color_key)
     }
 
     fn src(&self) -> Rectangle<f64, Buffer> {

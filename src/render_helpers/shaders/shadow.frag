@@ -22,6 +22,7 @@ uniform vec2 window_geo_size;
 uniform vec4 window_corner_radius;
 uniform float niri_linear_output;
 uniform mat3 niri_srgb_to_target;
+uniform vec4 niri_sdr_params;
 
 // Based on: https://madebyevan.com/shaders/fast-rounded-rectangle-shadows/
 //
@@ -75,6 +76,7 @@ float roundedBoxShadow(vec2 lower, vec2 upper, vec2 point, float sigma, float co
 }
 
 float niri_rounding_alpha(vec2 coords, vec2 size, vec4 corner_radius);
+vec3 niri_ui_sdr_to_linear_scene(vec3 unpremul, mat3 srgb_to_target, vec4 sdr_params);
 
 void main() {
     vec3 coords_geo = input_to_geo * vec3(niri_v_coords, 1.0);
@@ -114,12 +116,7 @@ void main() {
 
     if (niri_linear_output > 0.5 && color.a > 0.0) {
         vec3 unpremul = clamp(color.rgb / color.a, 0.0, 1.0);
-        vec3 lin = vec3(
-            unpremul.r > 0.0 ? pow(unpremul.r, 2.2) : 0.0,
-            unpremul.g > 0.0 ? pow(unpremul.g, 2.2) : 0.0,
-            unpremul.b > 0.0 ? pow(unpremul.b, 2.2) : 0.0
-        );
-        color.rgb = max(niri_srgb_to_target * lin, vec3(0.0)) * color.a;
+        color.rgb = niri_ui_sdr_to_linear_scene(unpremul, niri_srgb_to_target, niri_sdr_params) * color.a;
     }
 
 #if defined(DEBUG_FLAGS)

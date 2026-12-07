@@ -23,6 +23,7 @@ use zwlr_screencopy_frame_v1::{Flags, ZwlrScreencopyFrameV1};
 use zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 
 use crate::protocols::EmptyData;
+use crate::render_helpers::color_pipeline::CaptureSceneTracker;
 use crate::render_helpers::CaptureBuffer;
 use crate::utils::{get_credentials_for_client, get_monotonic_time, CastSessionId, CastStreamId};
 
@@ -43,6 +44,7 @@ pub struct ScreencopyQueue {
     /// Credentials of this wlr-screencopy client, if known.
     credentials: Option<Credentials>,
     damage_tracker: OutputDamageTracker,
+    capture_scene: CaptureSceneTracker,
     /// Frames waiting for the client to call copy or destroy.
     pending_frames: HashSet<ZwlrScreencopyFrameV1>,
     /// Queue of screencopies waiting for a corresponding output redraw with damage.
@@ -94,6 +96,7 @@ impl ScreencopyQueue {
     pub fn new(credentials: Option<Credentials>) -> Self {
         Self {
             damage_tracker: OutputDamageTracker::new((0, 0), 1.0, Transform::Normal),
+            capture_scene: CaptureSceneTracker::new(),
             pending_frames: HashSet::new(),
             screencopies: Vec::new(),
             cast: None,
@@ -114,13 +117,20 @@ impl ScreencopyQueue {
         self.credentials
     }
 
-    pub fn split(&mut self) -> (&mut OutputDamageTracker, Option<&Screencopy>) {
+    pub fn split(
+        &mut self,
+    ) -> (
+        &mut OutputDamageTracker,
+        &mut CaptureSceneTracker,
+        Option<&Screencopy>,
+    ) {
         let ScreencopyQueue {
             damage_tracker,
+            capture_scene,
             screencopies,
             ..
         } = self;
-        (damage_tracker, screencopies.first())
+        (damage_tracker, capture_scene, screencopies.first())
     }
 
     pub fn push(&mut self, screencopy: Screencopy) {
@@ -243,9 +253,9 @@ impl ScreencopyManagerState {
     pub fn damage_tracker(
         &mut self,
         manager: &ZwlrScreencopyManagerV1,
-    ) -> Option<&mut OutputDamageTracker> {
+    ) -> Option<(&mut OutputDamageTracker, &mut CaptureSceneTracker)> {
         let queue = self.queues.get_mut(manager)?;
-        Some(&mut queue.damage_tracker)
+        Some((&mut queue.damage_tracker, &mut queue.capture_scene))
     }
 
     pub fn remove_output(&mut self, output: &Output) {

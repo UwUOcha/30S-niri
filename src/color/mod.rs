@@ -13,6 +13,7 @@ pub use math::{
     bradford_adaptation_matrix, bt2390_eetf, gamma22_eotf, gamma22_oetf, pq_eotf, pq_oetf,
     rgb_to_rgb_matrix, srgb_eotf, srgb_oetf, Chromaticity, Primaries, PQ_MAX_NITS,
 };
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::drm::compositor::CursorColorTransform;
 use smithay::backend::renderer::element::scanout_color::{PlaneColorTransform, PlaneEotf};
 use smithay::backend::renderer::Color32F;
@@ -839,15 +840,71 @@ impl OutputColorState {
         };
 
         let mut lin = Vec3::new(eotf(ur), eotf(ug), eotf(ub));
-        let mat = rgb_to_rgb_matrix(Primaries::SRGB, self.target_primaries, true);
-        lin = (mat * lin).max(Vec3::ZERO);
-
         if self.hdr_active && self.sdr_min_luminance > 0.0 {
             let min_scale = (self.sdr_min_luminance / self.scene_white_nits()).clamp(0.0, 0.5);
             lin = lin * (1.0 - min_scale) + Vec3::splat(min_scale);
         }
 
+        let mat = rgb_to_rgb_matrix(Primaries::SRGB, self.target_primaries, true);
+        lin = (mat * lin).max(Vec3::ZERO);
+
+        if self.adjusts_sdr_saturation() {
+            const OKLAB_M2: Mat3 = Mat3::from_cols(
+                Vec3::new(0.2104542553, 1.9779984951, 0.0259040371),
+                Vec3::new(0.7936177850, -2.4285922050, 0.7827717662),
+                Vec3::new(-0.0040720468, 0.4505937099, -0.8086757660),
+            );
+            const OKLAB_M2_INV: Mat3 = Mat3::from_cols(
+                Vec3::new(1.0, 1.0, 1.0),
+                Vec3::new(0.3963377774, -0.1055613458, -0.0894841775),
+                Vec3::new(0.2158037573, -0.0638541728, -1.2914855480),
+            );
+            let (target_to_lms, lms_to_target) = self.target_primaries.oklab_lms_matrices();
+            let lms = target_to_lms * lin;
+            let signed_cbrt = |v: f32| v.signum() * v.abs().powf(1.0 / 3.0);
+            let lms_p = Vec3::new(signed_cbrt(lms.x), signed_cbrt(lms.y), signed_cbrt(lms.z));
+            let mut lab = OKLAB_M2 * lms_p;
+            lab.y *= self.sdr_saturation;
+            lab.z *= self.sdr_saturation;
+            let lms_p2 = OKLAB_M2_INV * lab;
+            let lms2 = lms_p2 * lms_p2 * lms_p2;
+            lin = (lms_to_target * lms2).max(Vec3::ZERO);
+        }
+
         Color32F::new(lin.x * a, lin.y * a, lin.z * a, a)
+    }
+
+    /// Packed `[sdr_eotf, sdr_min_scale, sdr_saturation, 0.0]` uniform for UI shaders
+    /// (`border.frag`, `shadow.frag`, `gradient_fade.frag`, `close_epilogue.frag`).
+    pub fn ui_sdr_shader_params(&self) -> [f32; 4] {
+        let min_scale = if self.hdr_active && self.sdr_min_luminance > 0.0 {
+            (self.sdr_min_luminance / self.scene_white_nits()).clamp(0.0, 0.5)
+        } else {
+            0.0
+        };
+        [
+            self.sdr_eotf_shader_flag(),
+            min_scale,
+            self.sdr_saturation,
+            0.0,
+        ]
+    }
+
+    /// Shader flag selecting the active SDR transfer curve (`0.0` = Gamma 2.2, `1.0` = sRGB).
+    pub fn sdr_eotf_shader_flag(&self) -> f32 {
+        match self.sdr_eotf {
+            SdrEotf::Gamma22 => 0.0,
+            SdrEotf::Srgb => 1.0,
+        }
+    }
+
+    /// Returns a copy of this color state tuned for capturing into a destination buffer of
+    /// format `fourcc` (adjusting `output_bpc` so 10-bit buffers get 10-bit dithering and
+    /// floating-point/16-bit buffers skip integer quantization dithering).
+    pub fn with_capture_fourcc(&self, fourcc: Fourcc) -> Self {
+        let mut out = self.clone();
+        out.output_bpc = capture_bpc_for_fourcc(fourcc);
+        out
     }
 
     /// Divisor of the CRTC PQ encoding in KMS color pipeline mode: a linear scene value of
@@ -1365,6 +1422,28 @@ impl FinalizeShaderColorParams {
             },
             frame_index: (frame_index % 64) as f32,
         }
+    }
+}
+
+/// Effective per-channel bit depth for a capture target pixel format.
+///
+/// Used by capture finalization so 10-bit integer buffers receive 10-bit TPDF dithering (`1/1023`)
+/// instead of 8-bit noise (`1/255`), and FP16 / 16-bit buffers disable integer dithering (`16`).
+pub fn capture_bpc_for_fourcc(fourcc: Fourcc) -> u8 {
+    match fourcc {
+        Fourcc::Abgr16161616f
+        | Fourcc::Argb16161616f
+        | Fourcc::Xbgr16161616f
+        | Fourcc::Xrgb16161616f => 16,
+        Fourcc::Abgr2101010
+        | Fourcc::Argb2101010
+        | Fourcc::Xbgr2101010
+        | Fourcc::Xrgb2101010
+        | Fourcc::Bgra1010102
+        | Fourcc::Rgba1010102
+        | Fourcc::Bgrx1010102
+        | Fourcc::Rgbx1010102 => 10,
+        _ => 8,
     }
 }
 
@@ -2117,5 +2196,91 @@ mod tests {
             ..Default::default()
         };
         assert!(output.plane_color_transform(Some(&hdr_surface)).is_none());
+    }
+
+    #[test]
+    fn capture_bpc_for_fourcc_and_finalize_dither_step() {
+        assert_eq!(capture_bpc_for_fourcc(Fourcc::Abgr8888), 8);
+        assert_eq!(capture_bpc_for_fourcc(Fourcc::Argb8888), 8);
+        assert_eq!(capture_bpc_for_fourcc(Fourcc::Xrgb8888), 8);
+        assert_eq!(capture_bpc_for_fourcc(Fourcc::Abgr2101010), 10);
+        assert_eq!(capture_bpc_for_fourcc(Fourcc::Argb2101010), 10);
+        assert_eq!(capture_bpc_for_fourcc(Fourcc::Xbgr2101010), 10);
+        assert_eq!(capture_bpc_for_fourcc(Fourcc::Xrgb2101010), 10);
+        assert_eq!(capture_bpc_for_fourcc(Fourcc::Abgr16161616f), 16);
+        assert_eq!(capture_bpc_for_fourcc(Fourcc::Xbgr16161616f), 16);
+
+        let base = OutputColorState::new_sdr(SdrEotf::Srgb, 8);
+
+        let out8 = base.with_capture_fourcc(Fourcc::Xrgb8888);
+        let fin8 = FinalizeShaderColorParams::from_output(&out8, 0);
+        assert!((fin8.dither_step - 1.0 / 255.0).abs() < 1e-6);
+
+        let out10 = base.with_capture_fourcc(Fourcc::Abgr2101010);
+        let fin10 = FinalizeShaderColorParams::from_output(&out10, 0);
+        assert!((fin10.dither_step - 1.0 / 1023.0).abs() < 1e-6);
+
+        let out16 = base.with_capture_fourcc(Fourcc::Abgr16161616f);
+        let fin16 = FinalizeShaderColorParams::from_output(&out16, 0);
+        assert_eq!(fin16.dither_step, 0.0);
+    }
+
+    #[test]
+    fn srgb_color_to_linear_scene_respects_eotf_min_luminance_and_saturation() {
+        // 1. SdrEotf::Srgb vs SdrEotf::Gamma22 on dark tone 0.04.
+        let g22 = OutputColorState::new_sdr(SdrEotf::Gamma22, 8);
+        let srgb = OutputColorState::new_sdr(SdrEotf::Srgb, 8);
+        let dark = Color32F::new(0.04, 0.04, 0.04, 1.0);
+        let lin_g22 = g22.srgb_color_to_linear_scene(dark);
+        let lin_srgb = srgb.srgb_color_to_linear_scene(dark);
+        assert!((f64::from(lin_g22.r()) - gamma22_eotf(0.04)).abs() < 1e-5);
+        assert!((f64::from(lin_srgb.r()) - srgb_eotf(0.04)).abs() < 1e-5);
+        assert!(
+            lin_srgb.r() > lin_g22.r() * 3.0,
+            "sRGB linear toe should be noticeably brighter than Gamma 2.2 at 0.04"
+        );
+        assert_eq!(g22.ui_sdr_shader_params()[0], 0.0);
+        assert_eq!(srgb.ui_sdr_shader_params()[0], 1.0);
+
+        // 2. Oklab sdr_saturation: 0.0 desaturates to neutral gray; >1.0 boosts chroma;
+        //    pure black & white remain invariant.
+        let mut desat = OutputColorState::new_sdr(SdrEotf::Gamma22, 8);
+        desat.sdr_saturation = 0.0;
+        let red_ish = Color32F::new(0.8, 0.3, 0.2, 1.0);
+        let lin_desat = desat.srgb_color_to_linear_scene(red_ish);
+        assert!(
+            (lin_desat.r() - lin_desat.g()).abs() < 5e-4
+                && (lin_desat.g() - lin_desat.b()).abs() < 5e-4,
+            "sdr_saturation=0.0 should desaturate to neutral gray, got {:?}",
+            lin_desat.components()
+        );
+        assert_eq!(
+            desat.srgb_color_to_linear_scene(Color32F::BLACK).components(),
+            [0.0, 0.0, 0.0, 1.0]
+        );
+        let white_desat = desat.srgb_color_to_linear_scene(Color32F::new(1.0, 1.0, 1.0, 1.0));
+        assert!((white_desat.r() - 1.0).abs() < 5e-4);
+
+        let mut vivid = OutputColorState::new_sdr(SdrEotf::Gamma22, 8);
+        vivid.sdr_saturation = 1.3;
+        let lin_base = g22.srgb_color_to_linear_scene(red_ish);
+        let lin_vivid = vivid.srgb_color_to_linear_scene(red_ish);
+        assert!(
+            (lin_vivid.r() - lin_vivid.b()) > (lin_base.r() - lin_base.b()) + 0.03,
+            "sdr_saturation=1.3 should increase chroma spread: base={:?}, vivid={:?}",
+            lin_base.components(),
+            lin_vivid.components()
+        );
+
+        // 3. HDR sdr_min_luminance lifts black floor in HDR mode and is ignored in SDR mode.
+        let mut hdr = OutputColorState::new_sdr(SdrEotf::Srgb, 10);
+        hdr.hdr_active = true;
+        hdr.target_primaries = Primaries::BT2020;
+        hdr.max_luminance = 1000.0;
+        hdr.sdr_max_luminance = 100.0;
+        hdr.sdr_min_luminance = 2.0;
+        let lifted_black = hdr.srgb_color_to_linear_scene(Color32F::BLACK);
+        assert!((lifted_black.r() - 0.02).abs() < 1e-4);
+        assert!((hdr.ui_sdr_shader_params()[1] - 0.02).abs() < 1e-5);
     }
 }

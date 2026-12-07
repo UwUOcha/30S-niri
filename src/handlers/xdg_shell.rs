@@ -917,10 +917,19 @@ impl XdgShellHandler for State {
 
         let transaction = Transaction::new();
         let blocker = transaction.blocker();
+        let live_color = output
+            .as_ref()
+            .and_then(|o| self.niri.live_linear_color_state_for_output(o));
         self.backend.with_primary_renderer(|renderer| {
-            self.niri
-                .layout
-                .start_close_animation_for_window(renderer, &window, blocker);
+            crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
+                renderer,
+                live_color.as_ref(),
+                |renderer| {
+                    self.niri
+                        .layout
+                        .start_close_animation_for_window(renderer, &window, blocker);
+                },
+            );
         });
 
         let active_window = self.niri.layout.focus().map(|m| &m.window);

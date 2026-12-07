@@ -15,6 +15,7 @@ use smithay::utils::{Logical, Point, Rectangle, Scale, Size, Transform};
 use smithay::wayland::compositor::{Blocker, BlockerState};
 
 use crate::animation::Animation;
+use crate::color::{OutputColorState, SdrEotf};
 use crate::niri_render_elements;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::shader_element::ShaderRenderElement;
@@ -102,23 +103,48 @@ impl ClosingWindow {
     ) -> anyhow::Result<Self> {
         let _span = tracy_client::span!("ClosingWindow::new");
 
+        let linear_output = renderer
+            .color_context()
+            .and_then(|c| c.downcast_ref::<OutputColorState>())
+            .cloned();
+        let desired_format = if linear_output.is_some() {
+            Fourcc::Abgr16161616f
+        } else {
+            Fourcc::Abgr8888
+        };
+
         let mut render_to_texture = |elements: Vec<E>| -> anyhow::Result<_> {
             let (texture, _sync_point, geo) = render_to_encompassing_texture(
                 renderer,
                 scale,
                 Transform::Normal,
-                Fourcc::Abgr8888,
+                desired_format,
                 &elements,
             )
+            .or_else(|_| {
+                render_to_encompassing_texture(
+                    renderer,
+                    scale,
+                    Transform::Normal,
+                    Fourcc::Abgr8888,
+                    &elements,
+                )
+            })
             .context("error rendering to texture")?;
 
-            let buffer = TextureBuffer::from_texture(
+            let is_fp16 = texture.format() == Some(Fourcc::Abgr16161616f);
+            let mut buffer = TextureBuffer::from_texture(
                 renderer,
                 texture,
                 scale,
                 Transform::Normal,
                 Vec::new(),
             );
+            if is_fp16 {
+                if let Some(output_color) = &linear_output {
+                    buffer.set_linear_scene(output_color);
+                }
+            }
 
             let offset = geo.loc.to_f64().to_logical(scale);
 
@@ -249,6 +275,12 @@ impl ClosingWindow {
             let geo_to_tex =
                 Mat3::from_translation(-tex_loc / tex_size) * Mat3::from_scale(geo_size / tex_size);
 
+            let linear_input = match buffer.linear_scene() {
+                None => 0.0f32,
+                Some(ls) if ls.sdr_eotf == SdrEotf::Srgb => 2.0f32,
+                Some(_) => 1.0f32,
+            };
+
             let elem = ShaderRenderElement::new(
                 ProgramType::Close,
                 view_rect.size,
@@ -262,6 +294,7 @@ impl ClosingWindow {
                     Uniform::new("niri_progress", progress as f32),
                     Uniform::new("niri_clamped_progress", clamped_progress as f32),
                     Uniform::new("niri_random_seed", self.random_seed),
+                    Uniform::new("niri_linear_input", linear_input),
                 ]),
                 HashMap::from([(String::from("niri_tex"), buffer.texture().clone())]),
                 Kind::Unspecified,

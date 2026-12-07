@@ -11,13 +11,15 @@ use smithay::backend::renderer::{
 };
 use smithay::utils::{Buffer, Logical, Physical, Scale, Size, Transform};
 
-use crate::color::{OutputColorState, Primaries};
 use crate::niri::OutputRenderElements;
 use crate::render_helpers::blur::{Blur, BlurOptions};
+use crate::render_helpers::color_pipeline::LinearSceneKey;
+
+const MAX_EFFECT_SLOTS: usize = 2;
 
 #[derive(Debug)]
 pub struct EffectBuffer {
-    /// Id to be used for this effect buffer's elements.
+    /// Fallback id when no offscreen slot has been prepared yet.
     id: Id,
 
     /// Size of the effect buffer.
@@ -31,12 +33,12 @@ pub struct EffectBuffer {
     elements: Elements,
     /// Whether the most recently prepared `elements` batch was non-empty.
     had_elements: bool,
-    /// Offscreen buffer where elements get rendered.
-    offscreen: Option<Offscreen>,
-    /// Blurring program, if available.
-    blur: Option<Blur>,
+    /// Up to 2 cached offscreen buffers in MRU order (index 0 is most recently used) so live HDR
+    /// rendering and concurrent SDR capture/screencast each retain their own cached FP16 texture
+    /// and blur pyramid.
+    offscreens: Vec<Offscreen>,
 
-    /// Commit counter that takes into account both original and blurred texture changes.
+    /// Fallback commit counter before any slot is created.
     commit_counter: CommitCounter,
 }
 
@@ -53,22 +55,28 @@ enum Elements {
 
 #[derive(Debug)]
 struct Offscreen {
+    /// Unique element ID for this cached slot.
+    id: Id,
     /// The texture with the offscreen contents.
     texture: GlesTexture,
     /// Id of the renderer context that the texture comes from.
     renderer_context_id: ContextId<GlesTexture>,
     /// Scale of the texture.
     scale: Scale<f64>,
-    /// Linear pipeline color key (`(hdr_active, target_primaries)`) active when rendered.
-    color_key: Option<(bool, Primaries)>,
+    /// Linear pipeline color key active when rendered (`None` for non-linear SDR).
+    color_key: Option<LinearSceneKey>,
     /// Damage tracker for drawing to the texture.
     damage: OutputDamageTracker,
     /// Render element states from the last render into the offscreen.
     states: RenderElementStates,
+    /// Per-slot blurring program & intermediate pyramid textures.
+    blur: Option<Blur>,
     /// Rendered blurred version of the texture.
     ///
     /// When texture needs to be reblurred, this field must be reset to `None`.
     blurred: Option<GlesTexture>,
+    /// Commit counter tracking both original and blurred texture changes for this slot.
+    commit_counter: CommitCounter,
 }
 
 impl Default for Elements {
@@ -86,18 +94,36 @@ impl EffectBuffer {
             blur_options: BlurOptions::default(),
             elements: Elements::default(),
             had_elements: false,
-            offscreen: None,
-            blur: None,
+            offscreens: Vec::new(),
             commit_counter: CommitCounter::default(),
         }
     }
 
     pub fn id(&self) -> &Id {
-        &self.id
+        self.offscreens.first().map(|o| &o.id).unwrap_or(&self.id)
+    }
+
+    pub fn id_for(&self, color_key: &Option<LinearSceneKey>) -> Id {
+        self.offscreens
+            .iter()
+            .find(|o| o.color_key == *color_key)
+            .map(|o| o.id.clone())
+            .unwrap_or_else(|| self.id().clone())
     }
 
     pub fn commit(&self) -> CommitCounter {
-        self.commit_counter
+        self.offscreens
+            .first()
+            .map(|o| o.commit_counter)
+            .unwrap_or(self.commit_counter)
+    }
+
+    pub fn commit_for(&self, color_key: &Option<LinearSceneKey>) -> CommitCounter {
+        self.offscreens
+            .iter()
+            .find(|o| o.color_key == *color_key)
+            .map(|o| o.commit_counter)
+            .unwrap_or_else(|| self.commit())
     }
 
     pub fn buffer_size(&self) -> Size<i32, Buffer> {
@@ -120,7 +146,7 @@ impl EffectBuffer {
     }
 
     pub fn render_element_states(&self) -> Option<&RenderElementStates> {
-        self.offscreen.as_ref().map(|o| &o.states)
+        self.offscreens.first().map(|o| &o.states)
     }
 
     pub fn update_size(&mut self, size: Size<i32, Physical>, scale: Scale<f64>) {
@@ -135,10 +161,10 @@ impl EffectBuffer {
 
         self.blur_options = options;
 
-        if let Some(offscreen) = &mut self.offscreen {
+        for offscreen in &mut self.offscreens {
             if offscreen.blurred.is_some() {
                 offscreen.blurred = None;
-                self.commit_counter.increment();
+                offscreen.commit_counter.increment();
             }
         }
     }
@@ -175,54 +201,54 @@ impl EffectBuffer {
     fn prepare_offscreen(&mut self, renderer: &mut GlesRenderer) -> anyhow::Result<()> {
         let _span = tracy_client::span!("EffectBuffer::prepare_offscreen");
 
-        let desired_color_key = renderer
-            .color_context()
-            .and_then(|c| c.downcast_ref::<OutputColorState>())
-            .map(|out| (out.hdr_active, out.target_primaries));
+        let desired_color_key = LinearSceneKey::from_renderer(renderer);
         let desired_format = if desired_color_key.is_some() {
             Fourcc::Abgr16161616f
         } else {
             Fourcc::Abgr8888
         };
 
-        // Check if we need to create or recreate the texture.
+        // Look up an existing cached slot matching the desired color key.
         let size_string;
         let mut reason = "";
-        if let Some(Offscreen {
-            texture,
-            renderer_context_id,
-            color_key,
-            ..
-        }) = &mut self.offscreen
+        let mut reused_slot = false;
+        if let Some(idx) = self
+            .offscreens
+            .iter()
+            .position(|o| o.color_key == desired_color_key)
         {
-            let old_size = texture.size();
+            let old_size = self.offscreens[idx].texture.size();
             if old_size != self.size {
                 size_string = format!(
                     "size changed from {} × {} to {} × {}",
                     old_size.w, old_size.h, self.size.w, self.size.h
                 );
                 reason = &size_string;
-
-                self.offscreen = None;
-            } else if texture.format() != Some(desired_format) || *color_key != desired_color_key {
-                reason = "color space changed";
-
-                self.offscreen = None;
-            } else if !texture.is_unique_reference() {
+                self.offscreens.remove(idx);
+            } else if self.offscreens[idx].texture.format() != Some(desired_format) {
+                reason = "format changed";
+                self.offscreens.remove(idx);
+            } else if !self.offscreens[idx].texture.is_unique_reference() {
                 reason = "not unique";
-
-                self.offscreen = None;
-            } else if *renderer_context_id != renderer.context_id() {
+                self.offscreens.remove(idx);
+            } else if self.offscreens[idx].renderer_context_id != renderer.context_id() {
                 reason = "renderer id changed";
-
-                self.offscreen = None;
+                self.offscreens.remove(idx);
+            } else {
+                if idx != 0 {
+                    let slot = self.offscreens.remove(idx);
+                    self.offscreens.insert(0, slot);
+                }
+                reused_slot = true;
             }
-        } else {
+        } else if self.offscreens.is_empty() {
             reason = "first render";
+        } else {
+            reason = "color space changed";
         }
 
-        let offscreen = if let Some(offscreen) = &mut self.offscreen {
-            offscreen
+        let offscreen = if reused_slot {
+            &mut self.offscreens[0]
         } else {
             trace!("creating new offscreen texture: {reason}");
             let span = tracy_client::span!("creating effect offscreen texture");
@@ -236,15 +262,25 @@ impl EffectBuffer {
             let buffer_size = self.size.to_logical(1, Transform::Normal).to_physical(1);
             let damage = OutputDamageTracker::new(buffer_size, self.scale, Transform::Normal);
 
-            self.offscreen.insert(Offscreen {
-                texture,
-                renderer_context_id: renderer.context_id(),
-                scale: self.scale,
-                color_key: desired_color_key,
-                damage,
-                states: RenderElementStates::default(),
-                blurred: None,
-            })
+            while self.offscreens.len() >= MAX_EFFECT_SLOTS {
+                self.offscreens.pop();
+            }
+            self.offscreens.insert(
+                0,
+                Offscreen {
+                    id: Id::new(),
+                    texture,
+                    renderer_context_id: renderer.context_id(),
+                    scale: self.scale,
+                    color_key: desired_color_key,
+                    damage,
+                    states: RenderElementStates::default(),
+                    blur: None,
+                    blurred: None,
+                    commit_counter: CommitCounter::default(),
+                },
+            );
+            &mut self.offscreens[0]
         };
 
         // Recreate the damage tracker if the scale changes. We already recreate it for buffer size
@@ -256,7 +292,7 @@ impl EffectBuffer {
             let buffer_size = self.size.to_logical(1, Transform::Normal).to_physical(1);
             offscreen.damage = OutputDamageTracker::new(buffer_size, self.scale, Transform::Normal);
 
-            self.commit_counter.increment();
+            offscreen.commit_counter.increment();
             offscreen.blurred = None;
         }
 
@@ -283,7 +319,7 @@ impl EffectBuffer {
         offscreen.states = res.states;
 
         if res.damage.is_some() {
-            self.commit_counter.increment();
+            offscreen.commit_counter.increment();
 
             // Original texture changed; reset the blurred texture.
             offscreen.blurred = None;
@@ -298,27 +334,27 @@ impl EffectBuffer {
     }
 
     fn prepare_blur(&mut self, renderer: &mut GlesRenderer) -> anyhow::Result<()> {
-        let offscreen = self.offscreen.as_mut().context("missing offscreen")?;
+        let offscreen = self.offscreens.first_mut().context("missing offscreen")?;
         if offscreen.blurred.is_some() {
             // Already rendered.
             return Ok(());
         }
 
-        if let Some(blur) = &self.blur {
+        if let Some(blur) = &offscreen.blur {
             if blur.context_id() != renderer.context_id() {
                 debug!("recreating blur: renderer changed");
-                self.blur = None;
+                offscreen.blur = None;
             }
         }
 
-        let blur = if let Some(blur) = &mut self.blur {
+        let blur = if let Some(blur) = &mut offscreen.blur {
             blur
         } else {
             let Some(blur) = Blur::new(renderer) else {
                 // Missing blur shader.
                 return Ok(());
             };
-            self.blur.insert(blur)
+            offscreen.blur.insert(blur)
         };
 
         ensure!(
@@ -337,7 +373,16 @@ impl EffectBuffer {
     }
 
     pub fn render(&mut self, frame: &mut GlesFrame, blur: bool) -> anyhow::Result<GlesTexture> {
-        let offscreen = self.offscreen.as_mut().context("offscreen is missing")?;
+        let color_key = LinearSceneKey::from_frame(frame);
+        let idx = self
+            .offscreens
+            .iter()
+            .position(|o| o.color_key == color_key)
+            .unwrap_or(0);
+        let offscreen = self
+            .offscreens
+            .get_mut(idx)
+            .context("offscreen is missing")?;
 
         if !blur {
             return Ok(offscreen.texture.clone());
@@ -346,7 +391,7 @@ impl EffectBuffer {
         let texture = if let Some(texture) = &offscreen.blurred {
             texture.clone()
         } else {
-            let blur = self.blur.as_mut().context("blur is missing")?;
+            let blur = offscreen.blur.as_mut().context("blur is missing")?;
             let mut guard = frame.renderer();
             let renderer = guard.as_mut();
             let blurred = blur
@@ -356,5 +401,10 @@ impl EffectBuffer {
         };
 
         Ok(texture)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_slot_count(&self) -> usize {
+        self.offscreens.len()
     }
 }

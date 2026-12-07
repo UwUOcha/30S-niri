@@ -225,7 +225,11 @@ impl State {
                     }
                 }
 
-                let capture_color = self.niri.capture_color_state_for_window(output, mapped);
+                let capture_color = if cast.is_hdr_negotiated() {
+                    Some(self.niri.hdr_capture_color_state_for_output(output))
+                } else {
+                    self.niri.capture_color_state_for_window(output, mapped)
+                };
                 let main_start = elements.len();
                 crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
                     renderer,
@@ -329,19 +333,31 @@ impl State {
         let _span = tracy_client::span!("State::start_pending_dynamic_casts");
 
         // We don't stop dynamic casts on missing output/window.
-        let (size, refresh) = match target {
+        let (size, refresh, offer_hdr) = match target {
             CastTarget::Nothing => panic!("dynamic cast starting target must not be Nothing"),
             CastTarget::Output { output, .. } => {
                 let Some(output) = output.upgrade() else {
                     return;
                 };
-                cast_params_for_output(&output)
+                let (size, refresh) = cast_params_for_output(&output);
+                let hdr = self
+                    .niri
+                    .output_state
+                    .get(&output)
+                    .is_some_and(|s| s.color_state.hdr_active);
+                (size, refresh, hdr)
             }
             CastTarget::Window { id } => {
                 let Some((size, refresh)) = self.niri.cast_params_for_window(*id) else {
                     return;
                 };
-                (size, refresh)
+                let hdr = self
+                    .niri
+                    .find_mapped_output_by_id(MappedId::specific(*id))
+                    .and_then(|(_, out)| out)
+                    .and_then(|out| self.niri.output_state.get(out))
+                    .is_some_and(|s| s.color_state.hdr_active);
+                (size, refresh, hdr)
             }
         };
 
@@ -375,6 +391,7 @@ impl State {
                 size,
                 refresh,
                 alpha,
+                offer_hdr,
                 pending.cursor_mode,
                 pending.signal_ctx,
             );
@@ -407,7 +424,7 @@ impl State {
                 let _span = tracy_client::span!("StartCast");
                 let _span = debug_span!("StartCast", %session_id, %stream_id).entered();
 
-                let (target, size, refresh, alpha) = match target {
+                let (target, size, refresh, alpha, offer_hdr) = match target {
                     StreamTargetId::Output { name } => {
                         let global_space = &self.niri.global_space;
                         let output = global_space.outputs().find(|out| out.name() == name);
@@ -418,7 +435,12 @@ impl State {
                         };
 
                         let (size, refresh) = cast_params_for_output(output);
-                        (CastTarget::output(output), size, refresh, false)
+                        let hdr = self
+                            .niri
+                            .output_state
+                            .get(output)
+                            .is_some_and(|s| s.color_state.hdr_active);
+                        (CastTarget::output(output), size, refresh, false, hdr)
                     }
                     StreamTargetId::Window { id }
                         if id == self.niri.casting.dynamic_cast_id_for_portal.get() =>
@@ -438,7 +460,13 @@ impl State {
                             self.niri.stop_cast(session_id);
                             return;
                         };
-                        (CastTarget::Window { id }, size, refresh, true)
+                        let hdr = self
+                            .niri
+                            .find_mapped_output_by_id(MappedId::specific(id))
+                            .and_then(|(_, out)| out)
+                            .and_then(|out| self.niri.output_state.get(out))
+                            .is_some_and(|s| s.color_state.hdr_active);
+                        (CastTarget::Window { id }, size, refresh, true, hdr)
                     }
                 };
 
@@ -460,6 +488,7 @@ impl State {
                     size,
                     refresh,
                     alpha,
+                    offer_hdr,
                     cursor_mode,
                     signal_ctx,
                 );
@@ -544,8 +573,15 @@ impl Niri {
 
         let scale = Scale::from(output.current_scale().fractional_scale());
 
-        let mut elements = Vec::new();
-        let mut cursor_data = None;
+        // Cache collected elements per color mode (index 0 = SDR, index 1 = HDR PQ) so multiple
+        // casts on the same output don't re-collect elements while allowing concurrent HDR and SDR
+        // PipeWire consumers.
+        let mut cached_renders: [Option<(
+            Vec<CastRenderElement<GlesRenderer>>,
+            usize,
+            Point<f64, smithay::utils::Logical>,
+            Option<crate::color::OutputColorState>,
+        )>; 2] = [None, None];
 
         let mut casts_to_stop = vec![];
 
@@ -572,7 +608,10 @@ impl Niri {
                 continue;
             }
 
-            if cursor_data.is_none() {
+            let is_hdr = cast.is_hdr_negotiated();
+            let slot = &mut cached_renders[usize::from(is_hdr)];
+            let (elements, main_start, pointer_pos, capture_color) = slot.get_or_insert_with(|| {
+                let mut elements = Vec::new();
                 let mut pointer_pos = Point::default();
                 if self.pointer_visibility.is_visible() {
                     let output_geo = self.global_space.output_geometry(output).unwrap().to_f64();
@@ -589,7 +628,11 @@ impl Niri {
                     }
                 }
 
-                let capture_color = self.capture_color_state_for_output(output);
+                let capture_color = if is_hdr {
+                    Some(self.hdr_capture_color_state_for_output(output))
+                } else {
+                    self.capture_color_state_for_output(output)
+                };
                 let main_start = elements.len();
                 crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
                     renderer,
@@ -604,20 +647,15 @@ impl Niri {
                     },
                 );
 
-                cursor_data = Some(CursorData::compute(
-                    &elements,
-                    main_start,
-                    pointer_pos,
-                    scale,
-                ));
-            }
-            let cursor_data = cursor_data.as_ref().unwrap();
-            let capture_color = self.capture_color_state_for_output(output);
+                (elements, main_start, pointer_pos, capture_color)
+            });
+
+            let cursor_data = CursorData::compute(elements, *main_start, *pointer_pos, scale);
 
             if cast.dequeue_buffer_and_render(
                 renderer,
-                &elements,
-                cursor_data,
+                elements,
+                &cursor_data,
                 size,
                 scale,
                 capture_color.as_ref(),
@@ -696,7 +734,11 @@ impl Niri {
                 }
             }
 
-            let capture_color = self.capture_color_state_for_window(output, mapped);
+            let capture_color = if cast.is_hdr_negotiated() {
+                Some(self.hdr_capture_color_state_for_output(output))
+            } else {
+                self.capture_color_state_for_window(output, mapped)
+            };
             let main_start = elements.len();
             crate::render_helpers::color_pipeline::with_optional_linear_color_pipeline(
                 renderer,
