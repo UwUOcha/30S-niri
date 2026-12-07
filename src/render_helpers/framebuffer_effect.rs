@@ -18,7 +18,7 @@ use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, T
 
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 use crate::render_helpers::background_effect::{PostprocessParams, RenderParams};
-use crate::render_helpers::blur::{Blur, BlurOptions};
+use crate::render_helpers::blur::{scale_buffer_rect, Blur, BlurOptions};
 use crate::render_helpers::renderer::AsGlesFrame as _;
 use crate::render_helpers::resources::Resources;
 use crate::render_helpers::shaders::{mat3_uniform, Shaders};
@@ -185,6 +185,108 @@ impl BackdropHaloElement {
             geometry,
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlitStrip {
+    src_x0: i32,
+    src_y0: i32,
+    src_x1: i32,
+    src_y1: i32,
+    dst_x0: i32,
+    dst_y0: i32,
+    dst_x1: i32,
+    dst_y1: i32,
+}
+
+/// Computes up to 4 non-overlapping border strips covering `cap` outside `inner`,
+/// avoiding redundant interior blits that would immediately be overwritten from the live FB.
+fn compute_halo_border_strips(
+    cap: Rectangle<i32, Physical>,
+    inner: Rectangle<i32, Physical>,
+    origin: Point<i32, Physical>,
+    blit_size: Size<i32, Buffer>,
+    inner_dst: Rectangle<i32, Buffer>,
+) -> ([Option<BlitStrip>; 4], usize) {
+    let cap_x0 = cap.loc.x;
+    let cap_y0 = cap.loc.y;
+    let cap_x1 = cap_x0 + cap.size.w;
+    let cap_y1 = cap_y0 + cap.size.h;
+
+    let x0 = inner.loc.x.clamp(cap_x0, cap_x1);
+    let y0 = inner.loc.y.clamp(cap_y0, cap_y1);
+    let x1 = (inner.loc.x + inner.size.w).clamp(x0, cap_x1);
+    let y1 = (inner.loc.y + inner.size.h).clamp(y0, cap_y1);
+
+    let dx0 = inner_dst.loc.x.clamp(0, blit_size.w);
+    let dy0 = inner_dst.loc.y.clamp(0, blit_size.h);
+    let dx1 = (inner_dst.loc.x + inner_dst.size.w).clamp(dx0, blit_size.w);
+    let dy1 = (inner_dst.loc.y + inner_dst.size.h).clamp(dy0, blit_size.h);
+
+    let mut strips = [None; 4];
+    let mut len = 0;
+
+    // Top strip: full width above inner_dst.
+    if dy0 > 0 && y0 > cap_y0 {
+        strips[len] = Some(BlitStrip {
+            src_x0: cap_x0 - origin.x,
+            src_y0: cap_y0 - origin.y,
+            src_x1: cap_x1 - origin.x,
+            src_y1: y0 - origin.y,
+            dst_x0: 0,
+            dst_y0: 0,
+            dst_x1: blit_size.w,
+            dst_y1: dy0,
+        });
+        len += 1;
+    }
+
+    // Bottom strip: full width below inner_dst.
+    if dy1 < blit_size.h && cap_y1 > y1 {
+        strips[len] = Some(BlitStrip {
+            src_x0: cap_x0 - origin.x,
+            src_y0: y1 - origin.y,
+            src_x1: cap_x1 - origin.x,
+            src_y1: cap_y1 - origin.y,
+            dst_x0: 0,
+            dst_y0: dy1,
+            dst_x1: blit_size.w,
+            dst_y1: blit_size.h,
+        });
+        len += 1;
+    }
+
+    // Left strip: between top and bottom strips.
+    if dx0 > 0 && x0 > cap_x0 && dy1 > dy0 && y1 > y0 {
+        strips[len] = Some(BlitStrip {
+            src_x0: cap_x0 - origin.x,
+            src_y0: y0 - origin.y,
+            src_x1: x0 - origin.x,
+            src_y1: y1 - origin.y,
+            dst_x0: 0,
+            dst_y0: dy0,
+            dst_x1: dx0,
+            dst_y1: dy1,
+        });
+        len += 1;
+    }
+
+    // Right strip: between top and bottom strips.
+    if dx1 < blit_size.w && cap_x1 > x1 && dy1 > dy0 && y1 > y0 {
+        strips[len] = Some(BlitStrip {
+            src_x0: x1 - origin.x,
+            src_y0: y0 - origin.y,
+            src_x1: cap_x1 - origin.x,
+            src_y1: y1 - origin.y,
+            dst_x0: dx1,
+            dst_y0: dy0,
+            dst_x1: blit_size.w,
+            dst_y1: dy1,
+        });
+        len += 1;
+    }
+
+    (strips, len)
 }
 
 #[derive(Debug)]
@@ -635,7 +737,12 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             // want to blit from.
             drop(guard);
 
-            let cached_fbo = Resources::get(frame).map(|r| r.borrow().blit_fbo).unwrap_or(0);
+            let (cached_fbo, cached_read_fbo) = Resources::get(frame)
+                .map(|r| {
+                    let r = r.borrow();
+                    (r.blit_fbo, r.read_fbo)
+                })
+                .unwrap_or((0, 0));
 
             // Blit the framebuffer contents.
             frame.with_context(|gl| unsafe {
@@ -671,51 +778,87 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                 // Source of the clamp-to-edge padding: the live framebuffer in capture
                 // coordinates, or our own texture when it was composed from two sources.
                 let (pad_fbo, pad_x0, pad_y0) = if let Some((halo_tex, origin)) = &halo_src {
-                    // Halo from the backdrop capture.
-                    let mut read_fbo = 0;
-                    gl.GenFramebuffers(1, &mut read_fbo as *mut _);
-                    gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, read_fbo);
-                    gl.FramebufferTexture2D(
-                        ffi::READ_FRAMEBUFFER,
-                        ffi::COLOR_ATTACHMENT0,
-                        ffi::TEXTURE_2D,
-                        halo_tex.tex_id(),
-                        0,
-                    );
-                    gl.BlitFramebuffer(
-                        cap_x0 - origin.x,
-                        cap_y0 - origin.y,
-                        cap_x1 - origin.x,
-                        cap_y1 - origin.y,
-                        0,
-                        0,
-                        blit_w,
-                        blit_h,
-                        ffi::COLOR_BUFFER_BIT,
-                        blit_filter,
-                    );
-                    gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, current_read_fbo as u32);
-                    gl.DeleteFramebuffers(1, &read_fbo as *const _);
-
-                    // The element's own area from the live framebuffer.
+                    // Map the element's interior rect into destination texture coordinates.
                     let sx = f64::from(blit_w) / f64::from((cap_x1 - cap_x0).max(1));
                     let sy = f64::from(blit_h) / f64::from((cap_y1 - cap_y0).max(1));
                     let map_x = |x: i32| (f64::from(x - cap_x0) * sx).round() as i32;
                     let map_y = |y: i32| (f64::from(y - cap_y0) * sy).round() as i32;
                     let (x0, y0) = (fb_dst.loc.x, fb_dst.loc.y);
                     let (x1, y1) = (x0 + fb_dst.size.w, y0 + fb_dst.size.h);
-                    gl.BlitFramebuffer(
-                        x0,
-                        y0,
-                        x1,
-                        y1,
-                        map_x(x0),
-                        map_y(y0),
-                        map_x(x1),
-                        map_y(y1),
-                        ffi::COLOR_BUFFER_BIT,
-                        blit_filter,
+                    let (dx0, dy0, dx1, dy1) = (map_x(x0), map_y(y0), map_x(x1), map_y(y1));
+
+                    let inner_dst = Rectangle::<i32, Buffer>::new(
+                        Point::from((dx0, dy0)),
+                        Size::from(((dx1 - dx0).max(0), (dy1 - dy0).max(0))),
                     );
+                    let (strips, strip_count) = compute_halo_border_strips(
+                        cap_rect,
+                        fb_dst,
+                        *origin,
+                        Size::from((blit_w, blit_h)),
+                        inner_dst,
+                    );
+
+                    // Blit only the halo border strips from the backdrop capture, skipping the
+                    // interior that will immediately be filled from the live framebuffer.
+                    if strip_count > 0 {
+                        let (read_fbo, temp_read_fbo) = if cached_read_fbo != 0 {
+                            (cached_read_fbo, false)
+                        } else {
+                            let mut fbo = 0;
+                            gl.GenFramebuffers(1, &mut fbo as *mut _);
+                            (fbo, true)
+                        };
+                        gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, read_fbo);
+                        gl.FramebufferTexture2D(
+                            ffi::READ_FRAMEBUFFER,
+                            ffi::COLOR_ATTACHMENT0,
+                            ffi::TEXTURE_2D,
+                            halo_tex.tex_id(),
+                            0,
+                        );
+                        for strip in strips.into_iter().take(strip_count).flatten() {
+                            gl.BlitFramebuffer(
+                                strip.src_x0,
+                                strip.src_y0,
+                                strip.src_x1,
+                                strip.src_y1,
+                                strip.dst_x0,
+                                strip.dst_y0,
+                                strip.dst_x1,
+                                strip.dst_y1,
+                                ffi::COLOR_BUFFER_BIT,
+                                blit_filter,
+                            );
+                        }
+                        gl.FramebufferTexture2D(
+                            ffi::READ_FRAMEBUFFER,
+                            ffi::COLOR_ATTACHMENT0,
+                            ffi::TEXTURE_2D,
+                            0,
+                            0,
+                        );
+                        gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, current_read_fbo as u32);
+                        if temp_read_fbo {
+                            gl.DeleteFramebuffers(1, &read_fbo as *const _);
+                        }
+                    }
+
+                    // The element's own area from the live framebuffer.
+                    if dx1 > dx0 && dy1 > dy0 {
+                        gl.BlitFramebuffer(
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            dx0,
+                            dy0,
+                            dx1,
+                            dy1,
+                            ffi::COLOR_BUFFER_BIT,
+                            blit_filter,
+                        );
+                    }
 
                     (fbo, 0, 0)
                 } else {
@@ -788,7 +931,15 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                     gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, current_read_fbo as u32);
                 }
 
-                // Restore state set by GlesFrame that we just modified.
+                // Detach texture so the cached FBO never retains a deleted texture, and restore
+                // GlesFrame state.
+                gl.FramebufferTexture2D(
+                    ffi::DRAW_FRAMEBUFFER,
+                    ffi::COLOR_ATTACHMENT0,
+                    ffi::TEXTURE_2D,
+                    0,
+                    0,
+                );
                 gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, current_fbo as u32);
                 gl.Enable(ffi::SCISSOR_TEST);
 
@@ -811,10 +962,15 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             }
 
             if let Some((blur, options)) = blur {
+                let full_size = framebuffer.size();
                 let mut guard = frame.renderer();
                 let renderer = guard.as_mut();
                 match blur.render(renderer, framebuffer, options) {
-                    Ok(blurred) => inner.intermediate = Some(blurred),
+                    Ok(blurred) => {
+                        inner.capture_src =
+                            scale_buffer_rect(capture_src, full_size, blurred.size());
+                        inner.intermediate = Some(blurred);
+                    }
                     Err(err) => {
                         warn!("error rendering blur: {err:?}");
                     }
@@ -1080,6 +1236,13 @@ impl RenderElement<GlesRenderer> for BackdropHaloElement {
                 ffi::NEAREST,
             );
 
+            gl.FramebufferTexture2D(
+                ffi::DRAW_FRAMEBUFFER,
+                ffi::COLOR_ATTACHMENT0,
+                ffi::TEXTURE_2D,
+                0,
+                0,
+            );
             gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, current_fbo as u32);
             gl.Enable(ffi::SCISSOR_TEST);
             if temp_fbo {
@@ -1165,10 +1328,7 @@ mod tests {
     use smithay::backend::renderer::element::texture::{TextureBuffer, TextureRenderElement};
     use smithay::backend::renderer::element::Kind;
     use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
-    use smithay::backend::renderer::{
-        Bind as _, Color32F, ExportMem as _, Frame as _, ImportMem as _, Offscreen as _,
-        Renderer as _,
-    };
+    use smithay::backend::renderer::{Bind as _, Color32F, ExportMem as _, ImportMem as _, Renderer as _};
     use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
     use super::*;
@@ -2030,5 +2190,70 @@ mod tests {
             half[0] > 15 && half[0] < full[0].saturating_sub(10),
             "expected half-alpha blur to blend between sharp and blurred: full={full:?}, half={half:?}"
         );
+    }
+
+    #[test]
+    fn halo_border_strips_partition_outer_ring_without_interior_overlap() {
+        let cap = Rectangle::<i32, Physical>::new((100, 50).into(), (400, 300).into());
+        let inner = Rectangle::<i32, Physical>::new((160, 100).into(), (260, 180).into());
+        let origin = Point::<i32, Physical>::from((80, 40));
+        let blit_size = Size::<i32, Buffer>::from((400, 300));
+        let inner_dst = Rectangle::<i32, Buffer>::new((60, 50).into(), (260, 180).into());
+
+        let (strips, len) = compute_halo_border_strips(cap, inner, origin, blit_size, inner_dst);
+        assert_eq!(len, 4);
+
+        // Verify strips + inner_dst cover every pixel of blit_size exactly once.
+        let mut strip_area = 0i64;
+        for strip in strips.into_iter().take(len).flatten() {
+            let w = (strip.dst_x1 - strip.dst_x0) as i64;
+            let h = (strip.dst_y1 - strip.dst_y0) as i64;
+            assert!(w > 0 && h > 0);
+            assert_eq!(strip.src_x1 - strip.src_x0, strip.dst_x1 - strip.dst_x0);
+            assert_eq!(strip.src_y1 - strip.src_y0, strip.dst_y1 - strip.dst_y0);
+            strip_area += w * h;
+
+            // None of the strips may overlap inner_dst.
+            let s_rect = Rectangle::<i32, Buffer>::from_extremities(
+                (strip.dst_x0, strip.dst_y0),
+                (strip.dst_x1, strip.dst_y1),
+            );
+            assert!(s_rect.intersection(inner_dst).is_none());
+        }
+        let inner_area = (inner_dst.size.w as i64) * (inner_dst.size.h as i64);
+        assert_eq!(
+            strip_area + inner_area,
+            (blit_size.w as i64) * (blit_size.h as i64)
+        );
+
+        // Touching top-left edge -> only bottom and right strips emitted.
+        let corner_inner = Rectangle::<i32, Physical>::new((100, 50).into(), (260, 180).into());
+        let corner_dst = Rectangle::<i32, Buffer>::new((0, 0).into(), (260, 180).into());
+        let (_, corner_len) =
+            compute_halo_border_strips(cap, corner_inner, origin, blit_size, corner_dst);
+        assert_eq!(corner_len, 2);
+
+        // Interior covers entire capture -> 0 strips emitted.
+        let full_dst = Rectangle::<i32, Buffer>::from_size(blit_size);
+        let (_, zero_len) = compute_halo_border_strips(cap, cap, origin, blit_size, full_dst);
+        assert_eq!(zero_len, 0);
+    }
+
+    #[test]
+    fn blur_halo_works_with_cached_resources_read_fbo() {
+        let Some(mut renderer) = create_headless_renderer() else {
+            eprintln!("skipping GPU test: no headless EGL");
+            return;
+        };
+        crate::render_helpers::resources::init(&mut renderer);
+
+        let clean = blurred_edge_with_neighbor(&mut renderer, false, true);
+        let with_neighbor = blurred_edge_with_neighbor(&mut renderer, true, true);
+        for c in 0..4 {
+            assert!(
+                clean[c].abs_diff(with_neighbor[c]) <= 1,
+                "cached read_fbo + border-strip halo leaked neighbor: {clean:?} vs {with_neighbor:?}"
+            );
+        }
     }
 }

@@ -65,6 +65,16 @@ niri_render_elements! {
     }
 }
 
+pub(crate) fn can_place_within_backdrop(
+    rule_enabled: bool,
+    layer: Layer,
+    exclusive_zone: ExclusiveZone,
+) -> bool {
+    rule_enabled
+        && matches!(layer, Layer::Background | Layer::Bottom)
+        && exclusive_zone == ExclusiveZone::DontCare
+}
+
 impl MappedLayer {
     pub fn new(
         surface: LayerSurface,
@@ -159,20 +169,12 @@ impl MappedLayer {
     }
 
     pub fn place_within_backdrop(&self) -> bool {
-        if !self.rules.place_within_backdrop {
-            return false;
-        }
-
-        if self.surface.layer() != Layer::Background {
-            return false;
-        }
-
         let state = self.surface.cached_state();
-        if state.exclusive_zone != ExclusiveZone::DontCare {
-            return false;
-        }
-
-        true
+        can_place_within_backdrop(
+            self.rules.place_within_backdrop,
+            self.surface.layer(),
+            state.exclusive_zone,
+        )
     }
 
     pub fn bob_offset(&self) -> Point<f64, Logical> {
@@ -341,5 +343,65 @@ impl MappedLayer {
 impl Drop for MappedLayer {
     fn drop(&mut self) {
         remove_pre_commit_hook(self.surface.wl_surface(), &self.pre_commit_hook);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn place_within_backdrop_allows_background_and_bottom_only() {
+        assert!(can_place_within_backdrop(
+            true,
+            Layer::Background,
+            ExclusiveZone::DontCare
+        ));
+        assert!(can_place_within_backdrop(
+            true,
+            Layer::Bottom,
+            ExclusiveZone::DontCare
+        ));
+
+        // Top and Overlay layers cannot be placed within backdrop.
+        assert!(!can_place_within_backdrop(
+            true,
+            Layer::Top,
+            ExclusiveZone::DontCare
+        ));
+        assert!(!can_place_within_backdrop(
+            true,
+            Layer::Overlay,
+            ExclusiveZone::DontCare
+        ));
+
+        // Rule disabled -> always false.
+        assert!(!can_place_within_backdrop(
+            false,
+            Layer::Background,
+            ExclusiveZone::DontCare
+        ));
+        assert!(!can_place_within_backdrop(
+            false,
+            Layer::Bottom,
+            ExclusiveZone::DontCare
+        ));
+
+        // Non-DontCare exclusive zones -> false even on Background/Bottom.
+        assert!(!can_place_within_backdrop(
+            true,
+            Layer::Bottom,
+            ExclusiveZone::Neutral
+        ));
+        assert!(!can_place_within_backdrop(
+            true,
+            Layer::Bottom,
+            ExclusiveZone::Exclusive(32)
+        ));
+        assert!(!can_place_within_backdrop(
+            true,
+            Layer::Background,
+            ExclusiveZone::Neutral
+        ));
     }
 }

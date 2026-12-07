@@ -7,16 +7,30 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::gles::{ffi, link_program, GlesError, GlesRenderer, GlesTexture};
 use smithay::backend::renderer::{ContextId, Renderer as _, Texture as _};
 use smithay::gpu_span_location;
-use smithay::utils::{Buffer, Size};
+use smithay::utils::{Buffer, Rectangle, Scale, Size};
 
 use crate::render_helpers::shaders::Shaders;
+
+const BLUR_VERTICES: [f32; 12] = [
+    0.0, 0.0, //
+    0.0, 1.0, //
+    1.0, 1.0, //
+    0.0, 0.0, //
+    1.0, 1.0, //
+    1.0, 0.0, //
+];
 
 #[derive(Debug)]
 pub struct Blur {
     program: BlurProgram,
     /// Context ID of the renderer that created the program and the textures.
     renderer_context_id: ContextId<GlesTexture>,
-    /// Output texture followed by intermediate textures, large to small.
+    /// Source texture size the cached pyramid textures were allocated for.
+    source_size: Size<i32, Buffer>,
+    /// Lowest mip level stored in `textures` (`0` for full-res output, `1` when upsampling stops
+    /// at level >= 1 and level 0 is never allocated).
+    base_level: usize,
+    /// Pyramid textures for levels `base_level..=passes`, large to small.
     ///
     /// Created lazily and stored here to avoid recreating blur textures frequently.
     textures: Vec<GlesTexture>,
@@ -70,6 +84,80 @@ impl BlurOptions {
         let (passes, _) = self.effective();
         1i32 << passes.min(6)
     }
+
+    /// Mip level at which the upsample pyramid terminates.
+    ///
+    /// Light blurs (`eff_passes < 4`) upsample to level 0 (full resolution) to keep subtle
+    /// blurs sharp. Heavy blurs (`eff_passes >= 4`) have negligible energy above half-res
+    /// (or quarter-res for `eff_passes >= 6`), so terminating early avoids allocating and
+    /// writing the largest mip level(s) while hardware bilinear filtering reconstructs the
+    /// smooth field cleanly.
+    pub fn output_level(self) -> usize {
+        let (passes, _) = self.effective();
+        if passes >= 6 {
+            2
+        } else if passes >= 4 {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Lowest mip level that must be allocated in `Blur::textures`.
+    ///
+    /// Downsampling reads level 0 directly from the caller's source texture, so level 0 is
+    /// only needed when `output_level() == 0`.
+    pub fn base_level(self) -> usize {
+        usize::from(self.output_level() > 0)
+    }
+}
+
+/// Computes the pixel dimensions of mip `level` derived from `source`.
+pub fn mip_size(source: Size<i32, Buffer>, level: usize) -> Size<i32, Buffer> {
+    let mut w = source.w;
+    let mut h = source.h;
+    for _ in 0..level {
+        w = max(1, w / 2);
+        h = max(1, h / 2);
+    }
+    Size::new(w, h)
+}
+
+/// Computes the mip sizes that `Blur::prepare_textures` allocates for `source` and `options`.
+pub fn pyramid_allocation_sizes(
+    source: Size<i32, Buffer>,
+    options: BlurOptions,
+) -> Vec<Size<i32, Buffer>> {
+    let (passes, _) = options.effective();
+    let base_level = options.base_level();
+    let mut sizes = Vec::with_capacity(passes + 1 - base_level);
+    let mut w = source.w;
+    let mut h = source.h;
+    for level in 0..=passes {
+        if level >= base_level {
+            sizes.push(Size::new(w, h));
+        }
+        w = max(1, w / 2);
+        h = max(1, h / 2);
+    }
+    sizes
+}
+
+/// Maps a source rectangle in `from_size` buffer coordinates into `to_size` buffer coordinates
+/// while preserving identical normalized UV coordinates `[0, 1]`.
+pub fn scale_buffer_rect(
+    rect: Rectangle<f64, Buffer>,
+    from_size: Size<i32, Buffer>,
+    to_size: Size<i32, Buffer>,
+) -> Rectangle<f64, Buffer> {
+    if from_size == to_size {
+        return rect;
+    }
+    let scale = Scale::from((
+        to_size.w as f64 / from_size.w.max(1) as f64,
+        to_size.h as f64 / from_size.h.max(1) as f64,
+    ));
+    rect.upscale(scale)
 }
 
 impl From<niri_config::Blur> for BlurOptions {
@@ -89,6 +177,7 @@ struct BlurProgramInner {
     down: BlurProgramInternal,
     up: BlurProgramInternal,
     fbo: ffi::types::GLuint,
+    vbo: ffi::types::GLuint,
 }
 
 #[derive(Debug)]
@@ -127,13 +216,28 @@ impl BlurProgram {
                     .context("error compiling blur_up shader")?;
                 let mut fbo = 0;
                 gl.GenFramebuffers(1, &mut fbo);
-                Ok(Self(Rc::new(BlurProgramInner { down, up, fbo })))
+
+                let mut vbo = 0;
+                gl.GenBuffers(1, &mut vbo);
+                let mut prev_vbo = 0i32;
+                gl.GetIntegerv(ffi::ARRAY_BUFFER_BINDING, &mut prev_vbo);
+                gl.BindBuffer(ffi::ARRAY_BUFFER, vbo);
+                gl.BufferData(
+                    ffi::ARRAY_BUFFER,
+                    std::mem::size_of_val(&BLUR_VERTICES) as isize,
+                    BLUR_VERTICES.as_ptr().cast(),
+                    ffi::STATIC_DRAW,
+                );
+                gl.BindBuffer(ffi::ARRAY_BUFFER, prev_vbo as u32);
+
+                Ok(Self(Rc::new(BlurProgramInner { down, up, fbo, vbo })))
             })
             .context("error making GL context current")?
     }
 
     pub fn destroy(self, renderer: &mut GlesRenderer) -> Result<(), GlesError> {
         renderer.with_context(move |gl| unsafe {
+            gl.DeleteBuffers(1, &self.0.vbo);
             gl.DeleteFramebuffers(1, &self.0.fbo);
             gl.DeleteProgram(self.0.down.program);
             gl.DeleteProgram(self.0.up.program);
@@ -147,6 +251,8 @@ impl Blur {
         Some(Self {
             program,
             renderer_context_id: renderer.context_id(),
+            source_size: Size::default(),
+            base_level: 0,
             textures: Vec::new(),
         })
     }
@@ -164,57 +270,69 @@ impl Blur {
         let _span = tracy_client::span!("Blur::prepare_textures");
 
         let (passes, _) = options.effective();
+        let base_level = options.base_level();
+        let needed_len = passes + 1 - base_level;
         let size = source.size();
         let target_format = source.format().unwrap_or(Fourcc::Abgr8888);
 
-        if let Some(output) = self.textures.first_mut() {
-            let old_size = output.size();
-            if old_size != size {
+        if !self.textures.is_empty() {
+            if self.source_size != size {
                 trace!(
-                    "recreating textures: output size changed from {} × {} to {} × {}",
-                    old_size.w,
-                    old_size.h,
+                    "recreating textures: source size changed from {} × {} to {} × {}",
+                    self.source_size.w,
+                    self.source_size.h,
                     size.w,
                     size.h
                 );
                 self.textures.clear();
-            } else if output.format() != Some(target_format) {
+            } else if self.base_level != base_level {
+                trace!(
+                    "recreating textures: base level changed from {} to {}",
+                    self.base_level,
+                    base_level
+                );
+                self.textures.clear();
+            } else if self.textures[0].format() != Some(target_format) {
                 trace!(
                     "recreating textures: format changed from {:?} to {:?}",
-                    output.format(),
+                    self.textures[0].format(),
                     target_format
                 );
                 self.textures.clear();
-            } else if !output.is_unique_reference() {
-                debug!("recreating textures: not unique",);
-                // We only need to recreate the output texture here, but this case shouldn't really
-                // happen anyway, and this is simpler.
+            } else if self.textures.iter_mut().any(|tex| !tex.is_unique_reference()) {
+                debug!("recreating textures: not unique");
                 self.textures.clear();
             }
         }
 
-        // Create any missing textures.
+        self.source_size = size;
+        self.base_level = base_level;
+
+        // Create any missing textures for levels `base_level..=passes`.
         let mut w = size.w;
         let mut h = size.h;
-        for i in 0..=passes {
-            let size = Size::new(w, h);
+        for level in 0..=passes {
+            let level_size = Size::new(w, h);
             w = max(1, w / 2);
             h = max(1, h / 2);
 
-            if self.textures.len() > i {
+            if level < base_level {
+                continue;
+            }
+
+            let idx = level - base_level;
+            if self.textures.len() > idx {
                 // This texture already exists.
                 continue;
             }
 
-            // debug!("creating texture for step {i} sized {w} × {h}");
-
             let texture: GlesTexture =
-                create_texture(target_format, size).context("error creating texture")?;
+                create_texture(target_format, level_size).context("error creating texture")?;
             self.textures.push(texture);
         }
 
         // Drop any no longer needed textures.
-        self.textures.drain(passes + 1..);
+        self.textures.drain(needed_len..);
 
         Ok(())
     }
@@ -234,19 +352,28 @@ impl Blur {
         );
 
         let (passes, eff_offset) = options.effective();
+        let output_level = options.output_level();
+        let base_level = options.base_level();
+        let expected_len = passes + 1 - base_level;
+        let output_idx = output_level - base_level;
         let size = source.size();
 
         ensure!(
-            self.textures.len() == passes + 1,
-            "wrong textures len: expected {}, got {}",
-            passes + 1,
+            self.source_size == size && self.base_level == base_level,
+            "blur textures not prepared for source size {size:?} / base_level {base_level}"
+        );
+
+        ensure!(
+            self.textures.len() == expected_len,
+            "wrong textures len: expected {expected_len}, got {}",
             self.textures.len()
         );
 
-        let output = &mut self.textures[0];
+        let expected_output_size = mip_size(size, output_level);
+        let output = &mut self.textures[output_idx];
         ensure!(
-            output.size() == size,
-            "wrong output texture size: expected {size:?}, got {:?}",
+            output.size() == expected_output_size,
+            "wrong output texture size: expected {expected_output_size:?}, got {:?}",
             output.size()
         );
 
@@ -263,25 +390,28 @@ impl Blur {
 
             gl.BindFramebuffer(ffi::FRAMEBUFFER, self.program.0.fbo);
 
+            let mut prev_vbo = 0i32;
+            gl.GetIntegerv(ffi::ARRAY_BUFFER_BINDING, &mut prev_vbo);
+            gl.BindBuffer(ffi::ARRAY_BUFFER, self.program.0.vbo);
+
             let program = &self.program.0.down;
             gl.UseProgram(program.program);
             gl.Uniform1i(program.uniform_tex, 0);
             gl.Uniform1f(program.uniform_offset, eff_offset);
 
-            let vertices: [f32; 12] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
             gl.EnableVertexAttribArray(program.attrib_vert as u32);
-            gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
             gl.VertexAttribPointer(
                 program.attrib_vert as u32,
                 2,
                 ffi::FLOAT,
                 ffi::FALSE,
                 0,
-                vertices.as_ptr().cast(),
+                std::ptr::null(),
             );
 
-            let src = once(source).chain(&self.textures[1..]);
-            let dst = &self.textures[1..];
+            let down_targets = &self.textures[1 - base_level..];
+            let src = once(source).chain(down_targets);
+            let dst = down_targets;
             for (src, dst) in zip(src, dst) {
                 let dst_size = dst.size();
                 let w = dst_size.w;
@@ -328,20 +458,19 @@ impl Blur {
             gl.Uniform1i(program.uniform_tex, 0);
             gl.Uniform1f(program.uniform_offset, eff_offset);
 
-            let vertices: [f32; 12] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
             gl.EnableVertexAttribArray(program.attrib_vert as u32);
-            gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
             gl.VertexAttribPointer(
                 program.attrib_vert as u32,
                 2,
                 ffi::FLOAT,
                 ffi::FALSE,
                 0,
-                vertices.as_ptr().cast(),
+                std::ptr::null(),
             );
 
-            let src = self.textures.iter().rev();
-            let dst = self.textures.iter().rev().skip(1);
+            let up_chain = &self.textures[output_idx..];
+            let src = up_chain.iter().rev();
+            let dst = up_chain.iter().rev().skip(1);
             for (src, dst) in zip(src, dst) {
                 let dst_size = dst.size();
                 let w = dst_size.w;
@@ -384,10 +513,145 @@ impl Blur {
             }
 
             gl.DisableVertexAttribArray(program.attrib_vert as u32);
+            gl.BindBuffer(ffi::ARRAY_BUFFER, prev_vbo as u32);
 
+            gl.FramebufferTexture2D(
+                ffi::FRAMEBUFFER,
+                ffi::COLOR_ATTACHMENT0,
+                ffi::TEXTURE_2D,
+                0,
+                0,
+            );
             gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
         })?;
 
-        Ok(self.textures[0].clone())
+        Ok(self.textures[output_idx].clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use smithay::utils::Point;
+
+    use super::*;
+
+    #[test]
+    fn effective_and_output_level_tiers() {
+        let light = BlurOptions {
+            passes: 2,
+            offset: 1.5,
+        };
+        assert_eq!(light.effective(), (2, 1.5));
+        assert_eq!(light.output_level(), 0);
+        assert_eq!(light.base_level(), 0);
+
+        let light3 = BlurOptions {
+            passes: 3,
+            offset: 1.2,
+        };
+        assert_eq!(light3.effective(), (3, 1.2));
+        assert_eq!(light3.output_level(), 0);
+        assert_eq!(light3.base_level(), 0);
+
+        // passes=2, offset=4.0 expands to eff_passes=4 -> stops at mip 1 (half-res).
+        let medium = BlurOptions {
+            passes: 2,
+            offset: 4.0,
+        };
+        let (eff_p, eff_o) = medium.effective();
+        assert_eq!(eff_p, 4);
+        assert!(eff_o <= 1.5 && eff_o > 0.9);
+        assert_eq!(medium.output_level(), 1);
+        assert_eq!(medium.base_level(), 1);
+
+        // passes=3, offset=4.0 expands to eff_passes=5 -> stops at mip 1 (half-res).
+        let med_heavy = BlurOptions {
+            passes: 3,
+            offset: 4.0,
+        };
+        assert_eq!(med_heavy.effective().0, 5);
+        assert_eq!(med_heavy.output_level(), 1);
+        assert_eq!(med_heavy.base_level(), 1);
+
+        // passes=3, offset=8.0 expands to eff_passes=6 -> stops at mip 2 (quarter-res).
+        let heavy = BlurOptions {
+            passes: 3,
+            offset: 8.0,
+        };
+        let (eff_p, eff_o) = heavy.effective();
+        assert_eq!(eff_p, 6);
+        assert!((eff_o - 0.992).abs() < 0.01);
+        assert_eq!(heavy.output_level(), 2);
+        assert_eq!(heavy.base_level(), 1);
+    }
+
+    #[test]
+    fn pyramid_allocation_skips_level_0_for_heavy_blur() {
+        let src = Size::<i32, Buffer>::from((1920, 1080));
+
+        // Light blur allocates level 0..=3 (4 textures, starting with 1920x1080).
+        let light = BlurOptions {
+            passes: 3,
+            offset: 1.5,
+        };
+        let sizes = pyramid_allocation_sizes(src, light);
+        assert_eq!(
+            sizes,
+            vec![
+                Size::from((1920, 1080)),
+                Size::from((960, 540)),
+                Size::from((480, 270)),
+                Size::from((240, 135)),
+            ]
+        );
+
+        // Heavy blur (eff_passes=6, output_level=2) skips level 0: allocates levels 1..=6.
+        let heavy = BlurOptions {
+            passes: 3,
+            offset: 8.0,
+        };
+        let sizes = pyramid_allocation_sizes(src, heavy);
+        assert_eq!(sizes.len(), 6);
+        assert_eq!(sizes[0], Size::from((960, 540)));
+        assert_eq!(sizes[1], Size::from((480, 270)));
+        assert_eq!(sizes[heavy.output_level() - heavy.base_level()], mip_size(src, 2));
+        assert_eq!(sizes[5], Size::from((30, 16)));
+    }
+
+    #[test]
+    fn mip_size_clamps_to_at_least_1() {
+        let tiny = Size::<i32, Buffer>::from((3, 1));
+        assert_eq!(mip_size(tiny, 0), Size::from((3, 1)));
+        assert_eq!(mip_size(tiny, 1), Size::from((1, 1)));
+        assert_eq!(mip_size(tiny, 6), Size::from((1, 1)));
+    }
+
+    #[test]
+    fn scale_buffer_rect_preserves_normalized_uv() {
+        let from = Size::<i32, Buffer>::from((1280, 720));
+        let to_half = Size::<i32, Buffer>::from((640, 360));
+        let to_quarter = Size::<i32, Buffer>::from((320, 180));
+        let rect = Rectangle::<f64, Buffer>::new(Point::from((128.0, 72.0)), Size::from((640.0, 360.0)));
+
+        assert_eq!(scale_buffer_rect(rect, from, from), rect);
+
+        let half = scale_buffer_rect(rect, from, to_half);
+        assert!((half.loc.x / to_half.w as f64 - rect.loc.x / from.w as f64).abs() < 1e-12);
+        assert!((half.loc.y / to_half.h as f64 - rect.loc.y / from.h as f64).abs() < 1e-12);
+        assert!((half.size.w / to_half.w as f64 - rect.size.w / from.w as f64).abs() < 1e-12);
+        assert!((half.size.h / to_half.h as f64 - rect.size.h / from.h as f64).abs() < 1e-12);
+
+        let quarter = scale_buffer_rect(rect, from, to_quarter);
+        assert!((quarter.loc.x / to_quarter.w as f64 - rect.loc.x / from.w as f64).abs() < 1e-12);
+        assert!((quarter.loc.y / to_quarter.h as f64 - rect.loc.y / from.h as f64).abs() < 1e-12);
+        assert!((quarter.size.w / to_quarter.w as f64 - rect.size.w / from.w as f64).abs() < 1e-12);
+        assert!((quarter.size.h / to_quarter.h as f64 - rect.size.h / from.h as f64).abs() < 1e-12);
+
+        // Odd dimensions also preserve exact normalized UV mapping.
+        let odd_from = Size::<i32, Buffer>::from((1366, 768));
+        let odd_to = mip_size(odd_from, 2);
+        let odd_scaled = scale_buffer_rect(rect, odd_from, odd_to);
+        assert!((odd_scaled.loc.x / odd_to.w as f64 - rect.loc.x / odd_from.w as f64).abs() < 1e-12);
+        assert!((odd_scaled.size.w / odd_to.w as f64 - rect.size.w / odd_from.w as f64).abs() < 1e-12);
     }
 }

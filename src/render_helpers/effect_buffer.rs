@@ -29,6 +29,8 @@ pub struct EffectBuffer {
 
     /// Elements to be rendered on demand.
     elements: Elements,
+    /// Whether the most recently prepared `elements` batch was non-empty.
+    had_elements: bool,
     /// Offscreen buffer where elements get rendered.
     offscreen: Option<Offscreen>,
     /// Blurring program, if available.
@@ -83,6 +85,7 @@ impl EffectBuffer {
             scale: Scale::from(1.),
             blur_options: BlurOptions::default(),
             elements: Elements::default(),
+            had_elements: false,
             offscreen: None,
             blur: None,
             commit_counter: CommitCounter::default(),
@@ -97,12 +100,23 @@ impl EffectBuffer {
         self.commit_counter
     }
 
+    pub fn buffer_size(&self) -> Size<i32, Buffer> {
+        self.size
+    }
+
     pub fn logical_size(&self) -> Size<f64, Logical> {
         self.size.to_f64().to_logical(self.scale, Transform::Normal)
     }
 
     pub fn scale(&self) -> Scale<f64> {
         self.scale
+    }
+
+    pub fn has_elements(&self) -> bool {
+        match &self.elements {
+            Elements::New(elements) => !elements.is_empty(),
+            Elements::Unchanged(_) => self.had_elements,
+        }
     }
 
     pub fn render_element_states(&self) -> Option<&RenderElementStates> {
@@ -276,6 +290,7 @@ impl EffectBuffer {
         }
 
         // Clear and put the storage back.
+        self.had_elements = !elements.is_empty();
         elements.clear();
         self.elements = Elements::Unchanged(elements);
 

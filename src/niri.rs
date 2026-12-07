@@ -1516,6 +1516,7 @@ impl State {
             if mon.render_above_top_layer() {
                 surface = surface.or_else(|| focus_on_layer(Layer::Overlay));
                 surface = surface.or_else(layout_focus);
+                surface = surface.or_else(|| focus_on_layer(Layer::Bottom));
                 surface = surface.or_else(|| focus_on_layer(Layer::Background));
             } else {
                 surface = surface.or_else(|| grab_on_layer(Layer::Top));
@@ -4100,6 +4101,7 @@ impl Niri {
             under = under
                 .or_else(interactive_moved_window_under)
                 .or_else(window_under)
+                .or_else(|| layer_toplevel_under(Layer::Bottom))
                 .or_else(|| layer_toplevel_under(Layer::Background));
         } else {
             if self.is_inside_hot_corner(output, pos_within_output) {
@@ -5178,15 +5180,17 @@ impl Niri {
                 }
 
                 let layer_map = layer_map_for_output(out);
-                for surface in layer_map.layers_on(Layer::Background) {
-                    let Some(mapped) = self.mapped_layer_surfaces.get_mut(surface) else {
-                        continue;
-                    };
-                    let Some(geo) = layer_map.layer_geometry(surface) else {
-                        continue;
-                    };
+                for layer in [Layer::Background, Layer::Bottom] {
+                    for surface in layer_map.layers_on(layer) {
+                        let Some(mapped) = self.mapped_layer_surfaces.get_mut(surface) else {
+                            continue;
+                        };
+                        let Some(geo) = layer_map.layer_geometry(surface) else {
+                            continue;
+                        };
 
-                    mapped.update_render_elements(geo.size.to_f64());
+                        mapped.update_render_elements(geo.size.to_f64());
+                    }
                 }
             }
         }
@@ -5505,10 +5509,11 @@ impl Niri {
             mon.render_workspaces(ctx.r(), focus_ring, &mut |elem| push(elem.into()));
             push_backdrop_halos!();
 
-            // Draw only the background layer, matching fill_xray_elements(). The idea is that with
-            // transparent fullscreen backdrop, the fullscreen window having or not having xray
-            // shouldn't change the visuals. This seems to match the visual intent people have when
-            // using a transparent fullscreen backdrop.
+            // Draw only the bottom and background layers, matching fill_xray_elements(). The idea
+            // is that with transparent fullscreen backdrop, the fullscreen window having or not
+            // having xray shouldn't change the visuals. This seems to match the visual intent
+            // people have when using a transparent fullscreen backdrop.
+            push_normal_from_layer!(Layer::Bottom);
             push_normal_from_layer!(Layer::Background);
 
             // We don't expect more than one workspace when render_above_top_layer().
@@ -5569,8 +5574,10 @@ impl Niri {
 
         mon.render_workspace_shadows(ctx.renderer, &mut |elem| push(elem.into()));
 
-        // Then the backdrop.
+        // Then the backdrop (Layer::Bottom above Layer::Background).
+        push_popups_from_layer!(Layer::Bottom, true);
         push_popups_from_layer!(Layer::Background, true);
+        push_normal_from_layer!(Layer::Bottom, true);
         push_normal_from_layer!(Layer::Background, true);
 
         push(backdrop);
@@ -5602,6 +5609,16 @@ impl Niri {
         {
             let elements = buffer.elements();
             elements.clear();
+            // Push front-to-back so Layer::Bottom renders above Layer::Background.
+            self.render_layer_normal(
+                ctx.r(),
+                None,
+                &layer_map,
+                Layer::Bottom,
+                XrayPos::default(),
+                false,
+                &mut |elem| elements.push(elem.into()),
+            );
             self.render_layer_normal(
                 ctx.r(),
                 None,
@@ -5619,6 +5636,16 @@ impl Niri {
         {
             let elements = buffer.elements();
             elements.clear();
+            // Push front-to-back so Layer::Bottom renders above Layer::Background.
+            self.render_layer_normal(
+                ctx.r(),
+                None,
+                &layer_map,
+                Layer::Bottom,
+                XrayPos::default(),
+                true,
+                &mut |elem| elements.push(elem.into()),
+            );
             self.render_layer_normal(
                 ctx.r(),
                 None,
@@ -5647,15 +5674,15 @@ impl Niri {
         }
     }
 
-    /// Checks if any background layer surface has `block_out_from` set.
+    /// Checks if any background or bottom layer surface has `block_out_from` set.
     pub fn has_blocked_out_background_layers(&self, output: &Output) -> bool {
         let layer_map = layer_map_for_output(output);
-        for for_backdrop in [false, true] {
-            for (mapped, _geo) in
-                self.layers_in_render_order(&layer_map, Layer::Background, for_backdrop)
-            {
-                if mapped.rules().block_out_from.is_some() {
-                    return true;
+        for layer in [Layer::Background, Layer::Bottom] {
+            for for_backdrop in [false, true] {
+                for (mapped, _geo) in self.layers_in_render_order(&layer_map, layer, for_backdrop) {
+                    if mapped.rules().block_out_from.is_some() {
+                        return true;
+                    }
                 }
             }
         }
@@ -6504,7 +6531,7 @@ impl Niri {
 
         for layer in layer_map_for_output(output).layers() {
             let surface = layer.wl_surface();
-            let is_background = layer.layer() == Layer::Background;
+            let is_xray_layer = matches!(layer.layer(), Layer::Background | Layer::Bottom);
 
             with_surfaces_surface_tree(surface, |surface, states| {
                 let primary_scanout_output = states
@@ -6513,13 +6540,14 @@ impl Niri {
                 let mut primary_scanout_output = primary_scanout_output.lock().unwrap();
                 let mut id = Id::from_wayland_resource(surface);
 
-                // Background layers may be invisible normally but visible through an xray
-                // background effect. Try to find it and use the xray element's id in this case.
+                // Background and bottom layers may be invisible normally but visible through an
+                // xray background effect. Try to find it and use the xray element's id in this
+                // case.
                 //
                 // FIXME: this won't work if there's another layer of offscreen (e.g. window with
                 // an xray background during its opening animation). But hopefully with the
                 // refactor to draw background effects outside offscreens it won't be a problem.
-                if is_background && !render_element_states.element_was_presented(id.clone()) {
+                if is_xray_layer && !render_element_states.element_was_presented(id.clone()) {
                     // A layer may be present either in background or backdrop, never in both.
                     if xray_bg
                         .render_element_states()

@@ -7,6 +7,7 @@ pub struct Resources {
     pub vertices: Vec<f32>,
     pub vbos: [ffi::types::GLuint; 2],
     pub blit_fbo: ffi::types::GLuint,
+    pub read_fbo: ffi::types::GLuint,
 }
 
 static INSTANCED_VERTS: [ffi::types::GLfloat; 8] = [
@@ -79,13 +80,15 @@ impl Resources {
 
             gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
 
-            let mut blit_fbo = 0;
-            gl.GenFramebuffers(1, &mut blit_fbo);
+            let mut fbos = [0; 2];
+            gl.GenFramebuffers(fbos.len() as i32, fbos.as_mut_ptr());
+            let [blit_fbo, read_fbo] = fbos;
 
             Self {
                 vertices: vec![],
                 vbos,
                 blit_fbo,
+                read_fbo,
             }
         })
     }
