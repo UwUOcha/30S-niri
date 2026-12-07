@@ -1,0 +1,64 @@
+From f56249bacb8679957b5f1c679716ea2c43bd6381 Mon Sep 17 00:00:00 2001
+From: Mikhail <ochalitva@gmail.com>
+Date: Mon, 7 Dec 2026 14:14:16 +0300
+Subject: [PATCH] server: avoid panicking on dead client in post_error and
+ send_event
+
+---
+ src/sys/server_impl/mod.rs | 26 +++++++++++++++++++-------
+ 1 file changed, 19 insertions(+), 7 deletions(-)
+
+diff --git a/src/sys/server_impl/mod.rs b/src/sys/server_impl/mod.rs
+index 4047344..1fcf752 100644
+--- a/src/sys/server_impl/mod.rs
++++ b/src/sys/server_impl/mod.rs
+@@ -1139,9 +1139,13 @@ impl<D: 'static> ErasedState for State<D> {
+                             return Err(InvalidId);
+                         }
+                         // check that the object belongs to the right client
+-                        if self.get_client(id.clone()).unwrap().id.ptr
+-                            != self.get_client(o.id.clone()).unwrap().id.ptr
+-                        {
++                        let (Ok(sender_client), Ok(arg_client)) =
++                            (self.get_client(id.clone()), self.get_client(o.id.clone()))
++                        else {
++                            unsafe { free_arrays(message_desc.signature, &argument_list) };
++                            return Err(InvalidId);
++                        };
++                        if sender_client.id.ptr != arg_client.id.ptr {
+                             panic!("Attempting to send an event with objects from wrong client.");
+                         }
+                         if !same_interface(next_interface, o.id.interface) {
+@@ -1165,9 +1169,13 @@ impl<D: 'static> ErasedState for State<D> {
+                             return Err(InvalidId);
+                         }
+                         // check that the object belongs to the right client
+-                        if self.get_client(id.clone()).unwrap().id.ptr
+-                            != self.get_client(o.id.clone()).unwrap().id.ptr
+-                        {
++                        let (Ok(sender_client), Ok(arg_client)) =
++                            (self.get_client(id.clone()), self.get_client(o.id.clone()))
++                        else {
++                            unsafe { free_arrays(message_desc.signature, &argument_list) };
++                            return Err(InvalidId);
++                        };
++                        if sender_client.id.ptr != arg_client.id.ptr {
+                             panic!("Attempting to send an event with objects from wrong client.");
+                         }
+                         let child_interface = match message_desc.child_interface {
+@@ -1223,7 +1231,11 @@ impl<D: 'static> ErasedState for State<D> {
+         // Safety: at this point we already checked that the pointer is valid
+         let client =
+             unsafe { ffi_dispatch!(wayland_server_handle(), wl_resource_get_client, id.ptr) };
+-        let client_id = unsafe { client_id_from_ptr(client) }.unwrap();
++        let Some(client_id) = (unsafe { client_id_from_ptr(client) }) else {
++            // The client is already being destroyed (e.g. inside wl_client_destroy after
++            // client_destroy_notify removed ClientUserData), so posting an error is moot.
++            return;
++        };
+         // mark the client as dead
+         client_id.alive.store(false, Ordering::Release);
+ 
+-- 
+2.56.1
+
