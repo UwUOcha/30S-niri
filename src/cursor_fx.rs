@@ -329,7 +329,7 @@ pub struct Frame {
 
 #[derive(Default)]
 struct Cache {
-    frames: HashMap<(usize, CursorIcon, i32, usize, i32, i32, bool), Frame>,
+    frames: HashMap<(usize, CursorIcon, i32, usize, u32, u32, i32, i32, bool), Frame>,
     rings: HashMap<(i32, i32, u32, [u8; 3]), (MemoryRenderBuffer, f64)>,
 }
 
@@ -340,7 +340,14 @@ pub fn clear_cache() {
     });
 }
 
-pub fn frame(icon: CursorIcon, scale: i32, cursor: &XCursor, idx: usize, fx: &Fx) -> Frame {
+pub fn frame(
+    icon: CursorIcon,
+    scale: i32,
+    cursor: &XCursor,
+    idx: usize,
+    target_size: (usize, usize),
+    fx: &Fx,
+) -> Frame {
     let a_step = (fx.angle_deg * 2.).round() as i32;
     let k_step = (fx.scale * fx.size * 64.).round().max(16.) as i32;
     let key = (
@@ -348,6 +355,8 @@ pub fn frame(icon: CursorIcon, scale: i32, cursor: &XCursor, idx: usize, fx: &Fx
         icon,
         scale,
         idx,
+        target_size.0 as u32,
+        target_size.1 as u32,
         a_step,
         k_step,
         fx.pixelated,
@@ -360,13 +369,16 @@ pub fn frame(icon: CursorIcon, scale: i32, cursor: &XCursor, idx: usize, fx: &Fx
             .entry(key)
             .or_insert_with(|| {
                 let img = &cursor.frames()[idx];
+                let w = img.width.max(1) as usize;
+                let h = img.height.max(1) as usize;
+                let src_scale = target_size.0.max(1) as f64 / w as f64;
                 build_frame(
                     &img.pixels_rgba,
-                    img.width as usize,
-                    img.height as usize,
+                    w,
+                    h,
                     (f64::from(img.xhot), f64::from(img.yhot)),
                     f64::from(a_step) / 2.,
-                    f64::from(k_step) / 64.,
+                    src_scale * (f64::from(k_step) / 64.),
                     scale,
                     fx.pixelated,
                 )
@@ -464,6 +476,8 @@ pub fn frame_raw(raw: &RawCursor, hot: Point<i32, Logical>, fx: &Fx) -> Frame {
         CursorIcon::Default,
         raw.scale,
         0,
+        raw.w as u32,
+        raw.h as u32,
         a_step,
         k_step,
         fx.pixelated,
@@ -580,15 +594,16 @@ fn build_frame(
             }
         }
     } else {
-        // 2x2 supersampled bilinear for smooth rotated/scaled modern cursors.
-        const SS: usize = 2;
+        // Adaptive supersampled bilinear (2x2..4x4) for crisp hi-res downscaling and rotation.
+        let ss = (1. / k).ceil().clamp(2., 4.) as usize;
+        let inv_ss2 = 1. / (ss * ss) as f64;
         for y in 0..nh {
             for x in 0..nw {
                 let mut acc = [0.0f64; 4];
-                for j in 0..SS {
-                    for i in 0..SS {
-                        let dx = x as f64 + (i as f64 + 0.5) / SS as f64 - ox as f64;
-                        let dy = y as f64 + (j as f64 + 0.5) / SS as f64 - oy as f64;
+                for j in 0..ss {
+                    for i in 0..ss {
+                        let dx = x as f64 + (i as f64 + 0.5) / ss as f64 - ox as f64;
+                        let dy = y as f64 + (j as f64 + 0.5) / ss as f64 - oy as f64;
                         let ux = (dx * cos + dy * sin) / k + hot.0;
                         let uy = (-dx * sin + dy * cos) / k + hot.1;
                         if ux < -1. || uy < -1. || ux > w as f64 + 1. || uy > h as f64 + 1. {
@@ -600,10 +615,12 @@ fn build_frame(
                         }
                     }
                 }
+                let a = (acc[3] * inv_ss2).clamp(0., 255.);
                 let d = (y * nw + x) * 4;
-                for c in 0..4 {
-                    px[d + c] = (acc[c] / (SS * SS) as f64).round().clamp(0., 255.) as u8;
-                }
+                px[d] = (acc[0] * inv_ss2).clamp(0., a).round() as u8;
+                px[d + 1] = (acc[1] * inv_ss2).clamp(0., a).round() as u8;
+                px[d + 2] = (acc[2] * inv_ss2).clamp(0., a).round() as u8;
+                px[d + 3] = a.round() as u8;
             }
         }
     }

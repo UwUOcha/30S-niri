@@ -1,11 +1,17 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::env;
-use std::fs::File;
+use std::ffi::{c_char, c_void, CString};
+use std::fs::{self, File};
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use anyhow::{anyhow, Context};
+use pangocairo::cairo::{self, ImageSurface};
+use serde::Deserialize;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData};
@@ -20,11 +26,184 @@ static FALLBACK_CURSOR_DATA: &[u8] = include_bytes!("../resources/cursor.rgba");
 
 type XCursorCache = HashMap<(CursorIcon, i32), Option<Rc<XCursor>>>;
 
+#[repr(C)]
+struct RsvgRectangle {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+struct RsvgLib {
+    new_from_file: unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> *mut c_void,
+    render_document:
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *const RsvgRectangle, *mut *mut c_void) -> i32,
+    g_object_unref: unsafe extern "C" fn(*mut c_void),
+    g_error_free: unsafe extern "C" fn(*mut c_void),
+}
+
+// Function pointers loaded from a permanent dlopen handle are safe to share across threads.
+unsafe impl Send for RsvgLib {}
+unsafe impl Sync for RsvgLib {}
+
+impl RsvgLib {
+    fn get() -> Option<&'static Self> {
+        static LIB: OnceLock<Option<RsvgLib>> = OnceLock::new();
+        LIB.get_or_init(|| unsafe {
+            let handle = libc::dlopen(
+                c"librsvg-2.so.2".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            );
+            if handle.is_null() {
+                return None;
+            }
+            let sym = |name: &std::ffi::CStr| {
+                let p = libc::dlsym(handle, name.as_ptr());
+                if !p.is_null() {
+                    p
+                } else {
+                    libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr())
+                }
+            };
+            let new_from_file = sym(c"rsvg_handle_new_from_file");
+            let render_document = sym(c"rsvg_handle_render_document");
+            let g_object_unref = sym(c"g_object_unref");
+            let g_error_free = sym(c"g_error_free");
+            if new_from_file.is_null()
+                || render_document.is_null()
+                || g_object_unref.is_null()
+                || g_error_free.is_null()
+            {
+                return None;
+            }
+            Some(Self {
+                new_from_file: std::mem::transmute(new_from_file),
+                render_document: std::mem::transmute(render_document),
+                g_object_unref: std::mem::transmute(g_object_unref),
+                g_error_free: std::mem::transmute(g_error_free),
+            })
+        })
+        .as_ref()
+    }
+
+    fn render_svg(&self, svg_path: &Path, target_px: i32) -> Option<Vec<u8>> {
+        let path_cstr = CString::new(svg_path.as_os_str().as_bytes()).ok()?;
+        let surface = ImageSurface::create(cairo::Format::ARgb32, target_px, target_px).ok()?;
+        let cr = cairo::Context::new(&surface).ok()?;
+
+        let mut err: *mut c_void = std::ptr::null_mut();
+        let handle = unsafe { (self.new_from_file)(path_cstr.as_ptr(), &mut err) };
+        if !err.is_null() {
+            unsafe { (self.g_error_free)(err) };
+            err = std::ptr::null_mut();
+        }
+        if handle.is_null() {
+            return None;
+        }
+
+        let viewport = RsvgRectangle {
+            x: 0.0,
+            y: 0.0,
+            width: f64::from(target_px),
+            height: f64::from(target_px),
+        };
+        let ok = unsafe {
+            (self.render_document)(handle, cr.to_raw_none().cast::<c_void>(), &viewport, &mut err)
+        };
+        if !err.is_null() {
+            unsafe { (self.g_error_free)(err) };
+        }
+        unsafe { (self.g_object_unref)(handle) };
+        drop(cr);
+
+        if ok == 0 {
+            return None;
+        }
+
+        let stride = surface.stride() as usize;
+        let row_bytes = (target_px as usize) * 4;
+        let data = surface.take_data().ok()?;
+        if stride == row_bytes {
+            Some(data.to_vec())
+        } else {
+            let mut out = Vec::with_capacity(row_bytes * target_px as usize);
+            for y in 0..target_px as usize {
+                let start = y * stride;
+                out.extend_from_slice(&data[start..start + row_bytes]);
+            }
+            Some(out)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ScalableCursorEntry {
+    filename: String,
+    hotspot_x: f64,
+    hotspot_y: f64,
+    nominal_size: f64,
+    #[serde(default)]
+    delay: u32,
+}
+
+fn load_scalable_svg_cursor(icon_path: &Path, name: &str, target_px: i32) -> Option<XCursor> {
+    let rsvg = RsvgLib::get()?;
+    let theme_dir = icon_path.parent()?.parent()?;
+    let scalable_root = theme_dir.join("cursors_scalable");
+    if !scalable_root.is_dir() {
+        return None;
+    }
+
+    let mut dir = scalable_root.join(name);
+    if !dir.join("metadata.json").is_file() {
+        let target = fs::read_link(icon_path).ok()?;
+        let target_name = target.file_name()?;
+        dir = scalable_root.join(target_name);
+        if !dir.join("metadata.json").is_file() {
+            return None;
+        }
+    }
+
+    let meta_bytes = fs::read(dir.join("metadata.json")).ok()?;
+    let entries: Vec<ScalableCursorEntry> = serde_json::from_slice(&meta_bytes).ok()?;
+    if entries.is_empty() {
+        return None;
+    }
+
+    let px = target_px.clamp(16, 384);
+    let mut images = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let svg_path = dir.join(&entry.filename);
+        let pixels_rgba = rsvg.render_svg(&svg_path, px)?;
+        let ratio = f64::from(px) / entry.nominal_size.max(1.0);
+        let max_coord = f64::from(px - 1);
+        let xhot = (entry.hotspot_x * ratio).round().clamp(0.0, max_coord) as u32;
+        let yhot = (entry.hotspot_y * ratio).round().clamp(0.0, max_coord) as u32;
+        images.push(Image {
+            size: px as u32,
+            width: px as u32,
+            height: px as u32,
+            xhot,
+            yhot,
+            delay: entry.delay,
+            pixels_rgba,
+            pixels_argb: vec![],
+        });
+    }
+
+    let animation_duration = images.iter().fold(0, |acc, image| acc + image.delay);
+    Some(XCursor {
+        images,
+        animation_duration,
+    })
+}
+
 pub struct CursorManager {
     theme: CursorTheme,
     size: u8,
     current_cursor: CursorImageStatus,
     named_cursor_cache: RefCell<XCursorCache>,
+    sized_cursor_cache: RefCell<XCursorCache>,
 }
 
 impl CursorManager {
@@ -38,7 +217,12 @@ impl CursorManager {
             size,
             current_cursor: CursorImageStatus::default_named(),
             named_cursor_cache: Default::default(),
+            sized_cursor_cache: Default::default(),
         }
+    }
+
+    pub fn size(&self) -> u8 {
+        self.size
     }
 
     /// Reload the cursor theme.
@@ -47,6 +231,7 @@ impl CursorManager {
         self.theme = CursorTheme::load(theme);
         self.size = size;
         self.named_cursor_cache.get_mut().clear();
+        self.sized_cursor_cache.get_mut().clear();
     }
 
     /// Checks if the cursor WlSurface is alive, and if not, cleans it up.
@@ -144,6 +329,35 @@ impl CursorManager {
             .unwrap()
     }
 
+    /// Get a crisp high-resolution cursor for `target_px` (renders KDE `cursors_scalable/*.svg`
+    /// vectors directly when available, otherwise picks the smallest native XCursor size >=
+    /// `target_px`, falling back to the highest available size in the cursor file).
+    pub fn get_cursor_for_px(&self, icon: CursorIcon, target_px: i32) -> Option<Rc<XCursor>> {
+        let target_px = target_px.clamp(16, 384);
+        let mut cache = self.sized_cursor_cache.borrow_mut();
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache
+            .entry((icon, target_px))
+            .or_insert_with_key(|(icon, target_px)| {
+                let mut cursor = Self::load_xcursor_at_least(&self.theme, icon.name(), *target_px);
+                if cursor.is_err() {
+                    for name in icon.alt_names() {
+                        cursor = Self::load_xcursor_at_least(&self.theme, name, *target_px);
+                        if cursor.is_ok() {
+                            break;
+                        }
+                    }
+                }
+                if *icon == CursorIcon::Default && cursor.is_err() {
+                    cursor = Ok(Self::fallback_cursor());
+                }
+                cursor.ok().map(Rc::new)
+            })
+            .clone()
+    }
+
     /// Currently used cursor_image as a cursor provider.
     pub fn cursor_image(&self) -> &CursorImageStatus {
         &self.current_cursor
@@ -175,6 +389,48 @@ impl CursorManager {
             .min_by_key(|image| (size - image.size as i32).abs())
             .map(|image| (image.width, image.height))
             .unwrap();
+
+        images.retain(move |image| image.width == width && image.height == height);
+
+        let animation_duration = images.iter().fold(0, |acc, image| acc + image.delay);
+
+        Ok(XCursor {
+            images,
+            animation_duration,
+        })
+    }
+
+    /// Load the cursor at >= `target_px` (vector SVG if the theme provides `cursors_scalable/`,
+    /// else native hi-res XCursor frame).
+    fn load_xcursor_at_least(
+        theme: &CursorTheme,
+        name: &str,
+        target_px: i32,
+    ) -> anyhow::Result<XCursor> {
+        let _span = tracy_client::span!("load_xcursor_at_least");
+
+        let path = theme
+            .load_icon(name)
+            .ok_or_else(|| anyhow!("no default icon"))?;
+
+        if let Some(svg_cursor) = load_scalable_svg_cursor(&path, name, target_px) {
+            return Ok(svg_cursor);
+        }
+
+        let mut file = File::open(&path).context("error opening cursor icon file")?;
+        let mut buf = vec![];
+        file.read_to_end(&mut buf)
+            .context("error reading cursor icon file")?;
+
+        let mut images = parse_xcursor(&buf).context("error parsing cursor icon file")?;
+
+        let (width, height) = images
+            .iter()
+            .filter(|image| image.size as i32 >= target_px)
+            .min_by_key(|image| image.size)
+            .or_else(|| images.iter().max_by_key(|image| image.size))
+            .map(|image| (image.width, image.height))
+            .ok_or_else(|| anyhow!("empty xcursor file"))?;
 
         images.retain(move |image| image.width == width && image.height == height);
 
@@ -226,7 +482,98 @@ pub enum RenderCursor {
 }
 
 type TextureCache = HashMap<(CursorIcon, i32), Vec<MemoryRenderBuffer>>;
-type ZoomedCache = HashMap<(CursorIcon, i32, usize, u32, bool), (MemoryRenderBuffer, f64, f64)>;
+type ZoomedCache =
+    HashMap<(usize, CursorIcon, i32, usize, u32, u32, bool), (MemoryRenderBuffer, f64, f64)>;
+
+#[inline]
+fn mitchell_weight(x: f64) -> f64 {
+    let x = x.abs();
+    if x < 1. {
+        ((7. * x - 12.) * x * x + (16. / 3.)) / 6.
+    } else if x < 2. {
+        ((((-7. / 3.) * x + 12.) * x - 20.) * x + (32. / 3.)) / 6.
+    } else {
+        0.
+    }
+}
+
+/// Separable Mitchell-Netravali (B=1/3, C=1/3) resampler with adaptive downscale support,
+/// transparent zero-padding outside image bounds, and premultiplied-alpha preservation.
+fn resample_mitchell(src: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<u8> {
+    if w == nw && h == nh {
+        return src.to_vec();
+    }
+
+    // Horizontal pass: w x h -> nw x h
+    let scale_x = (w as f64 / nw as f64).max(1.);
+    let support_x = 2. * scale_x;
+    let mut tmp = vec![[0.0f64; 4]; nw * h];
+    for x in 0..nw {
+        let center = (x as f64 + 0.5) * w as f64 / nw as f64 - 0.5;
+        let left = (center - support_x).floor() as isize;
+        let right = (center + support_x).ceil() as isize;
+        let mut wsum = 0.0f64;
+        for sx in left..=right {
+            wsum += mitchell_weight((sx as f64 - center) / scale_x);
+        }
+        let inv_w = if wsum.abs() > 1e-9 { 1. / wsum } else { 0. };
+        let sx0 = left.max(0) as usize;
+        let sx1 = right.min(w as isize - 1);
+        if sx1 < sx0 as isize {
+            continue;
+        }
+        for sx in sx0..=(sx1 as usize) {
+            let wt = mitchell_weight((sx as f64 - center) / scale_x) * inv_w;
+            if wt == 0. {
+                continue;
+            }
+            for y in 0..h {
+                let s = (y * w + sx) * 4;
+                let dst = &mut tmp[y * nw + x];
+                for c in 0..4 {
+                    dst[c] += f64::from(src[s + c]) * wt;
+                }
+            }
+        }
+    }
+
+    // Vertical pass: nw x h -> nw x nh
+    let scale_y = (h as f64 / nh as f64).max(1.);
+    let support_y = 2. * scale_y;
+    let mut px = vec![0u8; nw * nh * 4];
+    for y in 0..nh {
+        let center = (y as f64 + 0.5) * h as f64 / nh as f64 - 0.5;
+        let top = (center - support_y).floor() as isize;
+        let bottom = (center + support_y).ceil() as isize;
+        let mut wsum = 0.0f64;
+        for sy in top..=bottom {
+            wsum += mitchell_weight((sy as f64 - center) / scale_y);
+        }
+        let inv_w = if wsum.abs() > 1e-9 { 1. / wsum } else { 0. };
+        let sy0 = top.max(0) as usize;
+        let sy1 = bottom.min(h as isize - 1);
+        for x in 0..nw {
+            let mut acc = [0.0f64; 4];
+            if sy1 >= sy0 as isize {
+                for sy in sy0..=(sy1 as usize) {
+                    let wt = mitchell_weight((sy as f64 - center) / scale_y) * inv_w;
+                    let row = tmp[sy * nw + x];
+                    for c in 0..4 {
+                        acc[c] += row[c] * wt;
+                    }
+                }
+            }
+            let a = acc[3].clamp(0., 255.);
+            let d = (y * nw + x) * 4;
+            px[d] = acc[0].clamp(0., a).round() as u8;
+            px[d + 1] = acc[1].clamp(0., a).round() as u8;
+            px[d + 2] = acc[2].clamp(0., a).round() as u8;
+            px[d + 3] = a.round() as u8;
+        }
+    }
+
+    px
+}
 
 #[derive(Default)]
 pub struct CursorTextureCache {
@@ -240,30 +587,43 @@ impl CursorTextureCache {
         self.zoomed.get_mut().clear();
     }
 
+    /// Return a zoomed buffer sized `(target_w, target_h)` along with the scaled hotspot
+    /// `(hot_x, hot_y)` in physical pixels of the returned buffer.
+    #[allow(clippy::too_many_arguments)]
     pub fn get_zoomed(
         &self,
         icon: CursorIcon,
         scale: i32,
         cursor: &XCursor,
         idx: usize,
-        zoom: f64,
+        target_w: usize,
+        target_h: usize,
         pixelated: bool,
     ) -> (MemoryRenderBuffer, f64, f64) {
-        let step = (zoom * 16.).round().max(16.) as u32;
+        let nw = target_w.max(1);
+        let nh = target_h.max(1);
+        let key = (
+            cursor as *const XCursor as usize,
+            icon,
+            scale,
+            idx,
+            nw as u32,
+            nh as u32,
+            pixelated,
+        );
         let mut zoomed = self.zoomed.borrow_mut();
         if zoomed.len() > 512 {
             zoomed.clear();
         }
         zoomed
-            .entry((icon, scale, idx, step, pixelated))
+            .entry(key)
             .or_insert_with(|| {
-                let zoom = f64::from(step) / 16.;
                 let frame = &cursor.frames()[idx];
                 let (w, h) = (frame.width as usize, frame.height as usize);
-                let nw = ((w as f64 * zoom).round() as usize).max(1);
-                let nh = ((h as f64 * zoom).round() as usize).max(1);
-                let mut px = vec![0u8; nw * nh * 4];
-                if pixelated {
+                let px = if w == nw && h == nh {
+                    frame.pixels_rgba.clone()
+                } else if pixelated {
+                    let mut out = vec![0u8; nw * nh * 4];
                     for y in 0..nh {
                         let sy = (((y as f64 + 0.5) * h as f64 / nh as f64) as usize).min(h - 1);
                         for x in 0..nw {
@@ -271,40 +631,13 @@ impl CursorTextureCache {
                                 (((x as f64 + 0.5) * w as f64 / nw as f64) as usize).min(w - 1);
                             let s = (sy * w + sx) * 4;
                             let d = (y * nw + x) * 4;
-                            px[d..d + 4].copy_from_slice(&frame.pixels_rgba[s..s + 4]);
+                            out[d..d + 4].copy_from_slice(&frame.pixels_rgba[s..s + 4]);
                         }
                     }
+                    out
                 } else {
-                    for y in 0..nh {
-                        let v = (y as f64 + 0.5) * h as f64 / nh as f64 - 0.5;
-                        let y0 = (v.floor() as isize).clamp(0, h as isize - 1) as usize;
-                        let y1 = (y0 + 1).min(h - 1);
-                        let ty = (v - v.floor()).clamp(0., 1.);
-                        for x in 0..nw {
-                            let u = (x as f64 + 0.5) * w as f64 / nw as f64 - 0.5;
-                            let x0 = (u.floor() as isize).clamp(0, w as isize - 1) as usize;
-                            let x1 = (x0 + 1).min(w - 1);
-                            let tx = (u - u.floor()).clamp(0., 1.);
-
-                            let i00 = (y0 * w + x0) * 4;
-                            let i10 = (y0 * w + x1) * 4;
-                            let i01 = (y1 * w + x0) * 4;
-                            let i11 = (y1 * w + x1) * 4;
-                            let w00 = (1. - tx) * (1. - ty);
-                            let w10 = tx * (1. - ty);
-                            let w01 = (1. - tx) * ty;
-                            let w11 = tx * ty;
-                            let d = (y * nw + x) * 4;
-                            for c in 0..4 {
-                                let val = f64::from(frame.pixels_rgba[i00 + c]) * w00
-                                    + f64::from(frame.pixels_rgba[i10 + c]) * w10
-                                    + f64::from(frame.pixels_rgba[i01 + c]) * w01
-                                    + f64::from(frame.pixels_rgba[i11 + c]) * w11;
-                                px[d + c] = val.round().clamp(0., 255.) as u8;
-                            }
-                        }
-                    }
-                }
+                    resample_mitchell(&frame.pixels_rgba, w, h, nw, nh)
+                };
                 let buf = MemoryRenderBuffer::from_slice(
                     &px,
                     Fourcc::Argb8888,
@@ -313,7 +646,9 @@ impl CursorTextureCache {
                     Transform::Normal,
                     None,
                 );
-                (buf, nw as f64 / w as f64, nh as f64 / h as f64)
+                let hot_x = f64::from(frame.xhot) * (nw as f64 / w.max(1) as f64);
+                let hot_y = f64::from(frame.yhot) * (nh as f64 / h.max(1) as f64);
+                (buf, hot_x, hot_y)
             })
             .clone()
     }
@@ -402,5 +737,73 @@ impl XCursor {
     /// Get hotspot for the given `image`.
     pub fn hotspot(image: &Image) -> Point<i32, Physical> {
         (image.xhot as i32, image.yhot as i32).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mitchell_no_top_edge_artifact_and_premul() {
+        let (w, h) = (24, 24);
+        let mut src = vec![0u8; w * h * 4];
+        // Transparent top row y=0, opaque white arrow tip starting at y=1.
+        for x in 4..8 {
+            let i = (1 * w + x) * 4;
+            src[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let out = resample_mitchell(&src, w, h, 84, 84);
+        // Very top row y=0 must stay nearly transparent (no bright horizontal bar).
+        for x in 0..84 {
+            let i = x * 4;
+            assert!(
+                out[i + 3] < 40,
+                "unexpected bright top-edge pixel at x={x}: {:?}",
+                &out[i..i + 4]
+            );
+        }
+        // Premultiplied alpha invariant: B, G, R <= A everywhere.
+        for chunk in out.chunks_exact(4) {
+            assert!(chunk[0] <= chunk[3] && chunk[1] <= chunk[3] && chunk[2] <= chunk[3]);
+        }
+    }
+
+    #[test]
+    fn mitchell_downscale_from_96_preserves_premul() {
+        let (w, h) = (96, 96);
+        let mut src = vec![0u8; w * h * 4];
+        for y in 8..88 {
+            for x in 8..=(y.min(60)) {
+                let i = (y * w + x) * 4;
+                src[i..i + 4].copy_from_slice(&[240, 240, 240, 255]);
+            }
+        }
+        for dst in [24, 52, 84] {
+            let out = resample_mitchell(&src, w, h, dst, dst);
+            assert_eq!(out.len(), dst * dst * 4);
+            let mut opaque = 0usize;
+            for chunk in out.chunks_exact(4) {
+                assert!(chunk[0] <= chunk[3] && chunk[1] <= chunk[3] && chunk[2] <= chunk[3]);
+                if chunk[3] > 200 {
+                    opaque += 1;
+                }
+            }
+            assert!(opaque > 0);
+        }
+    }
+
+    #[test]
+    fn scalable_svg_renders_if_breeze_installed() {
+        let icon_path = Path::new("/usr/share/icons/breeze_cursors/cursors/left_ptr");
+        if !icon_path.exists() {
+            return;
+        }
+        let cur = load_scalable_svg_cursor(icon_path, "left_ptr", 128)
+            .expect("breeze_cursors cursors_scalable should render via librsvg");
+        let frame = &cur.frames()[0];
+        assert_eq!((frame.width, frame.height), (128, 128));
+        assert!(frame.pixels_rgba.chunks_exact(4).any(|px| px[3] > 200));
+        assert!(frame.xhot > 0 && frame.yhot > 0);
     }
 }

@@ -4922,9 +4922,25 @@ impl Niri {
                 scale,
                 cursor,
             } => {
-                let (idx, frame) = cursor.frame(self.start_time.elapsed().as_millis() as u32);
+                let elapsed_ms = self.start_time.elapsed().as_millis() as u32;
+                let (idx, frame) = cursor.frame(elapsed_ms);
                 if let Some(lfx) = living.as_ref().filter(|_| !zoomed) {
-                    let f = crate::cursor_fx::frame(icon, scale, &cursor, idx, lfx);
+                    let target_size = (frame.width as usize, frame.height as usize);
+                    let f = if !lfx.pixelated {
+                        let target_px = (f64::from(self.cursor_manager.size())
+                            * f64::from(scale)
+                            * lfx.size)
+                            .ceil() as i32;
+                        let hi_px = (((target_px * 2).max(64) + 15) / 16 * 16).min(256);
+                        let hi_cursor = self
+                            .cursor_manager
+                            .get_cursor_for_px(icon, hi_px)
+                            .unwrap_or_else(|| cursor.clone());
+                        let (hi_idx, _) = hi_cursor.frame(elapsed_ms);
+                        crate::cursor_fx::frame(icon, scale, &hi_cursor, hi_idx, target_size, lfx)
+                    } else {
+                        crate::cursor_fx::frame(icon, scale, &cursor, idx, target_size, lfx)
+                    };
                     put_buf(
                         renderer,
                         push,
@@ -4941,28 +4957,55 @@ impl Niri {
                 } else {
                     let cam_zoom = camera.map_or(1., |c| c.pointer_grow());
                     let eff_zoom = if zoomed { zoom * cam_zoom } else { cam_zoom };
-                    let (texture, fx, fy) = if eff_zoom > 1.01 {
+                    let (texture, hot_x, hot_y) = if eff_zoom > 1.01 {
+                        let target_w = ((f64::from(frame.width) * eff_zoom).round() as usize).max(1);
+                        let target_h =
+                            ((f64::from(frame.height) * eff_zoom).round() as usize).max(1);
+                        let (hi_cursor, hi_idx) = if !zoom_pixelated {
+                            let peak_zoom = if zoomed {
+                                crate::cursor_zoom::peak_zoom(now)
+                            } else {
+                                1.
+                            };
+                            let peak_px = (f64::from(self.cursor_manager.size())
+                                * f64::from(scale)
+                                * peak_zoom
+                                * cam_zoom)
+                                .ceil() as i32;
+                            let mut hi_px = peak_px
+                                .max(target_w.max(target_h) as i32)
+                                .clamp(32, 384);
+                            if cam_zoom > 1.01 {
+                                hi_px = ((hi_px + 15) / 16 * 16).min(384);
+                            }
+                            let hi = self
+                                .cursor_manager
+                                .get_cursor_for_px(icon, hi_px)
+                                .unwrap_or_else(|| cursor.clone());
+                            let (hi_idx, _) = hi.frame(elapsed_ms);
+                            (hi, hi_idx)
+                        } else {
+                            (cursor.clone(), idx)
+                        };
                         self.cursor_texture_cache.get_zoomed(
                             icon,
                             scale,
-                            &cursor,
-                            idx,
-                            eff_zoom,
+                            &hi_cursor,
+                            hi_idx,
+                            target_w,
+                            target_h,
                             zoom_pixelated,
                         )
                     } else {
+                        let hot = XCursor::hotspot(frame);
                         (
                             self.cursor_texture_cache.get(icon, scale, &cursor, idx),
-                            1.,
-                            1.,
+                            f64::from(hot.x),
+                            f64::from(hot.y),
                         )
                     };
-                    let hot = XCursor::hotspot(frame);
-                    let hotspot: Point<f64, Logical> = Point::<f64, Physical>::from((
-                        f64::from(hot.x) * fx,
-                        f64::from(hot.y) * fy,
-                    ))
-                    .to_logical(f64::from(scale));
+                    let hotspot: Point<f64, Logical> =
+                        Point::<f64, Physical>::from((hot_x, hot_y)).to_logical(f64::from(scale));
                     let pointer_pos =
                         (pointer_pos - hotspot).to_physical_precise_round(output_scale);
 

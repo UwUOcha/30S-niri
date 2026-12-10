@@ -277,6 +277,19 @@ pub fn on(now: Duration) -> bool {
     value(now) > 1.01
 }
 
+/// Target peak zoom of the active zoom/shake animation (at least current value).
+pub fn peak_zoom(now: Duration) -> f64 {
+    STATE.with_borrow(|s| {
+        let cur = s.anim.value(now);
+        let peak = s.anim.to.max(s.anim.from).max(cur);
+        if s.hold_until.is_some() {
+            peak.max(s.config.zoom)
+        } else {
+            peak
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
