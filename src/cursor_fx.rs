@@ -1,4 +1,4 @@
-//! Living pointer effects: spring tilt into motion, click dip + ripple ring, shape-change pop,
+//! Living pointer effects: spring tilt into motion, click dip, ripple ring, shape-change pop,
 //! and dynamic drop shadow.
 //!
 //! The hotspot tip is never smoothed or delayed, so pointer accuracy stays 1:1 with raw input.
@@ -43,6 +43,8 @@ pub struct Params {
     pub shadow: f64,
     pub shadow_dist: f64,
     pub ripple_color: [f32; 3],
+    pub ripple: f64,
+    pub pop: f64,
     pub pixelated: bool,
     pub disable_in_fullscreen: bool,
 }
@@ -57,6 +59,8 @@ impl Default for Params {
             shadow: 0.6,
             shadow_dist: 1.,
             ripple_color: [1.0, 1.0, 1.0],
+            ripple: 1.,
+            pop: 1.,
             pixelated: false,
             disable_in_fullscreen: true,
         }
@@ -110,6 +114,7 @@ pub struct Fx {
     pub shadow_on: bool,
     pub pixelated: bool,
     pub ripple_color: [u8; 3],
+    pub ripple_scale: f64,
     pub ripples: Vec<(Point<f64, Logical>, f64)>,
 }
 
@@ -159,6 +164,8 @@ pub fn set(params: Params) {
             params.ripple_color[1].clamp(0., 1.),
             params.ripple_color[2].clamp(0., 1.),
         ],
+        ripple: finite(params.ripple, 1.).clamp(0., 3.),
+        pop: finite(params.pop, 1.).clamp(0., 3.),
         pixelated: params.pixelated,
         disable_in_fullscreen: params.disable_in_fullscreen,
     };
@@ -248,7 +255,7 @@ pub fn update(
 
         if s.pending_click {
             s.pending_click = false;
-            if visible && p.bounce > 0. {
+            if visible && p.ripple > 0. {
                 s.ripples.push((pos, now));
             }
         }
@@ -261,7 +268,7 @@ pub fn update(
         };
         let dip = progress(s.press_at, BOUNCE_MS)
             .map_or(0., |t| (t * PI).sin() * DIP * p.bounce.min(2.));
-        let pop = progress(s.pop_at, POP_MS).map_or(0., |t| (t * PI).sin() * POP);
+        let pop = progress(s.pop_at, POP_MS).map_or(0., |t| (t * PI).sin() * POP * p.pop);
         let lift = s.lift.x.clamp(0., 1.);
 
         let scale = ((1. - dip) * (1. + pop) * (1. + LIFT_GROW * lift)).max(0.6);
@@ -287,6 +294,7 @@ pub fn update(
                 (p.ripple_color[1] * 255.).round() as u8,
                 (p.ripple_color[2] * 255.).round() as u8,
             ],
+            ripple_scale: p.ripple,
             ripples: s
                 .ripples
                 .iter()

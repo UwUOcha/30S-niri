@@ -5034,7 +5034,12 @@ impl Niri {
                 24. * lfx.size
             };
             for (at, t) in &lfx.ripples {
-                let (buf, c, a) = crate::cursor_fx::ring(cursor_scale, h, *t, lfx.ripple_color);
+                let (buf, c, a) = crate::cursor_fx::ring(
+                    cursor_scale,
+                    h * lfx.ripple_scale,
+                    *t,
+                    lfx.ripple_color,
+                );
                 let mut local = *at - output_pos.to_f64();
                 if let Some(cam) = camera {
                     local = cam.to_screen(local);
@@ -9456,6 +9461,8 @@ fn apply_fork_config(config: &Config) {
         shadow: fx.shadow,
         shadow_dist: fx.shadow_dist,
         ripple_color: [fx.ripple_color.r, fx.ripple_color.g, fx.ripple_color.b],
+        ripple: fx.ripple,
+        pop: fx.pop,
         pixelated: fx.pixelated,
         disable_in_fullscreen: fx.disable_in_fullscreen,
     });

@@ -1010,7 +1010,8 @@ impl State {
                 pixelated,
                 disable_in_fullscreen,
             ) => {
-                let rc = self.niri.config.borrow().cursor.fx.ripple_color;
+                let cfx = self.niri.config.borrow().cursor.fx;
+                let rc = cfx.ripple_color;
                 crate::cursor_fx::set(crate::cursor_fx::Params {
                     on,
                     size,
@@ -1019,6 +1020,8 @@ impl State {
                     shadow,
                     shadow_dist,
                     ripple_color: [rc.r, rc.g, rc.b],
+                    ripple: cfx.ripple,
+                    pop: cfx.pop,
                     pixelated,
                     disable_in_fullscreen,
                 });

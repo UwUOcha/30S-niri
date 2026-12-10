@@ -2081,6 +2081,8 @@ mod tests {
                         b: 1.0,
                         a: 1.0,
                     },
+                    ripple: 1.0,
+                    pop: 1.0,
                     pixelated: false,
                     disable_in_fullscreen: true,
                 },
@@ -3467,6 +3469,8 @@ mod tests {
                     shadow 0.5
                     shadow-dist 1.2
                     ripple-color "#aaccff"
+                    ripple 0.5
+                    pop 0
                     disable-in-fullscreen true
                 }
                 camera {
@@ -3503,6 +3507,8 @@ mod tests {
         );
         assert!(cfg.cursor.fx.on);
         assert_eq!(cfg.cursor.fx.size, 1.25);
+        assert_eq!(cfg.cursor.fx.ripple, 0.5);
+        assert_eq!(cfg.cursor.fx.pop, 0.0);
         assert!(cfg.cursor.fx.disable_in_fullscreen);
         assert!(cfg.cursor.camera.allowed);
         assert_eq!(cfg.cursor.camera.zoom, 2.2);

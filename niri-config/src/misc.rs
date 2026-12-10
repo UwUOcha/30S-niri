@@ -87,6 +87,8 @@ pub struct CursorFx {
     pub shadow: f64,
     pub shadow_dist: f64,
     pub ripple_color: Color,
+    pub ripple: f64,
+    pub pop: f64,
     pub pixelated: bool,
     pub disable_in_fullscreen: bool,
 }
@@ -101,6 +103,8 @@ impl Default for CursorFx {
             shadow: 0.6,
             shadow_dist: 1.,
             ripple_color: Color::new_unpremul(1., 1., 1., 1.),
+            ripple: 1.,
+            pop: 1.,
             pixelated: false,
             disable_in_fullscreen: true,
         }
@@ -125,6 +129,10 @@ pub struct CursorFxPart {
     pub shadow_dist: Option<FloatOrInt<0, 3>>,
     #[knuffel(child)]
     pub ripple_color: Option<Color>,
+    #[knuffel(child, unwrap(argument))]
+    pub ripple: Option<FloatOrInt<0, 3>>,
+    #[knuffel(child, unwrap(argument))]
+    pub pop: Option<FloatOrInt<0, 3>>,
     #[knuffel(child)]
     pub pixelated: Option<Flag>,
     #[knuffel(child, unwrap(argument))]
@@ -137,7 +145,17 @@ impl MergeWith<CursorFxPart> for CursorFx {
         if part.on {
             self.on = true;
         }
-        merge!((self, part), size, sway, bounce, shadow, shadow_dist, pixelated);
+        merge!(
+            (self, part),
+            size,
+            sway,
+            bounce,
+            shadow,
+            shadow_dist,
+            ripple,
+            pop,
+            pixelated
+        );
         merge_clone!((self, part), ripple_color, disable_in_fullscreen);
     }
 }
