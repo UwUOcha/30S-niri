@@ -1,13 +1,14 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 2c624d65f887559edf695874fc70388da9e4b87d Mon Sep 17 00:00:00 2001
 From: Mikhail <ochalitva@gmail.com>
-Date: Thu, 10 Dec 2026 18:15:00 +0300
-Subject: [PATCH] selection: add SelectionSource::alive()
+Date: Thu, 10 Dec 2026 21:03:49 +0300
+Subject: [PATCH 15/16] selection: add SelectionSource::alive()
 
 ---
  src/wayland/selection/source.rs | 6 ++++++
  1 file changed, 6 insertions(+)
 
 diff --git a/src/wayland/selection/source.rs b/src/wayland/selection/source.rs
+index 795d6c3d..6e224568 100644
 --- a/src/wayland/selection/source.rs
 +++ b/src/wayland/selection/source.rs
 @@ -25,6 +25,12 @@ impl SelectionSource {
@@ -25,3 +26,4 @@ diff --git a/src/wayland/selection/source.rs b/src/wayland/selection/source.rs
  /// Provider of the selection data.
 -- 
 2.56.1
+
