@@ -2282,6 +2282,12 @@ impl Tty {
         Some(f(renderer.as_gles_renderer()))
     }
 
+    pub fn cleanup_texture_cache(&mut self) {
+        if let Err(err) = self.gpu_manager.cleanup_texture_cache() {
+            warn!("error cleaning up texture cache: {err:?}");
+        }
+    }
+
     pub fn primary_render_node(&mut self) -> Option<DrmNode> {
         // Only meaningful while the primary renderer exists.
         self.gpu_manager
@@ -2447,7 +2453,10 @@ impl Tty {
                         .needs_color_pipeline()
                 })
             );
-            if debug.disable_cursor_plane || cursor_has_custom_color {
+            if debug.disable_cursor_plane
+                || cursor_has_custom_color
+                || niri.cursor_effects_active_on(output)
+            {
                 flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
             }
             if debug.skip_cursor_only_updates_during_vrr {
@@ -3048,6 +3057,10 @@ impl Tty {
             return;
         };
         let output = output.clone();
+        if niri.cursor_effects_active_on(&output) {
+            niri.queue_redraw_all();
+            return;
+        }
 
         // A normal redraw is needed on neighboring outputs the cursor can straddle, and
         // on any old CRTC whose hardware cursor must be cleared after a jump. An outer

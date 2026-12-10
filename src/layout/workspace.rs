@@ -2033,6 +2033,10 @@ impl<W: LayoutElement> Workspace<W> {
         self.floating.logical_to_size_frac(logical_pos)
     }
 
+    pub fn throw_floating(&mut self, id: &W::Id, vel: Point<f64, Logical>) {
+        self.floating.throw(id, vel);
+    }
+
     pub fn working_area(&self) -> Rectangle<f64, Logical> {
         self.working_area
     }

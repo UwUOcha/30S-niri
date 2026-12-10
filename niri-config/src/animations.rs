@@ -9,6 +9,47 @@ use knuffel::Decode as _;
 use crate::utils::{expand_home_path, expect_only_children, parse_arg_node, MergeWith};
 use crate::{FloatOrInt, Includes};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct WindowThrow {
+    pub strength: f64,
+    pub bounce: f64,
+    pub squash: f64,
+    pub wobble: f64,
+}
+
+#[derive(knuffel::Decode, Debug, Default, Clone, Copy, PartialEq)]
+pub struct WindowThrowPart {
+    #[knuffel(child)]
+    pub off: bool,
+    #[knuffel(child)]
+    pub on: bool,
+    #[knuffel(child, unwrap(argument))]
+    pub strength: Option<FloatOrInt<0, 3>>,
+    #[knuffel(child, unwrap(argument))]
+    pub bounce: Option<FloatOrInt<0, 1>>,
+    #[knuffel(child, unwrap(argument))]
+    pub squash: Option<FloatOrInt<0, 2>>,
+    #[knuffel(child, unwrap(argument))]
+    pub wobble: Option<FloatOrInt<0, 2>>,
+}
+
+impl MergeWith<WindowThrowPart> for WindowThrow {
+    fn merge_with(&mut self, part: &WindowThrowPart) {
+        if part.off {
+            *self = Self::default();
+            return;
+        }
+        // Mentioning `window-throw {}` without `off` enables tasteful defaults unless overridden.
+        if self.strength == 0. && self.bounce == 0. && self.squash == 0. && self.wobble == 0. {
+            self.strength = 0.85;
+            self.bounce = 0.35;
+            self.squash = 0.7;
+            self.wobble = 0.7;
+        }
+        merge!((self, part), strength, bounce, squash, wobble);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Animations {
     pub off: bool,
@@ -24,6 +65,7 @@ pub struct Animations {
     pub screenshot_ui_open: ScreenshotUiOpenAnim,
     pub overview_open_close: OverviewOpenCloseAnim,
     pub recent_windows_close: RecentWindowsCloseAnim,
+    pub window_throw: WindowThrow,
 }
 
 impl Default for Animations {
@@ -42,6 +84,7 @@ impl Default for Animations {
             screenshot_ui_open: Default::default(),
             overview_open_close: Default::default(),
             recent_windows_close: Default::default(),
+            window_throw: WindowThrow::default(),
         }
     }
 }
@@ -76,6 +119,8 @@ pub struct AnimationsPart {
     pub overview_open_close: Option<OverviewOpenCloseAnim>,
     #[knuffel(child)]
     pub recent_windows_close: Option<RecentWindowsCloseAnim>,
+    #[knuffel(child)]
+    pub window_throw: Option<WindowThrowPart>,
 }
 
 impl MergeWith<AnimationsPart> for Animations {
@@ -85,7 +130,7 @@ impl MergeWith<AnimationsPart> for Animations {
             self.off = false;
         }
 
-        merge!((self, part), slowdown);
+        merge!((self, part), slowdown, window_throw);
 
         // Animation properties are fairly tied together, except maybe `off`. So let's just save
         // ourselves the work and not merge within individual animations.

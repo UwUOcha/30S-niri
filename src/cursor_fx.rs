@@ -1,0 +1,735 @@
+//! Living pointer effects: spring tilt into motion, click dip + ripple ring, shape-change pop,
+//! and dynamic drop shadow.
+//!
+//! The hotspot tip is never smoothed or delayed, so pointer accuracy stays 1:1 with raw input.
+//! Uses bilinear supersampling by default so modern vector themes (like Bibata) rotate and scale
+//! smoothly without jagged edges; set `pixelated` for pixel-art cursor themes.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::f64::consts::PI;
+use std::time::Duration;
+
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
+use smithay::input::pointer::CursorIcon;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Point, Transform};
+
+use crate::cursor::XCursor;
+
+const SWAY_MAX_DEG: f64 = 8.;
+const SWAY_SPEED_REF: f64 = 1400.;
+const SWAY_VERTICAL_WEIGHT: f64 = 0.65;
+const DIP: f64 = 0.14;
+const BOUNCE_MS: f64 = 300.;
+const POP: f64 = 0.10;
+const POP_MS: f64 = 200.;
+const RING_MS: f64 = 440.;
+const RING_REACH: f64 = 1.25;
+const RING_STEPS: u32 = 28;
+const SHADOW_REST_PX: f64 = 1.5;
+const SHADOW_LIFT_PX: f64 = 3.0;
+const SHADOW_ALPHA: f64 = 0.35;
+const LIFT_SPEED: f64 = 1800.;
+const LIFT_GROW: f64 = 0.05;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Params {
+    pub on: bool,
+    pub size: f64,
+    pub sway: f64,
+    pub bounce: f64,
+    pub shadow: f64,
+    pub shadow_dist: f64,
+    pub ripple_color: [f32; 3],
+    pub pixelated: bool,
+    pub disable_in_fullscreen: bool,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            on: false,
+            size: 1.,
+            sway: 1.,
+            bounce: 1.,
+            shadow: 0.6,
+            shadow_dist: 1.,
+            ripple_color: [1.0, 1.0, 1.0],
+            pixelated: false,
+            disable_in_fullscreen: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Spring {
+    x: f64,
+    v: f64,
+}
+
+impl Spring {
+    fn step(&mut self, target: f64, k: f64, c: f64, mut dt: f64) {
+        while dt > 0. {
+            let h = dt.min(0.002);
+            let a = -k * (self.x - target) - c * self.v;
+            self.v += a * h;
+            self.x += self.v * h;
+            dt -= h;
+        }
+    }
+
+    fn settled(&self, target: f64) -> bool {
+        (self.x - target).abs() < 0.002 && self.v.abs() < 0.02
+    }
+}
+
+struct State {
+    params: Params,
+    last: Option<Duration>,
+    pos: Point<f64, Logical>,
+    vel: (f64, f64),
+    tilt: Spring,
+    lift: Spring,
+    press_at: Option<Duration>,
+    pop_at: Option<Duration>,
+    icon: Option<CursorIcon>,
+    pending_click: bool,
+    ripples: Vec<(Point<f64, Logical>, Duration)>,
+    fx: Option<Fx>,
+    surface_key: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Fx {
+    pub size: f64,
+    pub angle_deg: f64,
+    pub scale: f64,
+    pub shadow: (f64, f64, f32),
+    pub shadow_on: bool,
+    pub pixelated: bool,
+    pub ripple_color: [u8; 3],
+    pub ripples: Vec<(Point<f64, Logical>, f64)>,
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State {
+        params: Params::default(),
+        last: None,
+        pos: Point::from((0., 0.)),
+        vel: (0., 0.),
+        tilt: Spring::default(),
+        lift: Spring::default(),
+        press_at: None,
+        pop_at: None,
+        icon: None,
+        pending_click: false,
+        ripples: vec![],
+        fx: None,
+        surface_key: None,
+    });
+    static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
+}
+
+fn finite(x: f64, or: f64) -> f64 {
+    if x.is_finite() {
+        x
+    } else {
+        or
+    }
+}
+
+pub fn set(params: Params) {
+    let size = finite(params.size, 1.);
+    let size = if params.pixelated {
+        size.round().clamp(1., 4.)
+    } else {
+        size.clamp(0.5, 4.)
+    };
+    let p = Params {
+        on: params.on,
+        size,
+        sway: finite(params.sway, 1.).clamp(0., 3.),
+        bounce: finite(params.bounce, 1.).clamp(0., 3.),
+        shadow: finite(params.shadow, 0.6).clamp(0., 3.),
+        shadow_dist: finite(params.shadow_dist, 1.).clamp(0., 3.),
+        ripple_color: [
+            params.ripple_color[0].clamp(0., 1.),
+            params.ripple_color[1].clamp(0., 1.),
+            params.ripple_color[2].clamp(0., 1.),
+        ],
+        pixelated: params.pixelated,
+        disable_in_fullscreen: params.disable_in_fullscreen,
+    };
+    STATE.with_borrow_mut(|s| {
+        s.params = p;
+        s.last = None;
+        s.fx = None;
+        s.ripples.clear();
+    });
+    clear_cache();
+}
+
+pub fn is_on() -> bool {
+    STATE.with_borrow(|s| s.params.on)
+}
+
+pub fn disable_in_fullscreen() -> bool {
+    STATE.with_borrow(|s| s.params.disable_in_fullscreen)
+}
+
+pub fn button(pressed: bool, now: Duration) {
+    STATE.with_borrow_mut(|s| {
+        if s.params.on && pressed {
+            s.press_at = Some(now);
+            s.pending_click = true;
+        }
+    });
+}
+
+pub fn update(
+    now: Duration,
+    pos: Point<f64, Logical>,
+    icon: Option<CursorIcon>,
+    visible: bool,
+    fullscreen_active: bool,
+) -> Option<Fx> {
+    STATE.with_borrow_mut(|s| {
+        if !s.params.on || (fullscreen_active && s.params.disable_in_fullscreen) {
+            return None;
+        }
+        if let (Some(fx), Some(last)) = (&s.fx, s.last) {
+            if now <= last {
+                return Some(fx.clone());
+            }
+        }
+        let p = s.params;
+
+        let dt = match s.last {
+            Some(last) if now > last => (now - last).as_secs_f64(),
+            _ => 0.,
+        };
+        let dt = if dt > 0.1 { 0. } else { dt };
+
+        if dt > 0. {
+            let (dx, dy) = (pos.x - s.pos.x, pos.y - s.pos.y);
+            if dx.hypot(dy) > 400. {
+                s.vel = (0., 0.);
+            } else {
+                let raw = (dx / dt, dy / dt);
+                let a = 1. - (-dt / 0.03).exp();
+                s.vel = (s.vel.0 + (raw.0 - s.vel.0) * a, s.vel.1 + (raw.1 - s.vel.1) * a);
+            }
+        } else {
+            s.vel = (0., 0.);
+        }
+        s.pos = pos;
+        s.last = Some(now);
+
+        let (vx, vy) = s.vel;
+        let speed = vx.hypot(vy);
+        let tilt_target = if speed > 1. {
+            let bias = ((vx + vy * SWAY_VERTICAL_WEIGHT) / speed).clamp(-1., 1.);
+            bias * (speed / SWAY_SPEED_REF).clamp(0., 1.) * SWAY_MAX_DEG * p.sway
+        } else {
+            0.
+        };
+        s.tilt.step(tilt_target, 260., 14.5, dt);
+        let lift_target = (speed / LIFT_SPEED).clamp(0., 1.) * p.shadow.min(1.);
+        s.lift.step(lift_target, 120., 20., dt);
+
+        if s.icon.is_some() && icon.is_some() && s.icon != icon {
+            s.pop_at = Some(now);
+        }
+        if icon.is_some() {
+            s.icon = icon;
+        }
+
+        if s.pending_click {
+            s.pending_click = false;
+            if visible && p.bounce > 0. {
+                s.ripples.push((pos, now));
+            }
+        }
+        let ring = Duration::from_millis(RING_MS as u64);
+        s.ripples.retain(|(_, at)| now < *at + ring);
+
+        let progress = |at: Option<Duration>, ms: f64| -> Option<f64> {
+            let t = now.checked_sub(at?)?.as_secs_f64() * 1000. / ms;
+            (t < 1.).then_some(t)
+        };
+        let dip = progress(s.press_at, BOUNCE_MS)
+            .map_or(0., |t| (t * PI).sin() * DIP * p.bounce.min(2.));
+        let pop = progress(s.pop_at, POP_MS).map_or(0., |t| (t * PI).sin() * POP);
+        let lift = s.lift.x.clamp(0., 1.);
+
+        let scale = ((1. - dip) * (1. + pop) * (1. + LIFT_GROW * lift)).max(0.6);
+
+        let pressed = (dip / DIP.max(1e-6)).clamp(0., 1.);
+        let mut dist = (SHADOW_REST_PX + (SHADOW_LIFT_PX - SHADOW_REST_PX) * lift)
+            * (1. - pressed)
+            * p.shadow_dist;
+        if p.pixelated {
+            dist = dist.round();
+        }
+        let sa = (SHADOW_ALPHA * (1. - 0.12 * lift + 0.10 * pressed) * p.shadow).min(0.9);
+
+        let fx = Fx {
+            size: p.size,
+            angle_deg: s.tilt.x,
+            scale,
+            shadow: (dist, dist, sa as f32),
+            shadow_on: p.shadow > 0.,
+            pixelated: p.pixelated,
+            ripple_color: [
+                (p.ripple_color[0] * 255.).round() as u8,
+                (p.ripple_color[1] * 255.).round() as u8,
+                (p.ripple_color[2] * 255.).round() as u8,
+            ],
+            ripples: s
+                .ripples
+                .iter()
+                .map(|(at, t0)| {
+                    let t = now.saturating_sub(*t0).as_secs_f64() * 1000. / RING_MS;
+                    (*at, t.clamp(0., 1.))
+                })
+                .collect(),
+        };
+        s.fx = Some(fx.clone());
+        Some(fx)
+    })
+}
+
+pub fn animating(now: Duration) -> bool {
+    STATE.with_borrow(|s| {
+        if !s.params.on {
+            return false;
+        }
+        let busy = |at: Option<Duration>, ms: f64| {
+            at.is_some_and(|at| now < at + Duration::from_millis(ms as u64 + 20))
+        };
+        !s.tilt.settled(0.)
+            || !s.lift.settled(0.)
+            || s.vel.0.hypot(s.vel.1) > 2.
+            || !s.ripples.is_empty()
+            || s.pending_click
+            || busy(s.press_at, BOUNCE_MS)
+            || busy(s.pop_at, POP_MS)
+    })
+}
+
+#[derive(Clone)]
+pub struct Frame {
+    pub buf: MemoryRenderBuffer,
+    pub hot: Point<f64, Logical>,
+    pub shadow: MemoryRenderBuffer,
+    pub height: f64,
+}
+
+#[derive(Default)]
+struct Cache {
+    frames: HashMap<(usize, CursorIcon, i32, usize, i32, i32, bool), Frame>,
+    rings: HashMap<(i32, i32, u32, [u8; 3]), (MemoryRenderBuffer, f64)>,
+}
+
+pub fn clear_cache() {
+    CACHE.with_borrow_mut(|c| {
+        c.frames.clear();
+        c.rings.clear();
+    });
+}
+
+pub fn frame(icon: CursorIcon, scale: i32, cursor: &XCursor, idx: usize, fx: &Fx) -> Frame {
+    let a_step = (fx.angle_deg * 2.).round() as i32;
+    let k_step = (fx.scale * fx.size * 64.).round().max(16.) as i32;
+    let key = (
+        cursor as *const XCursor as usize,
+        icon,
+        scale,
+        idx,
+        a_step,
+        k_step,
+        fx.pixelated,
+    );
+    CACHE.with_borrow_mut(|c| {
+        if c.frames.len() > 900 {
+            c.frames.clear();
+        }
+        c.frames
+            .entry(key)
+            .or_insert_with(|| {
+                let img = &cursor.frames()[idx];
+                build_frame(
+                    &img.pixels_rgba,
+                    img.width as usize,
+                    img.height as usize,
+                    (f64::from(img.xhot), f64::from(img.yhot)),
+                    f64::from(a_step) / 2.,
+                    f64::from(k_step) / 64.,
+                    scale,
+                    fx.pixelated,
+                )
+            })
+            .clone()
+    })
+}
+
+pub struct RawCursor {
+    pub key: u64,
+    pub px: Vec<u8>,
+    pub w: usize,
+    pub h: usize,
+    pub scale: i32,
+}
+
+pub fn surface_pixels(surface: &WlSurface) -> Option<RawCursor> {
+    use std::hash::{Hash, Hasher};
+
+    use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+    use smithay::reexports::wayland_server::protocol::wl_shm;
+    use smithay::wayland::compositor::{get_children, with_states};
+    use smithay::wayland::shm::with_buffer_contents;
+
+    if !get_children(surface).is_empty() {
+        return None;
+    }
+    with_states(surface, |states| {
+        let data = states.data_map.get::<RendererSurfaceStateUserData>()?;
+        let data = data.lock().ok()?;
+        if data.buffer_transform() != Transform::Normal {
+            return None;
+        }
+        let scale = data.buffer_scale().max(1);
+        if data.surface_size() != data.buffer_size() {
+            return None;
+        }
+        let buffer = data.buffer()?;
+        with_buffer_contents(buffer, |ptr, len, d| {
+            let opaque = match d.format {
+                wl_shm::Format::Argb8888 => false,
+                wl_shm::Format::Xrgb8888 => true,
+                _ => return None,
+            };
+            let (w, h, stride) = (d.width as usize, d.height as usize, d.stride as usize);
+            if w == 0 || h == 0 || w > 512 || h > 512 || stride < w * 4 {
+                return None;
+            }
+            let off = d.offset as usize;
+            if off + stride * (h - 1) + w * 4 > len {
+                return None;
+            }
+            // SAFETY: range verified against `len` directly above.
+            let pool = unsafe { std::slice::from_raw_parts(ptr, len) };
+            let mut px = Vec::with_capacity(w * h * 4);
+            for y in 0..h {
+                let row = off + y * stride;
+                px.extend_from_slice(&pool[row..row + w * 4]);
+            }
+            if opaque {
+                for a in px.iter_mut().skip(3).step_by(4) {
+                    *a = 255;
+                }
+            }
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (w, h, scale).hash(&mut hasher);
+            px.hash(&mut hasher);
+            Some(RawCursor {
+                key: hasher.finish(),
+                px,
+                w,
+                h,
+                scale,
+            })
+        })
+        .ok()
+        .flatten()
+    })
+}
+
+pub fn surface_shape(now: Duration, key: u64) {
+    STATE.with_borrow_mut(|s| {
+        if s.params.on && s.surface_key.is_some_and(|k| k != key) {
+            s.pop_at = Some(now);
+        }
+        s.surface_key = Some(key);
+    });
+}
+
+pub fn frame_raw(raw: &RawCursor, hot: Point<i32, Logical>, fx: &Fx) -> Frame {
+    let a_step = (fx.angle_deg * 2.).round() as i32;
+    let k_step = (fx.scale * fx.size * 64.).round().max(16.) as i32;
+    let key = (
+        (raw.key as usize) | (1 << (usize::BITS - 1)),
+        CursorIcon::Default,
+        raw.scale,
+        0,
+        a_step,
+        k_step,
+        fx.pixelated,
+    );
+    CACHE.with_borrow_mut(|c| {
+        if c.frames.len() > 900 {
+            c.frames.clear();
+        }
+        c.frames
+            .entry(key)
+            .or_insert_with(|| {
+                let s = f64::from(raw.scale);
+                build_frame(
+                    &raw.px,
+                    raw.w,
+                    raw.h,
+                    (f64::from(hot.x) * s, f64::from(hot.y) * s),
+                    f64::from(a_step) / 2.,
+                    f64::from(k_step) / 64.,
+                    raw.scale,
+                    fx.pixelated,
+                )
+            })
+            .clone()
+    })
+}
+
+#[inline]
+fn sample_bilinear(src: &[u8], w: usize, h: usize, u: f64, v: f64) -> [f64; 4] {
+    let fx = u - 0.5;
+    let fy = v - 0.5;
+    let x0 = fx.floor() as isize;
+    let y0 = fy.floor() as isize;
+    let tx = fx - x0 as f64;
+    let ty = fy - y0 as f64;
+    let mut out = [0.; 4];
+    for (dy, wy) in [(0isize, 1. - ty), (1isize, ty)] {
+        let sy = y0 + dy;
+        if sy < 0 || sy >= h as isize {
+            continue;
+        }
+        for (dx, wx) in [(0isize, 1. - tx), (1isize, tx)] {
+            let sx = x0 + dx;
+            if sx < 0 || sx >= w as isize {
+                continue;
+            }
+            let weight = wx * wy;
+            let idx = (sy as usize * w + sx as usize) * 4;
+            for c in 0..4 {
+                out[c] += f64::from(src[idx + c]) * weight;
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_frame(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    hot: (f64, f64),
+    angle_deg: f64,
+    k: f64,
+    scale: i32,
+    pixelated: bool,
+) -> Frame {
+    let a = angle_deg.to_radians();
+    let (sin, cos) = a.sin_cos();
+    let fwd = |x: f64, y: f64| ((x * cos - y * sin) * k, (x * sin + y * cos) * k);
+    let corners = [(0., 0.), (w as f64, 0.), (0., h as f64), (w as f64, h as f64)];
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for (cx, cy) in corners {
+        let (x, y) = fwd(cx - hot.0, cy - hot.1);
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    let ox = (-x0).ceil() as i64 + 1;
+    let oy = (-y0).ceil() as i64 + 1;
+    let nw = (x1.ceil() as i64 + ox + 1).max(1) as usize;
+    let nh = (y1.ceil() as i64 + oy + 1).max(1) as usize;
+
+    let mut px = vec![0u8; nw * nh * 4];
+    if pixelated {
+        const SS: usize = 4;
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut acc = [0u32; 4];
+                for j in 0..SS {
+                    for i in 0..SS {
+                        let dx = x as f64 + (i as f64 + 0.5) / SS as f64 - ox as f64;
+                        let dy = y as f64 + (j as f64 + 0.5) / SS as f64 - oy as f64;
+                        let ux = (dx * cos + dy * sin) / k + hot.0;
+                        let uy = (-dx * sin + dy * cos) / k + hot.1;
+                        if ux < 0. || uy < 0. {
+                            continue;
+                        }
+                        let (sx, sy) = (ux as usize, uy as usize);
+                        if sx >= w || sy >= h {
+                            continue;
+                        }
+                        let s = (sy * w + sx) * 4;
+                        for c in 0..4 {
+                            acc[c] += u32::from(src[s + c]);
+                        }
+                    }
+                }
+                let d = (y * nw + x) * 4;
+                for c in 0..4 {
+                    px[d + c] = (acc[c] / (SS * SS) as u32) as u8;
+                }
+            }
+        }
+    } else {
+        // 2x2 supersampled bilinear for smooth rotated/scaled modern cursors.
+        const SS: usize = 2;
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut acc = [0.0f64; 4];
+                for j in 0..SS {
+                    for i in 0..SS {
+                        let dx = x as f64 + (i as f64 + 0.5) / SS as f64 - ox as f64;
+                        let dy = y as f64 + (j as f64 + 0.5) / SS as f64 - oy as f64;
+                        let ux = (dx * cos + dy * sin) / k + hot.0;
+                        let uy = (-dx * sin + dy * cos) / k + hot.1;
+                        if ux < -1. || uy < -1. || ux > w as f64 + 1. || uy > h as f64 + 1. {
+                            continue;
+                        }
+                        let s = sample_bilinear(src, w, h, ux, uy);
+                        for c in 0..4 {
+                            acc[c] += s[c];
+                        }
+                    }
+                }
+                let d = (y * nw + x) * 4;
+                for c in 0..4 {
+                    px[d + c] = (acc[c] / (SS * SS) as f64).round().clamp(0., 255.) as u8;
+                }
+            }
+        }
+    }
+
+    let height_px = h as f64 * k;
+    let mut spx = vec![0u8; nw * nh * 4];
+    for i in 0..nw * nh {
+        let a = px[i * 4 + 3];
+        spx[i * 4..i * 4 + 3].fill(0);
+        spx[i * 4 + 3] = a;
+    }
+
+    let s = f64::from(scale);
+    let buf = MemoryRenderBuffer::from_slice(
+        &px,
+        Fourcc::Argb8888,
+        (nw as i32, nh as i32),
+        scale,
+        Transform::Normal,
+        None,
+    );
+    let shadow = MemoryRenderBuffer::from_slice(
+        &spx,
+        Fourcc::Argb8888,
+        (nw as i32, nh as i32),
+        scale,
+        Transform::Normal,
+        None,
+    );
+    Frame {
+        buf,
+        hot: Point::from((ox as f64 / s, oy as f64 / s)),
+        shadow,
+        height: height_px / s,
+    }
+}
+
+pub fn ring(
+    scale: i32,
+    height: f64,
+    t: f64,
+    rgb: [u8; 3],
+) -> (MemoryRenderBuffer, f64, f32) {
+    let step = ((t * f64::from(RING_STEPS)).round() as u32).min(RING_STEPS);
+    let hkey = (height * 4.).round() as i32;
+    let (buf, centre) = CACHE.with_borrow_mut(|c| {
+        if c.rings.len() > 400 {
+            c.rings.clear();
+        }
+        c.rings
+            .entry((scale, hkey, step, rgb))
+            .or_insert_with(|| {
+                build_ring(
+                    scale,
+                    height,
+                    f64::from(step) / f64::from(RING_STEPS),
+                    rgb,
+                )
+            })
+            .clone()
+    });
+    let rem = 1. - t;
+    let alpha = (rem * rem * rem * 0.72).clamp(0., 1.) as f32;
+    (buf, centre, alpha)
+}
+
+fn build_ring(scale: i32, height: f64, t: f64, rgb: [u8; 3]) -> (MemoryRenderBuffer, f64) {
+    let s = f64::from(scale);
+    let max_r = height * RING_REACH * s;
+    let rem = 1. - t;
+    let radius = ((1. - rem * rem * rem) * max_r).max(0.5 * s);
+    let stroke = (2.0 * rem.powf(1.5)).max(1.) * s;
+    let half = (max_r + stroke * 2. + 2.).ceil() as usize;
+    let n = half * 2;
+    let mut px = vec![0u8; n * n * 4];
+    let c = half as f64;
+    // Argb8888 on little-endian is premultiplied [B, G, R, A].
+    let (r, g, b) = (f64::from(rgb[0]), f64::from(rgb[1]), f64::from(rgb[2]));
+    for y in 0..n {
+        for x in 0..n {
+            let d = ((x as f64 + 0.5 - c).powi(2) + (y as f64 + 0.5 - c).powi(2)).sqrt();
+            let ring = (stroke / 2. - (d - radius).abs() + 0.5).clamp(0., 1.);
+            let fill = if d < radius { 0.08 * rem } else { 0. };
+            let a = ring.max(fill);
+            if a <= 0. {
+                continue;
+            }
+            let i = (y * n + x) * 4;
+            px[i] = (a * b).round() as u8;
+            px[i + 1] = (a * g).round() as u8;
+            px[i + 2] = (a * r).round() as u8;
+            px[i + 3] = (a * 255.).round() as u8;
+        }
+    }
+    let buf = MemoryRenderBuffer::from_slice(
+        &px,
+        Fourcc::Argb8888,
+        (n as i32, n as i32),
+        scale,
+        Transform::Normal,
+        None,
+    );
+    (buf, c / s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spring_swings_and_settles() {
+        let mut sp = Spring::default();
+        sp.x = 10.;
+        let mut crossed = false;
+        for _ in 0..200 {
+            sp.step(0., 260., 14.5, 1. / 60.);
+            crossed |= sp.x < 0.;
+        }
+        assert!(crossed);
+        assert!(sp.settled(0.));
+    }
+
+    #[test]
+    fn turned_frame_keeps_the_tip() {
+        let src = vec![255u8; 4 * 4 * 4];
+        let f = build_frame(&src, 4, 4, (0., 0.), 0., 2., 1, false);
+        assert_eq!(f.hot, Point::from((1., 1.)));
+    }
+}

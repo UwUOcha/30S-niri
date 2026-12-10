@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mikhail <ochalitva@gmail.com>
+Date: Thu, 10 Dec 2026 18:15:00 +0300
+Subject: [PATCH] selection: add SelectionSource::alive()
+
+---
+ src/wayland/selection/source.rs | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/wayland/selection/source.rs b/src/wayland/selection/source.rs
+--- a/src/wayland/selection/source.rs
++++ b/src/wayland/selection/source.rs
+@@ -25,6 +25,12 @@ impl SelectionSource {
+     pub fn mime_types(&self) -> Vec<String> {
+         self.provider.mime_types()
+     }
++
++    /// Whether the client still has the source, i.e. can still send its data.
++    pub fn alive(&self) -> bool {
++        let provider = &self.provider;
++        selection_dispatch!(provider; SelectionSourceProvider(source) => source.is_alive())
++    }
+ }
+ 
+ /// Provider of the selection data.
+-- 
+2.56.1

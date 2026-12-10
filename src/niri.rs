@@ -185,7 +185,8 @@ use crate::protocols::screencopy::{Screencopy, ScreencopyManagerState};
 use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::debug::push_opaque_regions;
 use crate::render_helpers::framebuffer_effect::{
-    begin_backdrop_halos, without_backdrop_halo, BackdropHaloElement,
+    begin_backdrop_halos, without_backdrop_halo, BackdropHaloElement, FramebufferEffect,
+    FramebufferEffectElement,
 };
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
@@ -369,6 +370,12 @@ pub struct Niri {
     pub idle_notifier_state: IdleNotifierState<State>,
     pub idle_inhibit_manager_state: IdleInhibitManagerState,
     pub data_device_state: DataDeviceState,
+    pub clipboard_keep: crate::clipboard_keep::ClipboardKeep,
+    pub last_press_off_windows: Option<Duration>,
+    pub background_fps: Option<u32>,
+    pub background_keep: Option<String>,
+    pub pointer_lock_output: Option<String>,
+    pub cursor_zoom_timer: Option<RegistrationToken>,
     pub primary_selection_state: PrimarySelectionState,
     pub wlr_data_control_state: WlrDataControlState,
     pub ext_data_control_state: ExtDataControlState,
@@ -600,8 +607,11 @@ pub struct OutputState {
     pub lock_surface: Option<LockSurface>,
     pub lock_color_buffer: SolidColorBuffer,
     screen_transition: Option<ScreenTransition>,
+    camera_fx: RefCell<FramebufferEffect>,
     /// Damage tracker used for the debug damage visualization.
     pub debug_damage_tracker: OutputDamageTracker,
+    pub last_redraw_at: Option<Duration>,
+    pub background_until: Option<Duration>,
 }
 
 #[derive(Debug, Default)]
@@ -997,6 +1007,7 @@ impl State {
         self.niri.refresh_layout();
 
         self.niri.cursor_manager.check_cursor_image_surface_alive();
+        self.clipboard_keep_refresh();
         self.niri.refresh_pointer_outputs();
         self.niri.global_space.refresh();
         self.niri.refresh_idle_inhibit();
@@ -1916,7 +1927,9 @@ impl State {
                 .cursor_manager
                 .reload(&config.cursor.xcursor_theme, config.cursor.xcursor_size);
             self.niri.cursor_texture_cache.clear();
+            crate::cursor_fx::clear_cache();
         }
+        apply_fork_config(&config);
 
         if config.debug.nested_show_host_cursor != old_config.debug.nested_show_host_cursor {
             self.backend
@@ -3027,11 +3040,17 @@ impl Niri {
         // completely stopping this timer).
         //
         // FIXME: fix all of these and keep this timer stopped in most cases.
+        let mut last_texture_cleanup = get_monotonic_time();
         event_loop
             .insert_source(
                 Timer::from_duration(Duration::from_secs(1)),
-                |_, _, state| {
+                move |_, _, state| {
                     let throttle_fps = state.niri.send_throttle_frame_callbacks();
+                    let now = get_monotonic_time();
+                    if now.saturating_sub(last_texture_cleanup) >= Duration::from_secs(1) {
+                        last_texture_cleanup = now;
+                        state.backend.cleanup_texture_cache();
+                    }
                     // Keep this timer running at least once a second.
                     let secs = 1. / f64::max(throttle_fps, 1.);
                     TimeoutAction::ToDuration(Duration::from_secs_f64(secs))
@@ -3168,6 +3187,12 @@ impl Niri {
             idle_notifier_state,
             idle_inhibit_manager_state,
             data_device_state,
+            clipboard_keep: Default::default(),
+            last_press_off_windows: None,
+            background_fps: None,
+            background_keep: None,
+            pointer_lock_output: None,
+            cursor_zoom_timer: None,
             primary_selection_state,
             wlr_data_control_state,
             ext_data_control_state,
@@ -3276,6 +3301,7 @@ impl Niri {
             test_action_count: 0,
         };
 
+        apply_fork_config(&niri.config.borrow());
         niri.reset_pointer_inactivity_timer();
 
         niri
@@ -3529,7 +3555,10 @@ impl Niri {
             lock_surface: None,
             lock_color_buffer: SolidColorBuffer::new(size, CLEAR_COLOR_LOCKED),
             screen_transition: None,
+            camera_fx: RefCell::new(FramebufferEffect::new()),
             debug_damage_tracker: OutputDamageTracker::from_output(&output),
+            last_redraw_at: None,
+            background_until: None,
         };
         let rv = self.output_state.insert(output.clone(), state);
         assert!(rv.is_none(), "output was already tracked");
@@ -4420,12 +4449,18 @@ impl Niri {
         let force_tearing = self.config.borrow().debug.force_tearing;
 
         let mut shared_gpu_busy = false;
+        let mut waiting = Vec::new();
         while let Some((output, _)) = self.output_state.iter().find(|(output, state)| {
-            state
-                .redraw_state
-                .ready_to_render(|| force_tearing || self.output_allows_tearing(output))
+            !waiting.contains(*output)
+                && state
+                    .redraw_state
+                    .ready_to_render(|| force_tearing || self.output_allows_tearing(output))
         }) {
             let output = output.clone();
+            if self.background_wait(&output) {
+                waiting.push(output);
+                continue;
+            }
             // The async hint or fullscreen eligibility can change after the timer was armed.
             if let Some(token) = self
                 .output_state
@@ -4740,6 +4775,25 @@ impl Niri {
         }
     }
 
+    pub fn cursor_effects_active_on(&self, output: &Output) -> bool {
+        let now = self.clock.now();
+        if crate::cursor_zoom::on(now) || crate::camera::is_active() {
+            return true;
+        }
+        if !crate::cursor_fx::is_on() {
+            return false;
+        }
+        if crate::cursor_fx::disable_in_fullscreen()
+            && self
+                .layout
+                .monitor_for_output(output)
+                .is_some_and(|mon| mon.fullscreen_window_above_top_layer().is_some())
+        {
+            return false;
+        }
+        true
+    }
+
     pub fn render_pointer<R: NiriRenderer>(
         &self,
         renderer: &mut R,
@@ -4751,32 +4805,117 @@ impl Niri {
         let output_pos = self.global_space.output_geometry(output).unwrap().loc;
 
         // Check whether we need to draw the tablet cursor or the regular cursor.
-        let pointer_pos = self
+        let global_pointer_pos = self
             .tablet_cursor_location
             .unwrap_or_else(|| self.seat.get_pointer().unwrap().current_location());
-        let pointer_pos = pointer_pos - output_pos.to_f64();
+        let raw_pointer_pos = global_pointer_pos - output_pos.to_f64();
+        let camera = crate::camera::current(&output.name());
+        let pointer_pos = camera.map_or(raw_pointer_pos, |cam| cam.to_screen(raw_pointer_pos));
 
         // Get the render cursor to draw.
         let cursor_scale = output_scale.integer_scale();
-        let render_cursor = self.cursor_manager.get_render_cursor(cursor_scale);
+        let mut render_cursor = self.cursor_manager.get_render_cursor(cursor_scale);
 
         let output_scale = Scale::from(output.current_scale().fractional_scale());
+        let now = self.clock.now();
+
+        let zoom = crate::cursor_zoom::value(now);
+        let zoomed = zoom > 1.01;
+        let zoom_pixelated = crate::cursor_zoom::pixelated();
+        if !zoomed {
+            self.cursor_texture_cache.drop_zoomed();
+        } else if let RenderCursor::Surface { .. } = render_cursor {
+            render_cursor = RenderCursor::Named {
+                icon: CursorIcon::Default,
+                scale: cursor_scale,
+                cursor: self.cursor_manager.get_default_cursor(cursor_scale),
+            };
+        }
+
+        let fullscreen_active = self
+            .layout
+            .monitor_for_output(output)
+            .is_some_and(|mon| mon.fullscreen_window_above_top_layer().is_some());
+        let living = crate::cursor_fx::update(
+            now,
+            global_pointer_pos,
+            match &render_cursor {
+                RenderCursor::Named { icon, .. } => Some(*icon),
+                _ => None,
+            },
+            !matches!(render_cursor, RenderCursor::Hidden),
+            fullscreen_active,
+        )
+        .map(|mut fx| {
+            if let Some(cam) = camera {
+                fx.size *= cam.pointer_grow();
+            }
+            fx
+        });
+        let mut living_shadow: Option<(crate::cursor_fx::Frame, (f64, f64, f32))> = None;
+        let mut living_height = 0.;
+
+        fn put_buf<R: NiriRenderer, F: FnMut(PointerRenderElements<R>) + ?Sized>(
+            renderer: &mut R,
+            push: &mut F,
+            at: Point<f64, Logical>,
+            scale: Scale<f64>,
+            buf: &smithay::backend::renderer::element::memory::MemoryRenderBuffer,
+            alpha: f32,
+            kind: Kind,
+        ) {
+            let at: Point<i32, Physical> = at.to_physical_precise_round(scale);
+            match MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                at.to_f64(),
+                buf,
+                Some(alpha),
+                None,
+                None,
+                kind,
+            ) {
+                Ok(element) => push(element.into()),
+                Err(err) => warn!("error importing a cursor_fx texture: {err:?}"),
+            }
+        }
 
         match render_cursor {
             RenderCursor::Hidden => (),
             RenderCursor::Surface { surface, hotspot } => {
-                let pointer_pos =
-                    (pointer_pos - hotspot.to_f64()).to_physical_precise_round(output_scale);
+                let raw = living
+                    .as_ref()
+                    .filter(|_| !zoomed)
+                    .and_then(|_| crate::cursor_fx::surface_pixels(&surface));
+                if let (Some(lfx), Some(raw)) = (living.as_ref(), raw) {
+                    crate::cursor_fx::surface_shape(now, raw.key);
+                    let f = crate::cursor_fx::frame_raw(&raw, hotspot, lfx);
+                    put_buf(
+                        renderer,
+                        push,
+                        pointer_pos - f.hot,
+                        output_scale,
+                        &f.buf,
+                        1.,
+                        Kind::Cursor,
+                    );
+                    living_height = f.height;
+                    if lfx.shadow_on {
+                        living_shadow = Some((f, lfx.shadow));
+                    }
+                } else {
+                    let pointer_pos =
+                        (pointer_pos - hotspot.to_f64()).to_physical_precise_round(output_scale);
 
-                push_elements_from_surface_tree(
-                    renderer,
-                    &surface,
-                    pointer_pos,
-                    output_scale,
-                    1.,
-                    Kind::Cursor,
-                    &mut |elem| push(elem.into()),
-                );
+                    push_elements_from_surface_tree(
+                        renderer,
+                        &surface,
+                        pointer_pos,
+                        output_scale,
+                        1.,
+                        Kind::Cursor,
+                        &mut |elem| push(elem.into()),
+                    );
+                }
             }
             RenderCursor::Named {
                 icon,
@@ -4784,25 +4923,100 @@ impl Niri {
                 cursor,
             } => {
                 let (idx, frame) = cursor.frame(self.start_time.elapsed().as_millis() as u32);
-                let hotspot = XCursor::hotspot(frame).to_logical(scale);
-                let pointer_pos =
-                    (pointer_pos - hotspot.to_f64()).to_physical_precise_round(output_scale);
+                if let Some(lfx) = living.as_ref().filter(|_| !zoomed) {
+                    let f = crate::cursor_fx::frame(icon, scale, &cursor, idx, lfx);
+                    put_buf(
+                        renderer,
+                        push,
+                        pointer_pos - f.hot,
+                        output_scale,
+                        &f.buf,
+                        1.,
+                        Kind::Cursor,
+                    );
+                    living_height = f.height;
+                    if lfx.shadow_on {
+                        living_shadow = Some((f, lfx.shadow));
+                    }
+                } else {
+                    let cam_zoom = camera.map_or(1., |c| c.pointer_grow());
+                    let eff_zoom = if zoomed { zoom * cam_zoom } else { cam_zoom };
+                    let (texture, fx, fy) = if eff_zoom > 1.01 {
+                        self.cursor_texture_cache.get_zoomed(
+                            icon,
+                            scale,
+                            &cursor,
+                            idx,
+                            eff_zoom,
+                            zoom_pixelated,
+                        )
+                    } else {
+                        (
+                            self.cursor_texture_cache.get(icon, scale, &cursor, idx),
+                            1.,
+                            1.,
+                        )
+                    };
+                    let hot = XCursor::hotspot(frame);
+                    let hotspot: Point<f64, Logical> = Point::<f64, Physical>::from((
+                        f64::from(hot.x) * fx,
+                        f64::from(hot.y) * fy,
+                    ))
+                    .to_logical(f64::from(scale));
+                    let pointer_pos =
+                        (pointer_pos - hotspot).to_physical_precise_round(output_scale);
 
-                let texture = self.cursor_texture_cache.get(icon, scale, &cursor, idx);
-                match MemoryRenderBufferRenderElement::from_buffer(
-                    renderer,
-                    pointer_pos,
-                    &texture,
-                    None,
-                    None,
-                    None,
-                    Kind::Cursor,
-                ) {
-                    Ok(element) => push(element.into()),
-                    Err(err) => {
-                        warn!("error importing a cursor texture: {err:?}");
+                    match MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        pointer_pos,
+                        &texture,
+                        None,
+                        None,
+                        None,
+                        Kind::Cursor,
+                    ) {
+                        Ok(element) => push(element.into()),
+                        Err(err) => {
+                            warn!("error importing a cursor texture: {err:?}");
+                        }
                     }
                 }
+            }
+        }
+
+        if let Some(lfx) = living.as_ref() {
+            let h = if living_height > 0. {
+                living_height
+            } else {
+                24. * lfx.size
+            };
+            for (at, t) in &lfx.ripples {
+                let (buf, c, a) = crate::cursor_fx::ring(cursor_scale, h, *t, lfx.ripple_color);
+                let mut local = *at - output_pos.to_f64();
+                if let Some(cam) = camera {
+                    local = cam.to_screen(local);
+                }
+                put_buf(
+                    renderer,
+                    push,
+                    local - Point::from((c, c)),
+                    output_scale,
+                    &buf,
+                    a,
+                    Kind::Unspecified,
+                );
+            }
+            if let Some((f, (ox, oy, a))) = living_shadow {
+                let at = pointer_pos - f.hot + Point::from((ox * lfx.size, oy * lfx.size));
+                put_buf(
+                    renderer,
+                    push,
+                    at,
+                    output_scale,
+                    &f.shadow,
+                    a,
+                    Kind::Unspecified,
+                );
             }
         }
 
@@ -5388,9 +5602,36 @@ impl Niri {
             }};
         }
 
+        // Cursor-following zoom camera: update only on screen frames (`include_pointer`), never
+        // during eyedropper/capture renders (avoids deadlocking on the pointer grab mutex).
+        let camera = if !include_pointer {
+            crate::camera::current(&output.name())
+        } else {
+            self.global_space.output_geometry(output).and_then(|out_geo| {
+                let ptr = self.seat.get_pointer().unwrap().current_location();
+                let inside = out_geo.to_f64().contains(ptr);
+                crate::camera::update(
+                    &output.name(),
+                    self.clock.now(),
+                    inside.then(|| ptr - out_geo.loc.to_f64()),
+                    output_size(output),
+                )
+            })
+        };
+
         // The pointer goes on the top.
         if include_pointer && self.pointer_visibility.is_visible() {
             self.render_pointer(ctx.renderer, output, &mut |elem| push(elem.into()));
+        }
+
+        // Under the pointer, over everything else: the output seen through the zoom camera.
+        if let Some(cam) = camera {
+            let geometry = Rectangle::from_size(output_size(output));
+            let elem = state
+                .camera_fx
+                .borrow_mut()
+                .render_camera(geometry, output_scale.x, cam);
+            push(elem.into());
         }
 
         // Next, the screen transition texture.
@@ -5871,6 +6112,7 @@ impl Niri {
         };
 
         let target_presentation_time = state.frame_clock.next_presentation_time();
+        state.last_redraw_at = Some(get_monotonic_time());
 
         // Freeze the clock at the target time.
         self.clock.set_unadjusted(target_presentation_time);
@@ -5895,6 +6137,10 @@ impl Niri {
             state.unfinished_animations_remain |= self
                 .cursor_manager
                 .is_current_cursor_animated(output.current_scale().integer_scale());
+            let now = self.clock.now();
+            state.unfinished_animations_remain |= crate::cursor_zoom::animating(now);
+            state.unfinished_animations_remain |= crate::cursor_fx::animating(now);
+            state.unfinished_animations_remain |= crate::camera::animating();
 
             // Also check layer surfaces.
             if !state.unfinished_animations_remain {
@@ -9134,7 +9380,51 @@ niri_render_elements! {
         ExitConfirmDialog = ExitConfirmDialogRenderElement,
         Texture = PrimaryGpuTextureRenderElement,
         BackdropHalo = BackdropHaloElement,
+        Camera = FramebufferEffectElement,
         // Used for the CPU-rendered panels.
         RelocatedMemoryBuffer = RelocateRenderElement<MemoryRenderBufferRenderElement<R>>,
     }
+}
+
+fn apply_fork_config(config: &Config) {
+    crate::clipboard_keep::set(config.clipboard.keep_after_exit);
+
+    let shake = &config.cursor.shake_to_find;
+    crate::cursor_zoom::configure(crate::cursor_zoom::ShakeConfig {
+        enabled: shake.on,
+        zoom: shake.zoom,
+        sensitivity: match shake.sensitivity {
+            niri_config::ShakeSensitivity::Low => crate::cursor_zoom::Sensitivity::Low,
+            niri_config::ShakeSensitivity::Normal => crate::cursor_zoom::Sensitivity::Normal,
+            niri_config::ShakeSensitivity::High => crate::cursor_zoom::Sensitivity::High,
+        },
+        grow_ms: shake.grow_ms,
+        hold_ms: shake.hold_ms,
+        shrink_ms: shake.shrink_ms,
+        pixelated: shake.pixelated,
+    });
+
+    let fx = &config.cursor.fx;
+    crate::cursor_fx::set(crate::cursor_fx::Params {
+        on: fx.on,
+        size: fx.size,
+        sway: fx.sway,
+        bounce: fx.bounce,
+        shadow: fx.shadow,
+        shadow_dist: fx.shadow_dist,
+        ripple_color: [fx.ripple_color.r, fx.ripple_color.g, fx.ripple_color.b],
+        pixelated: fx.pixelated,
+        disable_in_fullscreen: fx.disable_in_fullscreen,
+    });
+
+    let cam = &config.cursor.camera;
+    crate::camera::set(crate::camera::Params {
+        allowed: cam.allowed,
+        zoom: cam.zoom,
+        smooth: cam.smooth,
+        blur: cam.blur,
+    });
+
+    let throw = &config.animations.window_throw;
+    crate::window_throw::set(throw.strength, throw.bounce, throw.squash, throw.wobble);
 }

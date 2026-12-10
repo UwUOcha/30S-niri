@@ -66,7 +66,7 @@ use smithay::wayland::selection::primary_selection::{
 use smithay::wayland::selection::wlr_data_control::{
     DataControlHandler as WlrDataControlHandler, DataControlState as WlrDataControlState,
 };
-use smithay::wayland::selection::{SelectionHandler, SelectionTarget};
+use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::session_lock::{
     LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
 };
@@ -91,7 +91,7 @@ use crate::protocols::gamma_control::{GammaControlHandler, GammaControlManagerSt
 use crate::protocols::mutter_x11_interop::MutterX11InteropHandler;
 use crate::protocols::output_management::{OutputManagementHandler, OutputManagementManagerState};
 use crate::protocols::screencopy::{Screencopy, ScreencopyHandler, ScreencopyManagerState};
-use crate::utils::{output_size, send_scale_transform};
+use crate::utils::{get_monotonic_time, output_size, send_scale_transform};
 
 pub const XDG_ACTIVATION_TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -496,17 +496,32 @@ impl KeyboardShortcutsInhibitHandler for State {
 impl SelectionHandler for State {
     type SelectionUserData = Arc<[u8]>;
 
+    fn new_selection(
+        &mut self,
+        ty: SelectionTarget,
+        source: Option<SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        if ty == SelectionTarget::Clipboard {
+            self.clipboard_keep_new(source);
+        }
+    }
+
     fn send_selection(
         &mut self,
         _ty: SelectionTarget,
-        _mime_type: String,
+        mime_type: String,
         fd: OwnedFd,
         _seat: Seat<Self>,
         user_data: &Self::SelectionUserData,
     ) {
         let _span = tracy_client::span!("send_selection");
 
-        let buf = user_data.clone();
+        let buf = self
+            .niri
+            .clipboard_keep
+            .data_for(&mime_type, user_data)
+            .unwrap_or_else(|| user_data.clone());
         thread::spawn(move || {
             // Clear O_NONBLOCK, otherwise File::write_all() will stop halfway.
             if let Err(err) = fcntl_setfl(&fd, OFlags::empty()) {
@@ -968,6 +983,12 @@ impl GammaControlHandler for State {
 
 struct UrgentOnlyMarker;
 
+const INVALID_SERIAL_GRACE: Duration = Duration::from_secs(5);
+
+fn honor_invalid_serial(last_press_off_windows: Option<Duration>, now: Duration) -> bool {
+    last_press_off_windows.is_some_and(|t| now.saturating_sub(t) <= INVALID_SERIAL_GRACE)
+}
+
 impl XdgActivationHandler for State {
     fn activation_state(&mut self) -> &mut XdgActivationState {
         &mut self.niri.activation_state
@@ -986,18 +1007,6 @@ impl XdgActivationHandler for State {
             return false;
         };
 
-        // Widely-used clients such as Discord and Telegram make new tokens (with invalid serials)
-        // upon clicking on their tray icon or on their notification. This debug flag makes that
-        // work.
-        //
-        // Clicking on a notification sends clients a perfectly valid activation token from the
-        // notification daemon, but alas they ignore it. Maybe in the future the clients are fixed,
-        // and we can remove this debug flag.
-        let config = self.niri.config.borrow();
-        if config.debug.honor_xdg_activation_with_invalid_serial {
-            return true;
-        }
-
         // Check the serial against both a keyboard and a pointer, since layer-shell surfaces
         // with no keyboard interactivity won't have any keyboard focus.
         let kb_last_enter = seat.get_keyboard().unwrap().last_enter();
@@ -1014,6 +1023,18 @@ impl XdgActivationHandler for State {
         let touch_last_down = seat.get_touch().and_then(|touch| touch.last_down());
         if touch_last_down.is_some_and(|last_down| serial.is_no_older_than(&last_down)) {
             return true;
+        }
+
+        // Only honor invalid serials shortly after a click/tap outside any window (e.g. tray icon
+        // or notification), so X11 apps via xwayland-satellite cannot steal focus on hover.
+        if self
+            .niri
+            .config
+            .borrow()
+            .debug
+            .honor_xdg_activation_with_invalid_serial
+        {
+            return honor_invalid_serial(self.niri.last_press_off_windows, get_monotonic_time());
         }
 
         false
@@ -1073,6 +1094,26 @@ impl OutputManagementHandler for State {
 }
 
 impl MutterX11InteropHandler for State {}
+
+#[cfg(test)]
+mod invalid_serial_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_serial_requires_recent_click_outside_windows() {
+        let now = Duration::from_secs(100);
+        assert!(!honor_invalid_serial(None, now));
+        assert!(honor_invalid_serial(Some(now), now));
+        assert!(honor_invalid_serial(
+            Some(now - INVALID_SERIAL_GRACE),
+            now
+        ));
+        assert!(!honor_invalid_serial(
+            Some(now - INVALID_SERIAL_GRACE - Duration::from_millis(1)),
+            now
+        ));
+    }
+}
 
 impl ColorManagementHandler for State {
     fn color_management_state(&mut self) -> &mut ColorManagementManagerState {

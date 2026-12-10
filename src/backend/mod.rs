@@ -85,6 +85,21 @@ impl Backend {
         }
     }
 
+    pub fn cleanup_texture_cache(&mut self) {
+        use smithay::backend::renderer::Renderer as _;
+
+        match self {
+            Self::Tty(tty) => tty.cleanup_texture_cache(),
+            _ => {
+                self.with_primary_renderer(|renderer| {
+                    if let Err(err) = renderer.cleanup_texture_cache() {
+                        warn!("error cleaning up texture cache: {err:?}");
+                    }
+                });
+            }
+        }
+    }
+
     /// DRM render node of the primary renderer, if it has one.
     ///
     /// This is the node clients should allocate dma-bufs on for the primary renderer to import

@@ -211,6 +211,162 @@ pub enum Action {
     PowerOnMonitors {},
     /// Toggle HDR on the focused output (cycles HDR on/off override).
     ToggleOutputHdr {},
+    /// Zoom the screen in on the pointer and follow it, or back out.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Zoom in on the pointer and follow it, or back out")
+    )]
+    ToggleCursorCamera {},
+    /// Zoom the cursor-following camera in by a factor.
+    #[cfg_attr(feature = "clap", clap(about = "Zoom the cursor camera in"))]
+    CursorCameraZoomIn {
+        /// Multiplicative zoom factor (> 1.0).
+        #[cfg_attr(feature = "clap", arg(default_value_t = 1.25))]
+        #[serde(default = "default_zoom_step")]
+        factor: f64,
+    },
+    /// Zoom the cursor-following camera out by a factor.
+    #[cfg_attr(feature = "clap", clap(about = "Zoom the cursor camera out"))]
+    CursorCameraZoomOut {
+        /// Multiplicative zoom-out divisor (> 1.0).
+        #[cfg_attr(feature = "clap", arg(default_value_t = 1.25))]
+        #[serde(default = "default_zoom_step")]
+        factor: f64,
+    },
+    /// Keep the clipboard alive after the program it was copied from exits.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Keep the clipboard after its source client exits")
+    )]
+    SetClipboardKeep {
+        /// Enable (`true`) or disable (`false`).
+        #[serde(default = "default_true")]
+        #[cfg_attr(
+            feature = "clap",
+            arg(long, action = clap::ArgAction::Set, default_value_t = true)
+        )]
+        on: bool,
+    },
+    /// Limit redraw rate of background (non-game) outputs.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Limit the frame rate of background outputs")
+    )]
+    SetBackgroundFps {
+        /// Frames per second; 0 to disable.
+        #[cfg_attr(feature = "clap", arg())]
+        fps: u32,
+        /// The game output to keep at full refresh rate (defaults to active output).
+        #[cfg_attr(feature = "clap", arg(long))]
+        #[serde(default)]
+        output: Option<String>,
+    },
+    /// Lock the pointer inside a fullscreen game output (holding Mod lets it out).
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Lock pointer to the fullscreen game output")
+    )]
+    SetPointerLock {
+        /// Enable (`true`) or disable (`false`).
+        #[serde(default = "default_true")]
+        #[cfg_attr(
+            feature = "clap",
+            arg(long, action = clap::ArgAction::Set, default_value_t = true)
+        )]
+        on: bool,
+        /// Output to lock on (defaults to active output).
+        #[cfg_attr(feature = "clap", arg(long))]
+        #[serde(default)]
+        output: Option<String>,
+    },
+    /// Temporarily draw the pointer bigger (shake-to-find).
+    #[cfg_attr(feature = "clap", clap(about = "Draw the pointer bigger"))]
+    SetCursorZoom {
+        /// Scale multiplier, 1 to 8.
+        #[cfg_attr(feature = "clap", arg())]
+        zoom: f64,
+        /// Transition duration in milliseconds.
+        #[cfg_attr(feature = "clap", arg(long, default_value_t = 170))]
+        #[serde(default = "default_cursor_zoom_ms")]
+        ms: u32,
+    },
+    /// Configure living pointer effects (tilt, click dip + ripple, shadow).
+    #[cfg_attr(feature = "clap", clap(about = "Configure living pointer effects"))]
+    SetCursorFx {
+        /// Enable or disable.
+        #[cfg_attr(feature = "clap", arg(action = clap::ArgAction::Set))]
+        on: bool,
+        /// Pointer size multiplier, 0.5 to 4.
+        #[cfg_attr(feature = "clap", arg(long, default_value_t = 1.))]
+        #[serde(default = "default_one")]
+        size: f64,
+        /// Tilt into motion, 0 to 3.
+        #[cfg_attr(feature = "clap", arg(long, default_value_t = 1.))]
+        #[serde(default = "default_one")]
+        sway: f64,
+        /// Click dip and ripple strength, 0 to 3.
+        #[cfg_attr(feature = "clap", arg(long, default_value_t = 1.))]
+        #[serde(default = "default_one")]
+        bounce: f64,
+        /// Shadow strength, 0 to 3.
+        #[cfg_attr(feature = "clap", arg(long, default_value_t = 0.6))]
+        #[serde(default = "default_cursor_shadow")]
+        shadow: f64,
+        /// Shadow distance multiplier, 0 to 3.
+        #[cfg_attr(feature = "clap", arg(long, default_value_t = 1.))]
+        #[serde(default = "default_one")]
+        shadow_dist: f64,
+        /// Use nearest-neighbor pixel resampling.
+        #[cfg_attr(feature = "clap", arg(long, action = clap::ArgAction::Set, default_value_t = false))]
+        #[serde(default)]
+        pixelated: bool,
+        /// Automatically bypass cursor effects on fullscreen windows to preserve HW cursor plane.
+        #[cfg_attr(feature = "clap", arg(long, action = clap::ArgAction::Set, default_value_t = true))]
+        #[serde(default = "default_true")]
+        disable_in_fullscreen: bool,
+    },
+    /// Configure the cursor-following zoom camera.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Configure the cursor-following zoom camera")
+    )]
+    SetCursorCamera {
+        /// Whether zooming is allowed.
+        #[cfg_attr(feature = "clap", arg(action = clap::ArgAction::Set))]
+        allowed: bool,
+        /// Default zoom level when toggling, 1.1 to 5.
+        #[cfg_attr(feature = "clap", arg(long, default_value_t = 2.0))]
+        #[serde(default = "default_cursor_camera_zoom")]
+        zoom: f64,
+        /// Spring smoothness, 0.3 to 3.
+        #[cfg_attr(feature = "clap", arg(long, default_value_t = 1.0))]
+        #[serde(default = "default_one")]
+        smooth: f64,
+        /// Motion blur strength during pans and zooms, 0 to 3.
+        #[cfg_attr(feature = "clap", arg(long, default_value_t = 0.8))]
+        #[serde(default = "default_cursor_camera_blur")]
+        blur: f64,
+    },
+    /// Configure floating window throw physics.
+    #[cfg_attr(feature = "clap", clap(about = "Configure floating window throw physics"))]
+    SetWindowThrow {
+        /// Glide strength (0 = off, 0.85 = subtle, 2 = strong).
+        #[cfg_attr(feature = "clap", arg(long, default_value_t = 0.85))]
+        #[serde(default = "default_throw_strength")]
+        strength: f64,
+        /// Edge bounce coefficient, 0 to 0.95.
+        #[cfg_attr(feature = "clap", arg(long, default_value_t = 0.35))]
+        #[serde(default = "default_throw_bounce")]
+        bounce: f64,
+        /// Edge squash amount, 0 to 2.
+        #[cfg_attr(feature = "clap", arg(long, default_value_t = 0.7))]
+        #[serde(default = "default_throw_soft")]
+        squash: f64,
+        /// Drag lag/wobble amount, 0 to 2.
+        #[cfg_attr(feature = "clap", arg(long, default_value_t = 0.7))]
+        #[serde(default = "default_throw_soft")]
+        wobble: f64,
+    },
     /// Spawn a command.
     Spawn {
         /// Command to spawn.
@@ -2534,6 +2690,42 @@ impl OutputAction {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_one() -> f64 {
+    1.
+}
+
+fn default_zoom_step() -> f64 {
+    1.25
+}
+
+fn default_cursor_zoom_ms() -> u32 {
+    170
+}
+
+fn default_cursor_shadow() -> f64 {
+    0.6
+}
+
+fn default_cursor_camera_zoom() -> f64 {
+    2.0
+}
+
+fn default_cursor_camera_blur() -> f64 {
+    0.8
+}
+
+fn default_throw_strength() -> f64 {
+    0.85
+}
+
+fn default_throw_bounce() -> f64 {
+    0.35
+}
+
+fn default_throw_soft() -> f64 {
+    0.7
 }
 
 fn default_position_change() -> PositionChange {

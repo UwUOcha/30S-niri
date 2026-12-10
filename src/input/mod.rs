@@ -969,6 +969,73 @@ impl State {
                     self.niri.toggle_output_hdr(&mut self.backend, &output);
                 }
             }
+            Action::ToggleCursorCamera => {
+                crate::camera::toggle();
+                self.niri.queue_redraw_all();
+            }
+            Action::CursorCameraZoomIn(factor) => {
+                crate::camera::step_zoom(factor.0);
+                self.niri.queue_redraw_all();
+            }
+            Action::CursorCameraZoomOut(factor) => {
+                if factor.0 > 0. {
+                    crate::camera::step_zoom(1. / factor.0);
+                    self.niri.queue_redraw_all();
+                }
+            }
+            Action::SetClipboardKeep(on) => {
+                crate::clipboard_keep::set(on);
+            }
+            Action::SetBackgroundFps(fps, output) => {
+                self.niri.set_background_fps(fps, output);
+                self.niri.queue_redraw_all();
+            }
+            Action::SetPointerLock(on, output) => {
+                self.niri.set_pointer_lock(on, output);
+            }
+            Action::SetCursorZoom(zoom, ms) => {
+                if let Some(token) = self.niri.cursor_zoom_timer.take() {
+                    self.niri.event_loop.remove(token);
+                }
+                crate::cursor_zoom::set(zoom, ms, self.niri.clock.now());
+                self.niri.queue_redraw_all();
+            }
+            Action::SetCursorFx(
+                on,
+                size,
+                sway,
+                bounce,
+                shadow,
+                shadow_dist,
+                pixelated,
+                disable_in_fullscreen,
+            ) => {
+                let rc = self.niri.config.borrow().cursor.fx.ripple_color;
+                crate::cursor_fx::set(crate::cursor_fx::Params {
+                    on,
+                    size,
+                    sway,
+                    bounce,
+                    shadow,
+                    shadow_dist,
+                    ripple_color: [rc.r, rc.g, rc.b],
+                    pixelated,
+                    disable_in_fullscreen,
+                });
+                self.niri.queue_redraw_all();
+            }
+            Action::SetCursorCamera(allowed, zoom, smooth, blur) => {
+                crate::camera::set(crate::camera::Params {
+                    allowed,
+                    zoom,
+                    smooth,
+                    blur,
+                });
+                self.niri.queue_redraw_all();
+            }
+            Action::SetWindowThrow(strength, bounce, squash, wobble) => {
+                crate::window_throw::set(strength, bounce, squash, wobble);
+            }
             Action::ToggleDebugTint => {
                 self.backend.toggle_debug_tint();
                 self.niri.queue_redraw_all();
@@ -2975,6 +3042,50 @@ impl State {
 
         new_pos = self.maybe_clamp_to_window_grabbing_mouse(new_pos);
 
+        // Lock pointer to fullscreen game output unless Mod is held.
+        let mod_key = self.backend.mod_key(&self.niri.config.borrow());
+        let mods = self.niri.seat.get_keyboard().unwrap().modifier_state();
+        let mod_down = modifiers_from_state(mods).contains(mod_key.to_modifiers());
+        if !mod_down {
+            if let Some(geom) = self.niri.pointer_lock_geometry() {
+                new_pos.x = new_pos
+                    .x
+                    .clamp(geom.loc.x as f64, (geom.loc.x + geom.size.w - 1) as f64);
+                new_pos.y = new_pos
+                    .y
+                    .clamp(geom.loc.y as f64, (geom.loc.y + geom.size.h - 1) as f64);
+            }
+        }
+
+        // Native shake-to-find cursor detector (suppressed while confined/grabbed/hidden).
+        let shake_suppressed = pointer_confined.is_some()
+            || pointer.is_grabbed()
+            || self.niri.screenshot_ui.is_open()
+            || self.niri.window_mru_ui.is_open();
+        if let Some(hold) =
+            crate::cursor_zoom::on_motion(event.delta(), self.niri.clock.now(), shake_suppressed)
+        {
+            if let Some(token) = self.niri.cursor_zoom_timer.take() {
+                self.niri.event_loop.remove(token);
+            }
+            let token = self
+                .niri
+                .event_loop
+                .insert_source(
+                    smithay::reexports::calloop::timer::Timer::from_duration(hold),
+                    |_, _, state| {
+                        state.niri.cursor_zoom_timer = None;
+                        if crate::cursor_zoom::tick(state.niri.clock.now()) {
+                            state.niri.queue_redraw_all();
+                        }
+                        smithay::reexports::calloop::timer::TimeoutAction::Drop
+                    },
+                )
+                .unwrap();
+            self.niri.cursor_zoom_timer = Some(token);
+            self.niri.queue_redraw_all();
+        }
+
         if let Some(output) = self.niri.screenshot_ui.selection_output() {
             let geom = self.niri.global_space.output_geometry(output).unwrap();
             let point = (new_pos - geom.loc.to_f64())
@@ -3221,6 +3332,22 @@ impl State {
         let button_code = event.button_code();
 
         let button_state = event.state();
+
+        let pressed = ButtonState::Pressed == button_state;
+        crate::cursor_zoom::on_button(pressed);
+        if crate::cursor_fx::is_on()
+            && self
+                .niri
+                .layout
+                .active_output()
+                .is_none_or(|o| self.niri.cursor_effects_active_on(o))
+        {
+            crate::cursor_fx::button(pressed, self.niri.clock.now());
+            self.niri.queue_redraw_all();
+        }
+        if pressed && self.niri.pointer_contents.window.is_none() {
+            self.niri.last_press_off_windows = Some(crate::utils::get_monotonic_time());
+        }
 
         let mod_key = self.backend.mod_key(&self.niri.config.borrow());
 
@@ -4745,6 +4872,9 @@ impl State {
         let serial = SERIAL_COUNTER.next_serial();
 
         let under = self.niri.contents_under(pos);
+        if under.window.is_none() {
+            self.niri.last_press_off_windows = Some(crate::utils::get_monotonic_time());
+        }
 
         let mod_key = self.backend.mod_key(&self.niri.config.borrow());
         let mods = self.niri.seat.get_keyboard().unwrap().modifier_state();

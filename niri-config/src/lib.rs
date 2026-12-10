@@ -2059,6 +2059,37 @@ mod tests {
                 hide_after_inactive_ms: Some(
                     3000,
                 ),
+                shake_to_find: ShakeToFind {
+                    on: false,
+                    zoom: 3.5,
+                    sensitivity: Normal,
+                    grow_ms: 150,
+                    hold_ms: 650,
+                    shrink_ms: 240,
+                    pixelated: false,
+                },
+                fx: CursorFx {
+                    on: false,
+                    size: 1.0,
+                    sway: 1.0,
+                    bounce: 1.0,
+                    shadow: 0.6,
+                    shadow_dist: 1.0,
+                    ripple_color: Color {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                    pixelated: false,
+                    disable_in_fullscreen: true,
+                },
+                camera: CursorCamera {
+                    allowed: true,
+                    zoom: 2.0,
+                    smooth: 1.0,
+                    blur: 0.8,
+                },
             },
             screenshot_path: ScreenshotPath(
                 Some(
@@ -2067,6 +2098,7 @@ mod tests {
             ),
             clipboard: Clipboard {
                 disable_primary: true,
+                keep_after_exit: false,
             },
             hotkey_overlay: HotkeyOverlay {
                 skip_at_startup: true,
@@ -2214,6 +2246,12 @@ mod tests {
                         ),
                     },
                 ),
+                window_throw: WindowThrow {
+                    strength: 0.0,
+                    bounce: 0.0,
+                    squash: 0.0,
+                    wobble: 0.0,
+                },
             },
             blur: Blur {
                 off: false,
@@ -3407,6 +3445,81 @@ mod tests {
         assert_eq!(
             cfg.binds.0[0].press_action(),
             Some(&crate::Action::ToggleOutputHdr)
+        );
+    }
+
+    #[test]
+    fn parse_cursor_fx_camera_clipboard_and_throw() {
+        let cfg = Config::parse_mem(
+            r##"
+            cursor {
+                shake-to-find {
+                    zoom 4.0
+                    sensitivity "high"
+                    grow-ms 120
+                    hold-ms 700
+                    shrink-ms 200
+                }
+                fx {
+                    size 1.25
+                    sway 1.1
+                    bounce 0.9
+                    shadow 0.5
+                    shadow-dist 1.2
+                    ripple-color "#aaccff"
+                    disable-in-fullscreen true
+                }
+                camera {
+                    zoom 2.2
+                    smooth 1.1
+                    blur 0.7
+                }
+            }
+            clipboard {
+                keep-after-exit
+            }
+            animations {
+                window-throw {
+                    strength 0.9
+                    bounce 0.4
+                    squash 0.8
+                    wobble 0.6
+                }
+            }
+            binds {
+                Mod+Alt+Z { toggle-cursor-camera; }
+                Mod+Alt+Equal { cursor-camera-zoom-in 1.3; }
+                Mod+Alt+Minus { cursor-camera-zoom-out; }
+            }
+            "##,
+        )
+        .unwrap();
+
+        assert!(cfg.cursor.shake_to_find.on);
+        assert_eq!(cfg.cursor.shake_to_find.zoom, 4.0);
+        assert_eq!(
+            cfg.cursor.shake_to_find.sensitivity,
+            crate::ShakeSensitivity::High
+        );
+        assert!(cfg.cursor.fx.on);
+        assert_eq!(cfg.cursor.fx.size, 1.25);
+        assert!(cfg.cursor.fx.disable_in_fullscreen);
+        assert!(cfg.cursor.camera.allowed);
+        assert_eq!(cfg.cursor.camera.zoom, 2.2);
+        assert!(cfg.clipboard.keep_after_exit);
+        assert_eq!(cfg.animations.window_throw.strength, 0.9);
+        assert_eq!(cfg.animations.window_throw.bounce, 0.4);
+        assert_eq!(
+            cfg.binds.0[0].press_action(),
+            Some(&crate::Action::ToggleCursorCamera)
+        );
+        assert_eq!(
+            cfg.binds.0[1].press_action(),
+            Some(&crate::Action::CursorCameraZoomIn(FloatOrInt(1.3)))
+        );
+        assert_eq!(
+            cfg.binds.0[2].press_action(),
+            Some(&crate::Action::CursorCameraZoomOut(FloatOrInt(1.25)))
         );
     }
 }

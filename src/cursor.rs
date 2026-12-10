@@ -226,15 +226,103 @@ pub enum RenderCursor {
 }
 
 type TextureCache = HashMap<(CursorIcon, i32), Vec<MemoryRenderBuffer>>;
+type ZoomedCache = HashMap<(CursorIcon, i32, usize, u32, bool), (MemoryRenderBuffer, f64, f64)>;
 
 #[derive(Default)]
 pub struct CursorTextureCache {
     cache: RefCell<TextureCache>,
+    zoomed: RefCell<ZoomedCache>,
 }
 
 impl CursorTextureCache {
     pub fn clear(&mut self) {
         self.cache.get_mut().clear();
+        self.zoomed.get_mut().clear();
+    }
+
+    pub fn get_zoomed(
+        &self,
+        icon: CursorIcon,
+        scale: i32,
+        cursor: &XCursor,
+        idx: usize,
+        zoom: f64,
+        pixelated: bool,
+    ) -> (MemoryRenderBuffer, f64, f64) {
+        let step = (zoom * 16.).round().max(16.) as u32;
+        let mut zoomed = self.zoomed.borrow_mut();
+        if zoomed.len() > 512 {
+            zoomed.clear();
+        }
+        zoomed
+            .entry((icon, scale, idx, step, pixelated))
+            .or_insert_with(|| {
+                let zoom = f64::from(step) / 16.;
+                let frame = &cursor.frames()[idx];
+                let (w, h) = (frame.width as usize, frame.height as usize);
+                let nw = ((w as f64 * zoom).round() as usize).max(1);
+                let nh = ((h as f64 * zoom).round() as usize).max(1);
+                let mut px = vec![0u8; nw * nh * 4];
+                if pixelated {
+                    for y in 0..nh {
+                        let sy = (((y as f64 + 0.5) * h as f64 / nh as f64) as usize).min(h - 1);
+                        for x in 0..nw {
+                            let sx =
+                                (((x as f64 + 0.5) * w as f64 / nw as f64) as usize).min(w - 1);
+                            let s = (sy * w + sx) * 4;
+                            let d = (y * nw + x) * 4;
+                            px[d..d + 4].copy_from_slice(&frame.pixels_rgba[s..s + 4]);
+                        }
+                    }
+                } else {
+                    for y in 0..nh {
+                        let v = (y as f64 + 0.5) * h as f64 / nh as f64 - 0.5;
+                        let y0 = (v.floor() as isize).clamp(0, h as isize - 1) as usize;
+                        let y1 = (y0 + 1).min(h - 1);
+                        let ty = (v - v.floor()).clamp(0., 1.);
+                        for x in 0..nw {
+                            let u = (x as f64 + 0.5) * w as f64 / nw as f64 - 0.5;
+                            let x0 = (u.floor() as isize).clamp(0, w as isize - 1) as usize;
+                            let x1 = (x0 + 1).min(w - 1);
+                            let tx = (u - u.floor()).clamp(0., 1.);
+
+                            let i00 = (y0 * w + x0) * 4;
+                            let i10 = (y0 * w + x1) * 4;
+                            let i01 = (y1 * w + x0) * 4;
+                            let i11 = (y1 * w + x1) * 4;
+                            let w00 = (1. - tx) * (1. - ty);
+                            let w10 = tx * (1. - ty);
+                            let w01 = (1. - tx) * ty;
+                            let w11 = tx * ty;
+                            let d = (y * nw + x) * 4;
+                            for c in 0..4 {
+                                let val = f64::from(frame.pixels_rgba[i00 + c]) * w00
+                                    + f64::from(frame.pixels_rgba[i10 + c]) * w10
+                                    + f64::from(frame.pixels_rgba[i01 + c]) * w01
+                                    + f64::from(frame.pixels_rgba[i11 + c]) * w11;
+                                px[d + c] = val.round().clamp(0., 255.) as u8;
+                            }
+                        }
+                    }
+                }
+                let buf = MemoryRenderBuffer::from_slice(
+                    &px,
+                    Fourcc::Argb8888,
+                    (nw as i32, nh as i32),
+                    scale,
+                    Transform::Normal,
+                    None,
+                );
+                (buf, nw as f64 / w as f64, nh as f64 / h as f64)
+            })
+            .clone()
+    }
+
+    pub fn drop_zoomed(&self) {
+        let mut zoomed = self.zoomed.borrow_mut();
+        if !zoomed.is_empty() {
+            zoomed.clear();
+        }
     }
 
     pub fn get(

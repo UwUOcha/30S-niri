@@ -5,12 +5,17 @@ extern crate tracing;
 pub mod a11y;
 pub mod animation;
 pub mod backend;
+pub mod camera;
 pub mod cli;
+pub mod clipboard_keep;
 pub mod color;
 pub mod cursor;
+pub mod cursor_fx;
+pub mod cursor_zoom;
 #[cfg(feature = "dbus")]
 pub mod dbus;
 pub mod frame_clock;
+pub mod game;
 pub mod handlers;
 pub mod input;
 pub mod ipc;
@@ -25,6 +30,7 @@ pub mod screencasting;
 pub mod ui;
 pub mod utils;
 pub mod window;
+pub mod window_throw;
 
 #[cfg(test)]
 mod tests;

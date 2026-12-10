@@ -14,12 +14,188 @@ pub struct SpawnShAtStartup {
     pub command: String,
 }
 
+#[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ShakeSensitivity {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShakeToFind {
+    pub on: bool,
+    pub zoom: f64,
+    pub sensitivity: ShakeSensitivity,
+    pub grow_ms: u32,
+    pub hold_ms: u32,
+    pub shrink_ms: u32,
+    pub pixelated: bool,
+}
+
+impl Default for ShakeToFind {
+    fn default() -> Self {
+        Self {
+            on: false,
+            zoom: 3.5,
+            sensitivity: ShakeSensitivity::Normal,
+            grow_ms: 150,
+            hold_ms: 650,
+            shrink_ms: 240,
+            pixelated: false,
+        }
+    }
+}
+
+#[derive(knuffel::Decode, Debug, Default, Clone, Copy, PartialEq)]
+pub struct ShakeToFindPart {
+    #[knuffel(child)]
+    pub off: bool,
+    #[knuffel(child)]
+    pub on: bool,
+    #[knuffel(child, unwrap(argument))]
+    pub zoom: Option<FloatOrInt<1, 8>>,
+    #[knuffel(child, unwrap(argument))]
+    pub sensitivity: Option<ShakeSensitivity>,
+    #[knuffel(child, unwrap(argument))]
+    pub grow_ms: Option<u32>,
+    #[knuffel(child, unwrap(argument))]
+    pub hold_ms: Option<u32>,
+    #[knuffel(child, unwrap(argument))]
+    pub shrink_ms: Option<u32>,
+    #[knuffel(child)]
+    pub pixelated: Option<Flag>,
+}
+
+impl MergeWith<ShakeToFindPart> for ShakeToFind {
+    fn merge_with(&mut self, part: &ShakeToFindPart) {
+        self.on = !part.off;
+        if part.on {
+            self.on = true;
+        }
+        merge!((self, part), zoom, pixelated);
+        merge_clone!((self, part), sensitivity, grow_ms, hold_ms, shrink_ms);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorFx {
+    pub on: bool,
+    pub size: f64,
+    pub sway: f64,
+    pub bounce: f64,
+    pub shadow: f64,
+    pub shadow_dist: f64,
+    pub ripple_color: Color,
+    pub pixelated: bool,
+    pub disable_in_fullscreen: bool,
+}
+
+impl Default for CursorFx {
+    fn default() -> Self {
+        Self {
+            on: false,
+            size: 1.,
+            sway: 1.,
+            bounce: 1.,
+            shadow: 0.6,
+            shadow_dist: 1.,
+            ripple_color: Color::new_unpremul(1., 1., 1., 1.),
+            pixelated: false,
+            disable_in_fullscreen: true,
+        }
+    }
+}
+
+#[derive(knuffel::Decode, Debug, Default, Clone, Copy, PartialEq)]
+pub struct CursorFxPart {
+    #[knuffel(child)]
+    pub off: bool,
+    #[knuffel(child)]
+    pub on: bool,
+    #[knuffel(child, unwrap(argument))]
+    pub size: Option<FloatOrInt<0, 4>>,
+    #[knuffel(child, unwrap(argument))]
+    pub sway: Option<FloatOrInt<0, 3>>,
+    #[knuffel(child, unwrap(argument))]
+    pub bounce: Option<FloatOrInt<0, 3>>,
+    #[knuffel(child, unwrap(argument))]
+    pub shadow: Option<FloatOrInt<0, 3>>,
+    #[knuffel(child, unwrap(argument))]
+    pub shadow_dist: Option<FloatOrInt<0, 3>>,
+    #[knuffel(child)]
+    pub ripple_color: Option<Color>,
+    #[knuffel(child)]
+    pub pixelated: Option<Flag>,
+    #[knuffel(child, unwrap(argument))]
+    pub disable_in_fullscreen: Option<bool>,
+}
+
+impl MergeWith<CursorFxPart> for CursorFx {
+    fn merge_with(&mut self, part: &CursorFxPart) {
+        self.on = !part.off;
+        if part.on {
+            self.on = true;
+        }
+        merge!((self, part), size, sway, bounce, shadow, shadow_dist, pixelated);
+        merge_clone!((self, part), ripple_color, disable_in_fullscreen);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorCamera {
+    pub allowed: bool,
+    pub zoom: f64,
+    pub smooth: f64,
+    pub blur: f64,
+}
+
+impl Default for CursorCamera {
+    fn default() -> Self {
+        Self {
+            allowed: true,
+            zoom: 2.0,
+            smooth: 1.0,
+            blur: 0.8,
+        }
+    }
+}
+
+#[derive(knuffel::Decode, Debug, Default, Clone, Copy, PartialEq)]
+pub struct CursorCameraPart {
+    #[knuffel(child)]
+    pub off: bool,
+    #[knuffel(child)]
+    pub on: bool,
+    #[knuffel(child, unwrap(argument))]
+    pub zoom: Option<FloatOrInt<1, 5>>,
+    #[knuffel(child, unwrap(argument))]
+    pub smooth: Option<FloatOrInt<0, 3>>,
+    #[knuffel(child, unwrap(argument))]
+    pub blur: Option<FloatOrInt<0, 3>>,
+}
+
+impl MergeWith<CursorCameraPart> for CursorCamera {
+    fn merge_with(&mut self, part: &CursorCameraPart) {
+        if part.off {
+            self.allowed = false;
+        }
+        if part.on {
+            self.allowed = true;
+        }
+        merge!((self, part), zoom, smooth, blur);
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Cursor {
     pub xcursor_theme: String,
     pub xcursor_size: u8,
     pub hide_when_typing: bool,
     pub hide_after_inactive_ms: Option<u32>,
+    pub shake_to_find: ShakeToFind,
+    pub fx: CursorFx,
+    pub camera: CursorCamera,
 }
 
 impl Default for Cursor {
@@ -29,6 +205,9 @@ impl Default for Cursor {
             xcursor_size: 24,
             hide_when_typing: false,
             hide_after_inactive_ms: None,
+            shake_to_find: ShakeToFind::default(),
+            fx: CursorFx::default(),
+            camera: CursorCamera::default(),
         }
     }
 }
@@ -43,12 +222,18 @@ pub struct CursorPart {
     pub hide_when_typing: Option<Flag>,
     #[knuffel(child, unwrap(argument))]
     pub hide_after_inactive_ms: Option<u32>,
+    #[knuffel(child)]
+    pub shake_to_find: Option<ShakeToFindPart>,
+    #[knuffel(child)]
+    pub fx: Option<CursorFxPart>,
+    #[knuffel(child)]
+    pub camera: Option<CursorCameraPart>,
 }
 
 impl MergeWith<CursorPart> for Cursor {
     fn merge_with(&mut self, part: &CursorPart) {
         merge_clone!((self, part), xcursor_theme, xcursor_size);
-        merge!((self, part), hide_when_typing);
+        merge!((self, part), hide_when_typing, shake_to_find, fx, camera);
         merge_clone_opt!((self, part), hide_after_inactive_ms);
     }
 }
@@ -104,17 +289,20 @@ impl MergeWith<ConfigNotificationPart> for ConfigNotification {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Clipboard {
     pub disable_primary: bool,
+    pub keep_after_exit: bool,
 }
 
 #[derive(knuffel::Decode, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ClipboardPart {
     #[knuffel(child)]
     pub disable_primary: Option<Flag>,
+    #[knuffel(child)]
+    pub keep_after_exit: Option<Flag>,
 }
 
 impl MergeWith<ClipboardPart> for Clipboard {
     fn merge_with(&mut self, part: &ClipboardPart) {
-        merge!((self, part), disable_primary);
+        merge!((self, part), disable_primary, keep_after_exit);
     }
 }
 

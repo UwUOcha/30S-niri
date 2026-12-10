@@ -245,6 +245,23 @@ pub enum Action {
     PowerOffMonitors,
     PowerOnMonitors,
     ToggleOutputHdr,
+    ToggleCursorCamera,
+    CursorCameraZoomIn(#[knuffel(argument, default = FloatOrInt(1.25))] FloatOrInt<1, 5>),
+    CursorCameraZoomOut(#[knuffel(argument, default = FloatOrInt(1.25))] FloatOrInt<1, 5>),
+    #[knuffel(skip)]
+    SetClipboardKeep(bool),
+    #[knuffel(skip)]
+    SetBackgroundFps(u32, Option<String>),
+    #[knuffel(skip)]
+    SetPointerLock(bool, Option<String>),
+    #[knuffel(skip)]
+    SetCursorZoom(f64, u32),
+    #[knuffel(skip)]
+    SetCursorFx(bool, f64, f64, f64, f64, f64, bool, bool),
+    #[knuffel(skip)]
+    SetCursorCamera(bool, f64, f64, f64),
+    #[knuffel(skip)]
+    SetWindowThrow(f64, f64, f64, f64),
     ToggleDebugTint,
     DebugToggleOpaqueRegions,
     DebugToggleDamage,
@@ -594,6 +611,50 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::PowerOffMonitors {} => Self::PowerOffMonitors,
             niri_ipc::Action::PowerOnMonitors {} => Self::PowerOnMonitors,
             niri_ipc::Action::ToggleOutputHdr {} => Self::ToggleOutputHdr,
+            niri_ipc::Action::ToggleCursorCamera {} => Self::ToggleCursorCamera,
+            niri_ipc::Action::CursorCameraZoomIn { factor } => {
+                Self::CursorCameraZoomIn(FloatOrInt(factor))
+            }
+            niri_ipc::Action::CursorCameraZoomOut { factor } => {
+                Self::CursorCameraZoomOut(FloatOrInt(factor))
+            }
+            niri_ipc::Action::SetClipboardKeep { on } => Self::SetClipboardKeep(on),
+            niri_ipc::Action::SetBackgroundFps { fps, output } => {
+                Self::SetBackgroundFps(fps, output)
+            }
+            niri_ipc::Action::SetPointerLock { on, output } => Self::SetPointerLock(on, output),
+            niri_ipc::Action::SetCursorZoom { zoom, ms } => Self::SetCursorZoom(zoom, ms),
+            niri_ipc::Action::SetCursorFx {
+                on,
+                size,
+                sway,
+                bounce,
+                shadow,
+                shadow_dist,
+                pixelated,
+                disable_in_fullscreen,
+            } => Self::SetCursorFx(
+                on,
+                size,
+                sway,
+                bounce,
+                shadow,
+                shadow_dist,
+                pixelated,
+                disable_in_fullscreen,
+            ),
+            niri_ipc::Action::SetCursorCamera {
+                allowed,
+                zoom,
+                smooth,
+                blur,
+            } => Self::SetCursorCamera(allowed, zoom, smooth, blur),
+            niri_ipc::Action::SetWindowThrow {
+                strength,
+                bounce,
+                squash,
+                wobble,
+            } => Self::SetWindowThrow(strength, bounce, squash, wobble),
             niri_ipc::Action::Spawn { command } => Self::Spawn(command),
             niri_ipc::Action::SpawnSh { command } => Self::SpawnSh(command),
             niri_ipc::Action::DoScreenTransition { delay_ms } => Self::DoScreenTransition(delay_ms),
