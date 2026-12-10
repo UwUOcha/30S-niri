@@ -1,3 +1,41 @@
+<h1 align="center">30S-niri</h1>
+<p align="center">Personal fork of <a href="https://github.com/niri-wm/niri">niri</a> paired with <a href="https://github.com/UwUOcha/30S-smithay">30S-smithay</a>.</p>
+
+## Install (Arch-based distros)
+
+Arch Linux, CachyOS, EndeavourOS, and other Arch derivatives:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/UwUOcha/30S-niri/main/install.sh | bash
+```
+
+This clones the repo, fetches `30S-smithay` automatically via Cargo, compiles with native CPU optimizations (`-C target-cpu=native`, fat LTO), and installs the `30s-niri` package via `makepkg -si` (replacing `niri`).
+
+<details>
+<summary>Manual build with makepkg</summary>
+
+```bash
+git clone --depth 1 https://github.com/UwUOcha/30S-niri.git
+cd 30S-niri/packaging/arch
+makepkg -si --needed
+```
+
+</details>
+
+## What's in 30S-niri
+
+- **HDR & Color Management**: `wp-color-management-v1`, `wp-color-representation-v1`, linear FP16 compositing, KMS plane color pipelines and CRTC PQ/regamma offload, PipeWire HDR/colorimetry capture, and hardware cursor color transforms.
+- **NVIDIA & Low-Latency Rendering**: 3-buffer rotation, direct-scanout buffer retention, async hardware cursor moves (`move_cursor`), JIT pre-vblank frame scheduling, `wp-commit-timing-v1`, `wp-fifo-v1`, explicit sync (`drm-syncobj`), and fullscreen tearing (`wp-tearing-control-v1`).
+- **Visuals & Effects**: cursor effects (sway, dip, click ripple, shape pop, shadow), shake-to-find & cursor-following zoom camera, crisp SVG / hi-res cursor resampling, floating window throw physics, and frosted-glass blur / xray backdrop fixes.
+- **Layout & QoL**: free-view scroll & pan, view lock, center-first-column, OLED gap/width randomization, in-memory clipboard persistence after app exit, and game-mode IPC (`set-background-fps`, `set-pointer-lock`, live status events).
+
+## Credits & Thanks
+
+- Big thanks to **[angel-niri](https://github.com/MixaDoDs/angel-niri)** (and **[angel-smithay](https://github.com/MixaDoDs/angel-smithay)**) from **angelOS** — several features and ideas in this fork were inspired by or adapted from it!
+- Upstream **[niri](https://github.com/niri-wm/niri)** by Ivan Molodetskikh (`@YaLTeR`) and contributors, and **[Smithay](https://github.com/Smithay/smithay)**.
+
+---
+
 <h1 align="center"><img alt="niri" src="https://github.com/user-attachments/assets/07d05cd0-d5dc-4a28-9a35-51bae8f119a0"></h1>
 <p align="center">A scrollable-tiling Wayland compositor.</p>
 <p align="center">
