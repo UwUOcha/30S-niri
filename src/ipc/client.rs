@@ -522,6 +522,12 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                     Event::CastStopped { stream_id } => {
                         println!("Cast stopped: stream id {stream_id}");
                     }
+                    Event::CursorCameraChanged { on, zoom } => {
+                        println!("Cursor camera enabled: {on}, target zoom: {zoom}x");
+                    }
+                    Event::OutputsChanged { outputs } => {
+                        println!("Outputs changed: {outputs:?}");
+                    }
                     Event::TouchpadToggled { on } => {
                         println!("Touchpad enabled: {on}");
                     }

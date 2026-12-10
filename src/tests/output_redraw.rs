@@ -90,3 +90,46 @@ fn tablet_warp_redraws_old_and_new_footprints_but_not_unrelated_outputs() {
         [true, false, true, true]
     );
 }
+
+#[test]
+fn living_cursor_warp_preserves_ripple_output_then_cleans_up_when_hidden() {
+    use crate::{cursor_fx as fx, niri::PointerVisibility};
+
+    let mut f = Fixture::new();
+    for n in 1..=4 {
+        f.add_output(n, (800, 600));
+    }
+    let outputs = [1, 2, 3, 4].map(|n| f.niri_output(n));
+    let niri = f.niri();
+    for (i, out) in outputs.iter().enumerate() {
+        niri.global_space.map_output(out, (i as i32 * 800, 0));
+    }
+    fx::set(fx::Params { on: true, ..Default::default() });
+    let pos = (790., 200.).into();
+    niri.tablet_cursor_location = Some(pos);
+    niri.refresh_pointer_outputs();
+    let now = niri.clock.now();
+    fx::button(true, now);
+    fx::update(now, pos, None, true, false).unwrap();
+    niri.tablet_cursor_location = Some((2800., 200.).into());
+    let queued = |niri: &crate::niri::Niri| outputs.each_ref().map(|o|
+        matches!(niri.output_state[o].redraw_state, RedrawState::Queued { .. }));
+    let clear = |niri: &mut crate::niri::Niri| {
+        for out in &outputs {
+            niri.output_state.get_mut(out).unwrap().redraw_state = RedrawState::Idle;
+        }
+    };
+    clear(niri);
+    niri.cursor_move_pending = true;
+    niri.refresh_pointer_outputs();
+    assert_eq!(queued(niri), [true, true, false, true]);
+    clear(niri);
+    niri.cursor_move_pending = false;
+    niri.pointer_visibility = PointerVisibility::Hidden;
+    niri.refresh_pointer_outputs();
+    assert_eq!(queued(niri), [true, true, false, true]);
+    assert!(!fx::animating(now));
+    clear(niri);
+    niri.refresh_pointer_outputs();
+    assert_eq!(queued(niri), [false; 4]);
+}

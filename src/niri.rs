@@ -185,7 +185,7 @@ use crate::protocols::screencopy::{Screencopy, ScreencopyManagerState};
 use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::debug::push_opaque_regions;
 use crate::render_helpers::framebuffer_effect::{
-    begin_backdrop_halos, without_backdrop_halo, BackdropHaloElement, FramebufferEffect,
+    begin_backdrop_halos, without_backdrop_halo, BackdropHaloElement, CameraEffect,
     FramebufferEffectElement,
 };
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
@@ -607,7 +607,9 @@ pub struct OutputState {
     pub lock_surface: Option<LockSurface>,
     pub lock_color_buffer: SolidColorBuffer,
     screen_transition: Option<ScreenTransition>,
-    camera_fx: RefCell<FramebufferEffect>,
+    camera_fx: RefCell<CameraEffect>,
+    /// Intersected the last time software cursor / shadow / ring bounds were refreshed.
+    cursor_effect_overlap: bool,
     /// Damage tracker used for the debug damage visualization.
     pub debug_damage_tracker: OutputDamageTracker,
     pub last_redraw_at: Option<Duration>,
@@ -1029,6 +1031,7 @@ impl State {
         self.ipc_refresh_layout();
         self.ipc_refresh_keyboard_layout_index();
         self.ipc_refresh_touchpad();
+        self.ipc_refresh_cursor_camera();
 
         // Needs to be called after updating the keyboard focus.
         #[cfg(feature = "dbus")]
@@ -2433,6 +2436,7 @@ impl State {
         self.niri.on_ipc_outputs_changed();
 
         let new_config = self.backend.ipc_outputs().lock().unwrap().clone();
+        self.ipc_refresh_outputs(&new_config);
         self.niri.output_management_state.notify_changes(new_config);
     }
 
@@ -3555,7 +3559,8 @@ impl Niri {
             lock_surface: None,
             lock_color_buffer: SolidColorBuffer::new(size, CLEAR_COLOR_LOCKED),
             screen_transition: None,
-            camera_fx: RefCell::new(FramebufferEffect::new()),
+            camera_fx: RefCell::new(CameraEffect::new()),
+            cursor_effect_overlap: false,
             debug_damage_tracker: OutputDamageTracker::from_output(&output),
             last_redraw_at: None,
             background_until: None,
@@ -4780,18 +4785,28 @@ impl Niri {
         if crate::cursor_zoom::on(now) || crate::camera::is_active() {
             return true;
         }
-        if !crate::cursor_fx::is_on() {
-            return false;
-        }
-        if crate::cursor_fx::disable_in_fullscreen()
-            && self
-                .layout
-                .monitor_for_output(output)
-                .is_some_and(|mon| mon.fullscreen_window_above_top_layer().is_some())
+        self.living_cursor_enabled_on(output)
+    }
+
+    fn living_cursor_enabled_on(&self, output: &Output) -> bool {
+        crate::cursor_fx::is_on()
+            && !(crate::cursor_fx::disable_in_fullscreen()
+                && self.layout.monitor_for_output(output)
+                    .is_some_and(|mon| mon.fullscreen_window_above_top_layer().is_some()))
+    }
+
+    pub fn living_cursor_click(&mut self) {
+        if !crate::cursor_fx::is_on() || !self.pointer_visibility.is_visible()
+            || matches!(self.cursor_manager.cursor_image(), CursorImageStatus::Hidden)
         {
-            return false;
+            return;
         }
-        true
+        let pos = self.tablet_cursor_location
+            .unwrap_or_else(|| self.seat.get_pointer().unwrap().current_location());
+        if self.output_under(pos).is_some_and(|(o, _)| self.living_cursor_enabled_on(o)) {
+            crate::cursor_fx::button(true, self.clock.now());
+            self.queue_redraw_at_cursor();
+        }
     }
 
     pub fn render_pointer<R: NiriRenderer>(
@@ -5161,6 +5176,7 @@ impl Niri {
         }
 
         self.update_pointer_outputs();
+        self.refresh_cursor_effect_outputs(redraw || self.cursor_move_pending);
         if redraw {
             let pos = self
                 .tablet_cursor_location
@@ -5182,6 +5198,66 @@ impl Niri {
                     self.queue_redraw(&output);
                 }
             }
+        }
+    }
+
+    /// Damage both sides of footprint changes (including jumps over unrelated outputs).
+    /// Keep these separate from client surface enter/leave and preferred-scale tracking.
+    fn refresh_cursor_effect_outputs(&mut self, redraw: bool) {
+        let now = self.clock.now();
+        let zooming = crate::cursor_zoom::on(now) || crate::cursor_zoom::animating(now);
+        let camera_active = crate::camera::is_active();
+        let fx_on = crate::cursor_fx::is_on();
+        let visible = self.pointer_visibility.is_visible()
+            && !matches!(self.cursor_manager.cursor_image(), CursorImageStatus::Hidden);
+        let pos = self.tablet_cursor_location
+            .unwrap_or_else(|| self.seat.get_pointer().unwrap().current_location());
+        let mut living_cursor_visible = false;
+        for output in self.global_space.outputs() {
+            let living = fx_on && self.living_cursor_enabled_on(output);
+            let mut overlap = false;
+            if visible && (living || zooming || camera_active) {
+                let geo = self.global_space.output_geometry(output).unwrap().to_f64();
+                let scale = output.current_scale().integer_scale();
+                let cursor = self.cursor_manager.get_render_cursor(scale);
+                let named_bounds = |cursor: &XCursor| {
+                    let (_, frame) = cursor.frame(self.start_time.elapsed().as_millis() as u32);
+                    let hot = XCursor::hotspot(frame).to_f64().to_logical(f64::from(scale));
+                    Rectangle::new(Point::from((-hot.x, -hot.y)),
+                        Size::from((f64::from(frame.width), f64::from(frame.height))) / f64::from(scale))
+                };
+                let bounds = match cursor {
+                    RenderCursor::Named { cursor, .. } => named_bounds(&cursor),
+                    RenderCursor::Surface { surface, hotspot } => {
+                        let mut bbox = bbox_from_surface_tree(&surface, (0, 0)).to_f64();
+                        bbox.loc -= hotspot.to_f64();
+                        if zooming {
+                            // Shake-to-find substitutes the default named cursor.
+                            bbox = bbox.merge(named_bounds(&self.cursor_manager.get_default_cursor(scale)));
+                        }
+                        bbox
+                    }
+                    RenderCursor::Hidden => unreachable!(),
+                };
+                let cam = camera_active.then(|| crate::camera::current(&output.name())).flatten();
+                let (cursor, rings) = crate::cursor_fx::footprint(
+                    Rectangle::from_size(geo.size), bounds, pos,
+                    |at| cam.map_or(at - geo.loc, |c| c.to_screen(at - geo.loc)),
+                    cam.map_or(1., |c| c.pointer_grow()),
+                    if zooming { crate::cursor_zoom::peak_zoom(now) } else { 1. },
+                    living, 3. / output.current_scale().fractional_scale(),
+                );
+                living_cursor_visible |= living && cursor;
+                overlap = cursor || rings;
+            }
+            let state = self.output_state.get_mut(output).unwrap();
+            if state.cursor_effect_overlap != overlap || (overlap && redraw) {
+                state.redraw_state.queue_redraw();
+            }
+            state.cursor_effect_overlap = overlap;
+        }
+        if fx_on {
+            crate::cursor_fx::suspend(!living_cursor_visible);
         }
     }
 
@@ -6172,6 +6248,7 @@ impl Niri {
 
         let mut res = RenderResult::Skipped;
         if monitors_active {
+            let living = self.living_cursor_enabled_on(output);
             let state = self.output_state.get_mut(output).unwrap();
             state.unfinished_animations_remain = self.layout.are_animations_ongoing(Some(output));
             state.unfinished_animations_remain |=
@@ -6182,12 +6259,12 @@ impl Niri {
             state.unfinished_animations_remain |= state.screen_transition.is_some();
 
             // Also keep redrawing if the current cursor is animated.
-            state.unfinished_animations_remain |= self
-                .cursor_manager
-                .is_current_cursor_animated(output.current_scale().integer_scale());
+            state.unfinished_animations_remain |= self.pointer_visibility.is_visible()
+                && (state.cursor_effect_overlap || self.outputs_overlapping_pointer.contains(output))
+                && self.cursor_manager.is_current_cursor_animated(output.current_scale().integer_scale());
             let now = self.clock.now();
-            state.unfinished_animations_remain |= crate::cursor_zoom::animating(now);
-            state.unfinished_animations_remain |= crate::cursor_fx::animating(now);
+            state.unfinished_animations_remain |= state.cursor_effect_overlap
+                && (crate::cursor_zoom::animating(now) || (living && crate::cursor_fx::animating(now)));
             state.unfinished_animations_remain |= crate::camera::animating();
 
             // Also check layer surfaces.
@@ -6674,7 +6751,11 @@ impl Niri {
                     if !want_hdr {
                         for mapped in self.layout.windows_for_output(output) {
                             let rule = mapped.rules().hdr;
-                            if rule == Some(niri_config::window_rule::HdrRule::Off) {
+                            use niri_config::window_rule::HdrRule;
+                            if rule == Some(HdrRule::Off)
+                                || (auto_trigger != niri_ipc::HdrAutoTrigger::Any
+                                    && rule != Some(HdrRule::On))
+                            {
                                 continue;
                             }
                             let mut visible = false;

@@ -14,7 +14,7 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::input::pointer::CursorIcon;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, Transform};
+use smithay::utils::{Logical, Point, Rectangle, Transform};
 
 use crate::cursor::XCursor;
 
@@ -89,7 +89,9 @@ impl Spring {
     }
 }
 
+#[derive(Default)]
 struct State {
+    suspended: bool,
     params: Params,
     last: Option<Duration>,
     pos: Point<f64, Logical>,
@@ -119,21 +121,7 @@ pub struct Fx {
 }
 
 thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State {
-        params: Params::default(),
-        last: None,
-        pos: Point::from((0., 0.)),
-        vel: (0., 0.),
-        tilt: Spring::default(),
-        lift: Spring::default(),
-        press_at: None,
-        pop_at: None,
-        icon: None,
-        pending_click: false,
-        ripples: vec![],
-        fx: None,
-        surface_key: None,
-    });
+    static STATE: RefCell<State> = RefCell::new(State::default());
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
 }
 
@@ -170,10 +158,7 @@ pub fn set(params: Params) {
         disable_in_fullscreen: params.disable_in_fullscreen,
     };
     STATE.with_borrow_mut(|s| {
-        s.params = p;
-        s.last = None;
-        s.fx = None;
-        s.ripples.clear();
+        *s = State { params: p, ..Default::default() };
     });
     clear_cache();
 }
@@ -186,9 +171,55 @@ pub fn disable_in_fullscreen() -> bool {
     STATE.with_borrow(|s| s.params.disable_in_fullscreen)
 }
 
+/// Reset the shared animation only when no output can display the living pointer.
+pub fn suspend(suspended: bool) {
+    STATE.with_borrow_mut(|s| {
+        if suspended && !s.suspended {
+            *s = State { params: s.params, ..Default::default() };
+        }
+        s.suspended = suspended;
+    });
+}
+
+/// Conservative bounds for all spring angles, including cursor scaling, the shadow offset,
+/// and the full lifetime of each independently anchored ring. Coordinates are output-local.
+pub fn footprint(
+    output: Rectangle<f64, Logical>,
+    cursor: Rectangle<f64, Logical>, // relative to the hotspot
+    pos: Point<f64, Logical>,
+    to_screen: impl Fn(Point<f64, Logical>) -> Point<f64, Logical>,
+    grow: f64,
+    zoom: f64,
+    living: bool,
+    padding: f64,
+) -> (bool, bool) {
+    STATE.with_borrow(|s| {
+        let p = s.params;
+        let size = p.size * grow;
+        let max_scale = (1. + POP * p.pop) * (1. + LIFT_GROW) * size + 1. / 64.;
+        let radius = |at, r| {
+            let at = to_screen(at);
+            output.overlaps(Rectangle::new(at - Point::from((r, r)), (2. * r, 2. * r).into()))
+        };
+        let far_x = cursor.loc.x.abs().max((cursor.loc.x + cursor.size.w).abs());
+        let far_y = cursor.loc.y.abs().max((cursor.loc.y + cursor.size.h).abs());
+        let mut extent = far_x.max(far_y) * zoom * grow;
+        if living {
+            let shadow = if p.shadow > 0. { (SHADOW_LIFT_PX * p.shadow_dist).ceil() * size } else { 0. };
+            extent = extent.max(far_x.hypot(far_y) * max_scale + shadow);
+        }
+        let cursor_hit = radius(pos, extent + padding);
+        let ring_radius = (cursor.size.h * max_scale).max(24. * size) * p.ripple * RING_REACH + 4. + padding;
+        let ripple_hit = living && p.ripple > 0.
+            && ((s.pending_click && radius(pos, ring_radius))
+                || s.ripples.iter().any(|(at, _)| radius(*at, ring_radius)));
+        (cursor_hit, ripple_hit)
+    })
+}
+
 pub fn button(pressed: bool, now: Duration) {
     STATE.with_borrow_mut(|s| {
-        if s.params.on && pressed {
+        if s.params.on && !s.suspended && pressed {
             s.press_at = Some(now);
             s.pending_click = true;
         }
@@ -203,7 +234,7 @@ pub fn update(
     fullscreen_active: bool,
 ) -> Option<Fx> {
     STATE.with_borrow_mut(|s| {
-        if !s.params.on || (fullscreen_active && s.params.disable_in_fullscreen) {
+        if !visible || s.suspended || !s.params.on || (fullscreen_active && s.params.disable_in_fullscreen) {
             return None;
         }
         if let (Some(fx), Some(last)) = (&s.fx, s.last) {
@@ -255,7 +286,7 @@ pub fn update(
 
         if s.pending_click {
             s.pending_click = false;
-            if visible && p.ripple > 0. {
+            if p.ripple > 0. {
                 s.ripples.push((pos, now));
             }
         }
@@ -320,7 +351,7 @@ pub fn animating(now: Duration) -> bool {
         !s.tilt.settled(0.)
             || !s.lift.settled(0.)
             || s.vel.0.hypot(s.vel.1) > 2.
-            || !s.ripples.is_empty()
+            || s.ripples.iter().any(|(_, at)| busy(Some(*at), RING_MS))
             || s.pending_click
             || busy(s.press_at, BOUNCE_MS)
             || busy(s.pop_at, POP_MS)

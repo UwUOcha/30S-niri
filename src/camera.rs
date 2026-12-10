@@ -189,6 +189,11 @@ pub fn is_on() -> bool {
     STATE.with_borrow(|s| s.on)
 }
 
+/// Logical IPC state. The animation can still be settling when the camera is off.
+pub fn target() -> (bool, f64) {
+    STATE.with_borrow(|s| (s.on, if s.on { s.active_zoom } else { 1. }))
+}
+
 /// True whenever the camera is zoomed in or still animating back to 1.0x.
 pub fn is_active() -> bool {
     STATE.with_borrow(|s| s.on || s.output.is_some() || s.zoom.x > 1.001)
@@ -337,12 +342,12 @@ mod tests {
     #[test]
     fn step_zoom_activates_and_exits() {
         set(Params::default());
-        assert!(!is_on());
+        assert_eq!(target(), (false, 1.));
         step_zoom(1.3);
-        assert!(is_on());
+        assert_eq!(target(), (true, 1.3));
         step_zoom(1.3);
         step_zoom(0.5);
         step_zoom(0.5);
-        assert!(!is_on());
+        assert_eq!(target(), (false, 1.));
     }
 }

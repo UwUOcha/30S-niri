@@ -3338,15 +3338,8 @@ impl State {
 
         let pressed = ButtonState::Pressed == button_state;
         crate::cursor_zoom::on_button(pressed);
-        if crate::cursor_fx::is_on()
-            && self
-                .niri
-                .layout
-                .active_output()
-                .is_none_or(|o| self.niri.cursor_effects_active_on(o))
-        {
-            crate::cursor_fx::button(pressed, self.niri.clock.now());
-            self.niri.queue_redraw_all();
+        if pressed {
+            self.niri.living_cursor_click();
         }
         if pressed && self.niri.pointer_contents.window.is_none() {
             self.niri.last_press_off_windows = Some(crate::utils::get_monotonic_time());

@@ -303,7 +303,7 @@ pub struct FramebufferEffectElement {
     blur_options: Option<BlurOptions>,
     postprocess: PostprocessParams,
     halo: Option<Rc<RefCell<BackdropHaloSlot>>>,
-    camera: Option<crate::camera::Frame>,
+    camera: Option<CameraUniforms>,
 }
 
 #[derive(Debug)]
@@ -394,15 +394,49 @@ impl FramebufferEffect {
         }
     }
 
-    /// Renders the framebuffer under `geometry` (full output, logical) through the cursor-follow
-    /// zoom camera (`shaders/camera.frag`).
+}
+
+/// Per-output camera effect; compare the values actually sent to the shader rather
+/// than tiny residual differences in the double-precision animation springs.
+pub struct CameraEffect {
+    id: Id,
+    commit: CommitCounter,
+    last: Option<CameraUniforms>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CameraUniforms {
+    screen: [f32; 2],
+    view: [f32; 4],
+    smear: [f32; 4],
+}
+
+impl CameraEffect {
+    pub fn new() -> Self {
+        Self { id: Id::new(), commit: CommitCounter::default(), last: None }
+    }
+
     pub fn render_camera(
         &mut self,
         geometry: Rectangle<f64, Logical>,
         scale: f64,
-        camera: crate::camera::Frame,
+        cam: crate::camera::Frame,
     ) -> FramebufferEffectElement {
-        self.commit.increment();
+        let scale = f64::from(scale as f32);
+        let screen = [(geometry.size.w * scale) as f32, (geometry.size.h * scale) as f32];
+        let smear = (cam.smear.0 * scale, cam.smear.1 * scale);
+        let along = smear.0.hypot(smear.1) * cam.zoom;
+        let outward = cam.radial.abs() * f64::from(screen[0].max(screen[1])) * 0.5;
+        let taps = (along.max(outward) / 3.).ceil().clamp(1., 13.);
+        let camera = CameraUniforms {
+            screen,
+            view: [(cam.focus.x * scale) as f32, (cam.focus.y * scale) as f32, cam.zoom as f32, taps as f32],
+            smear: [smear.0 as f32, smear.1 as f32, cam.radial as f32, 0.],
+        };
+        if self.last != Some(camera) {
+            self.last = Some(camera);
+            self.commit.increment();
+        }
         FramebufferEffectElement {
             id: self.id.clone(),
             commit: self.commit,
@@ -805,9 +839,27 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                 let mut current_read_fbo = 0i32;
                 gl.GetIntegerv(ffi::READ_FRAMEBUFFER_BINDING, &mut current_read_fbo as *mut _);
 
-                // Source of the clamp-to-edge padding: the live framebuffer in capture
-                // coordinates, or our own texture when it was composed from two sources.
-                let (pad_fbo, pad_x0, pad_y0) = if let Some((halo_tex, origin)) = &halo_src {
+                // Extend each contributing source into any grid-alignment padding it
+                // borders. GLES forbids blitting from the destination color attachment,
+                // even between disjoint rectangles.
+                let blit = |sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1| {
+                    let copy = |x0, y0, x1, y1, u0, v0, u1, v1, filter| {
+                        gl.BlitFramebuffer(x0, y0, x1, y1, u0, v0, u1, v1, ffi::COLOR_BUFFER_BIT, filter);
+                    };
+                    copy(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, blit_filter);
+                    let right = dx1 == blit_w && blit_w < size.w;
+                    let bottom = dy1 == blit_h && blit_h < size.h;
+                    if right {
+                        copy(sx1 - 1, sy0, sx1, sy1, dx1, dy0, size.w, dy1, ffi::NEAREST);
+                    }
+                    if bottom {
+                        copy(sx0, sy1 - 1, sx1, sy1, dx0, dy1, dx1, size.h, ffi::NEAREST);
+                    }
+                    if right && bottom {
+                        copy(sx1 - 1, sy1 - 1, sx1, sy1, dx1, dy1, size.w, size.h, ffi::NEAREST);
+                    }
+                };
+                if let Some((halo_tex, origin)) = &halo_src {
                     // Map the element's interior rect into destination texture coordinates.
                     let sx = f64::from(blit_w) / f64::from((cap_x1 - cap_x0).max(1));
                     let sy = f64::from(blit_h) / f64::from((cap_y1 - cap_y0).max(1));
@@ -848,18 +900,8 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                             0,
                         );
                         for strip in strips.into_iter().take(strip_count).flatten() {
-                            gl.BlitFramebuffer(
-                                strip.src_x0,
-                                strip.src_y0,
-                                strip.src_x1,
-                                strip.src_y1,
-                                strip.dst_x0,
-                                strip.dst_y0,
-                                strip.dst_x1,
-                                strip.dst_y1,
-                                ffi::COLOR_BUFFER_BIT,
-                                blit_filter,
-                            );
+                            blit(strip.src_x0, strip.src_y0, strip.src_x1, strip.src_y1,
+                                strip.dst_x0, strip.dst_y0, strip.dst_x1, strip.dst_y1);
                         }
                         gl.FramebufferTexture2D(
                             ffi::READ_FRAMEBUFFER,
@@ -876,89 +918,10 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
 
                     // The element's own area from the live framebuffer.
                     if dx1 > dx0 && dy1 > dy0 {
-                        gl.BlitFramebuffer(
-                            x0,
-                            y0,
-                            x1,
-                            y1,
-                            dx0,
-                            dy0,
-                            dx1,
-                            dy1,
-                            ffi::COLOR_BUFFER_BIT,
-                            blit_filter,
-                        );
+                        blit(x0, y0, x1, y1, dx0, dy0, dx1, dy1);
                     }
-
-                    (fbo, 0, 0)
                 } else {
-                    gl.BlitFramebuffer(
-                        cap_x0,
-                        cap_y0,
-                        cap_x1,
-                        cap_y1,
-                        0,
-                        0,
-                        blit_w,
-                        blit_h,
-                        ffi::COLOR_BUFFER_BIT,
-                        blit_filter,
-                    );
-
-                    (current_read_fbo as u32, cap_x0, cap_y0)
-                };
-
-                // When clamped against a monitor edge whose dimension isn't a multiple of `grid`,
-                // replicate the 1-pixel border into the grid-aligned padding strip (equivalent to
-                // hardware CLAMP_TO_EDGE while keeping every pyramid level exact power-of-two).
-                // Source and destination rectangles never overlap, so reading from our own
-                // texture is well-defined.
-                if blit_w < size.w || blit_h < size.h {
-                    gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, pad_fbo);
-                    let (x1, y1) = (pad_x0 + blit_w, pad_y0 + blit_h);
-                    if blit_w < size.w {
-                        gl.BlitFramebuffer(
-                            x1 - 1,
-                            pad_y0,
-                            x1,
-                            y1,
-                            blit_w,
-                            0,
-                            size.w,
-                            blit_h,
-                            ffi::COLOR_BUFFER_BIT,
-                            ffi::NEAREST,
-                        );
-                    }
-                    if blit_h < size.h {
-                        gl.BlitFramebuffer(
-                            pad_x0,
-                            y1 - 1,
-                            x1,
-                            y1,
-                            0,
-                            blit_h,
-                            blit_w,
-                            size.h,
-                            ffi::COLOR_BUFFER_BIT,
-                            ffi::NEAREST,
-                        );
-                    }
-                    if blit_w < size.w && blit_h < size.h {
-                        gl.BlitFramebuffer(
-                            x1 - 1,
-                            y1 - 1,
-                            x1,
-                            y1,
-                            blit_w,
-                            blit_h,
-                            size.w,
-                            size.h,
-                            ffi::COLOR_BUFFER_BIT,
-                            ffi::NEAREST,
-                        );
-                    }
-                    gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, current_read_fbo as u32);
+                    blit(cap_x0, cap_y0, cap_x1, cap_y1, 0, 0, blit_w, blit_h);
                 }
 
                 // Detach texture so the cached FBO never retains a deleted texture, and restore
@@ -1083,36 +1046,15 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
 
         if let Some(cam) = self.camera {
             let program = Shaders::get_from_frame(frame).camera.clone();
-            let scale = f64::from(self.scale);
-            let screen = [
-                (self.geometry.size.w * scale) as f32,
-                (self.geometry.size.h * scale) as f32,
-            ];
             let tex_to_screen = Mat3::from_translation(Vec2::new(0.5, 0.5))
                 * frame.transformation().matrix()
                 * Mat3::from_translation(Vec2::new(-0.5, -0.5));
-            let smear = (cam.smear.0 * scale, cam.smear.1 * scale);
-            let along = smear.0.hypot(smear.1) * cam.zoom;
-            let outward = cam.radial.abs() * f64::from(screen[0].max(screen[1])) * 0.5;
-            let taps = (along.max(outward) / 3.).ceil().clamp(1., 13.);
-            let taps = if taps < 2. { 1. } else { taps };
             let uniforms = [
-                Uniform::new("g_screen", screen),
+                Uniform::new("g_screen", cam.screen),
                 mat3_uniform("g_tex_to_screen", tex_to_screen),
                 mat3_uniform("g_screen_to_tex", tex_to_screen.inverse()),
-                Uniform::new(
-                    "g_view",
-                    [
-                        (cam.focus.x * scale) as f32,
-                        (cam.focus.y * scale) as f32,
-                        cam.zoom as f32,
-                        taps as f32,
-                    ],
-                ),
-                Uniform::new(
-                    "g_smear",
-                    [smear.0 as f32, smear.1 as f32, cam.radial as f32, 0.],
-                ),
+                Uniform::new("g_view", cam.view),
+                Uniform::new("g_smear", cam.smear),
             ];
             return frame.render_texture_from_to(
                 texture,
@@ -1921,6 +1863,33 @@ mod tests {
             max_diff <= 1,
             "screenshot capture with linear_compositing must match live screen (max_diff={max_diff}/255)"
         );
+    }
+
+    #[test]
+    fn stationary_camera_only_recaptures_on_scene_damage() {
+        smithay::backend::renderer::element::render_elements! {
+            Scene<=GlesRenderer>;
+            Camera=FramebufferEffectElement,
+            Solid=SolidColorRenderElement,
+        }
+        let mut tracker = OutputDamageTracker::new((800, 600), 1.0, Transform::Normal);
+        let mut effect = CameraEffect::new();
+        let geometry = Rectangle::from_size((800., 600.).into());
+        let mut cam = crate::camera::Frame {
+            focus: (400., 300.).into(), zoom: 2., half: (400., 300.), smear: (0., 0.), radial: 0.,
+        };
+        let mut bg = SolidColorBuffer::new((20, 20), Color32F::BLACK);
+        let elements = |effect: &mut CameraEffect, cam, bg: &SolidColorBuffer| [
+            Scene::Camera(effect.render_camera(geometry, 1., cam)),
+            Scene::Solid(SolidColorRenderElement::from_buffer(bg, (380, 280), 1., 1., Kind::Unspecified)),
+        ];
+        let _ = tracker.damage_output(0, &elements(&mut effect, cam, &bg)).unwrap();
+        assert!(tracker.damage_output(1, &elements(&mut effect, cam, &bg)).unwrap().0.is_none());
+        bg.set_color(Color32F::new(1., 1., 1., 1.));
+        let (_, states) = tracker.damage_output(1, &elements(&mut effect, cam, &bg)).unwrap();
+        assert!(states.element_render_state(effect.id.clone()).unwrap().needs_capture);
+        cam.smear.0 = 2.;
+        assert!(tracker.damage_output(1, &elements(&mut effect, cam, &bg)).unwrap().0.is_some());
     }
 
     #[test]

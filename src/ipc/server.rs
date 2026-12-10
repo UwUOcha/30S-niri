@@ -622,6 +622,7 @@ impl State {
             if ipc_ws.idx != u8::try_from(ws_idx + 1).unwrap_or(u8::MAX)
                 || ipc_ws.name.as_ref() != ws.name()
                 || ipc_ws.output.as_ref() != output_name
+                || ipc_ws.view_locked != ws.scrolling().view_lock()
             {
                 need_workspaces_changed = true;
                 break;
@@ -673,6 +674,7 @@ impl State {
                         name: ws.name().cloned(),
                         output: mon.map(|mon| mon.output_name().clone()),
                         is_urgent: ws.is_urgent(),
+                        view_locked: ws.scrolling().view_lock(),
                         is_active: mon.is_some_and(|mon| mon.active_workspace_idx() == ws_idx),
                         is_focused: Some(id) == focused_ws_id,
                         active_window_id: ws.active_window().map(|win| win.id().get()),
@@ -990,6 +992,34 @@ impl State {
         }
     }
 
+    pub fn ipc_refresh_cursor_camera(&self) {
+        let Some(server) = &self.niri.ipc_server else { return };
+        let (on, zoom) = crate::camera::target();
+        let mut state = server.event_stream_state.borrow_mut();
+        if (state.cursor_camera.on, state.cursor_camera.zoom) != (on, zoom) {
+            let event = Event::CursorCameraChanged { on, zoom };
+            state.cursor_camera.apply(event.clone());
+            server.send_event(event);
+        }
+    }
+
+    pub fn ipc_refresh_outputs(&self, outputs: &IpcOutputMap) {
+        let Some(server) = &self.niri.ipc_server else { return };
+        let mut state = server.event_stream_state.borrow_mut();
+        let previous = &state.outputs.outputs;
+        if outputs.len() == previous.len()
+            && outputs.values().all(|o| previous.get(&o.name) == Some(o))
+        {
+            return;
+        }
+
+        let event = Event::OutputsChanged {
+            outputs: outputs.values().map(|o| (o.name.clone(), o.clone())).collect(),
+        };
+        state.outputs.apply(event.clone());
+        server.send_event(event);
+    }
+
     pub fn ipc_refresh_touchpad(&mut self) {
         let Some(server) = &self.niri.ipc_server else {
             return;
@@ -1028,5 +1058,54 @@ impl State {
         let event = Event::ScreenshotCaptured { path };
         state.apply(event.clone());
         server.send_event(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::Fixture;
+
+    #[test]
+    fn indicators_publish_logical_changes_once() {
+        let mut f = Fixture::new();
+        f.add_output(1, (800, 600));
+        let state = f.niri_state();
+        state.refresh_and_flush_clients();
+        let server = state.niri.ipc_server.as_ref().unwrap();
+        let (events, rx) = async_channel::unbounded();
+        let (disconnect, _keep_alive) = async_channel::bounded(1);
+        server.event_streams.borrow_mut().push(EventStreamSender { events, disconnect });
+
+        state.niri.layout.toggle_view_lock();
+        state.ipc_refresh_layout();
+        let Event::WorkspacesChanged { workspaces } = rx.try_recv().unwrap() else { panic!() };
+        assert!(workspaces.iter().any(|ws| ws.is_focused && ws.view_locked));
+        state.ipc_refresh_layout();
+        assert!(rx.is_empty());
+
+        crate::camera::step_zoom(2.);
+        state.ipc_refresh_cursor_camera();
+        assert!(matches!(rx.try_recv(), Ok(Event::CursorCameraChanged { on: true, zoom: 2. })));
+        state.ipc_refresh_cursor_camera();
+        assert!(rx.is_empty());
+        crate::camera::toggle();
+        state.ipc_refresh_cursor_camera();
+        assert!(matches!(rx.try_recv(), Ok(Event::CursorCameraChanged { on: false, zoom: 1. })));
+
+        let backend_outputs = state.backend.ipc_outputs();
+        backend_outputs.lock().unwrap().values_mut().next().unwrap().hdr_enabled = true;
+        state.niri.ipc_outputs_changed = true;
+        state.refresh_ipc_outputs();
+        let Event::OutputsChanged { outputs } = rx.try_recv().unwrap() else { panic!() };
+        let output = outputs.values().next().unwrap();
+        assert!(output.hdr_enabled && output.logical.is_some());
+        state.niri.ipc_outputs_changed = true;
+        state.refresh_ipc_outputs();
+        assert!(rx.is_empty());
+        backend_outputs.lock().unwrap().clear();
+        state.niri.ipc_outputs_changed = true;
+        state.refresh_ipc_outputs();
+        assert!(matches!(rx.try_recv(), Ok(Event::OutputsChanged { outputs }) if outputs.is_empty()));
     }
 }

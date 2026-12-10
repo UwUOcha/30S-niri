@@ -9,7 +9,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
-use crate::{Cast, Event, KeyboardLayouts, Window, Workspace};
+use crate::{Cast, Event, KeyboardLayouts, Output, Window, Workspace};
 
 /// Part of the state communicated via the event stream.
 pub trait EventStreamStatePart {
@@ -49,6 +49,12 @@ pub struct EventStreamState {
 
     /// State of screencasts.
     pub casts: CastsState,
+
+    /// State of the cursor camera.
+    pub cursor_camera: CursorCameraState,
+
+    /// State of the connected outputs.
+    pub outputs: OutputsState,
 
     /// State of touchpads.
     pub touchpad: TouchpadState,
@@ -96,6 +102,28 @@ pub struct CastsState {
     pub casts: HashMap<u64, Cast>,
 }
 
+/// The logical cursor camera state, independent of its spring animation.
+#[derive(Debug)]
+pub struct CursorCameraState {
+    /// Whether the camera is enabled.
+    pub on: bool,
+    /// Target zoom, or 1.0 when off.
+    pub zoom: f64,
+}
+
+impl Default for CursorCameraState {
+    fn default() -> Self {
+        Self { on: false, zoom: 1.0 }
+    }
+}
+
+/// The connected outputs communicated over the event stream.
+#[derive(Debug, Default)]
+pub struct OutputsState {
+    /// Map from a connector name to its output, including disabled outputs.
+    pub outputs: HashMap<String, Output>,
+}
+
 /// The touchpad state communicated over the event stream.
 #[derive(Debug, Default)]
 pub struct TouchpadState {
@@ -118,6 +146,8 @@ impl EventStreamStatePart for EventStreamState {
         events.extend(self.config.replicate());
         events.extend(self.casts.replicate());
         events.extend(self.touchpad.replicate());
+        events.extend(self.cursor_camera.replicate());
+        events.extend(self.outputs.replicate());
         events
     }
 
@@ -129,6 +159,8 @@ impl EventStreamStatePart for EventStreamState {
         let event = self.config.apply(event)?;
         let event = self.casts.apply(event)?;
         let event = self.touchpad.apply(event)?;
+        let event = self.cursor_camera.apply(event)?;
+        let event = self.outputs.apply(event)?;
         Some(event)
     }
 }
@@ -352,5 +384,69 @@ impl EventStreamStatePart for TouchpadState {
             event => return Some(event),
         }
         None
+    }
+}
+
+impl EventStreamStatePart for CursorCameraState {
+    fn replicate(&self) -> Vec<Event> {
+        vec![Event::CursorCameraChanged { on: self.on, zoom: self.zoom }]
+    }
+
+    fn apply(&mut self, event: Event) -> Option<Event> {
+        match event {
+            Event::CursorCameraChanged { on, zoom } => *self = Self { on, zoom },
+            event => return Some(event),
+        }
+        None
+    }
+}
+
+impl EventStreamStatePart for OutputsState {
+    fn replicate(&self) -> Vec<Event> {
+        vec![Event::OutputsChanged { outputs: self.outputs.clone() }]
+    }
+
+    fn apply(&mut self, event: Event) -> Option<Event> {
+        match event {
+            Event::OutputsChanged { outputs } => self.outputs = outputs,
+            event => return Some(event),
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_workspace_defaults_to_unlocked() {
+        let ws: Workspace = serde_json::from_value(json!({
+            "id": 8, "idx": 1, "is_active": true, "is_focused": true, "is_urgent": false
+        })).unwrap();
+        assert!(!ws.view_locked);
+    }
+
+    #[test]
+    fn late_subscriber_replicates_camera_and_full_output_snapshot() {
+        let mut state = EventStreamState::default();
+        assert_eq!((state.cursor_camera.on, state.cursor_camera.zoom), (false, 1.));
+        let output: Output = serde_json::from_value(json!({
+            "name": "DP-1", "make": "", "model": "", "modes": [], "is_custom_mode": false,
+            "vrr_supported": false, "vrr_enabled": false, "hdr_enabled": true
+        })).unwrap();
+        assert!(state.apply(Event::OutputsChanged { outputs: HashMap::from([(output.name.clone(), output)]) }).is_none());
+        assert!(state.apply(Event::CursorCameraChanged { on: true, zoom: 2.5 }).is_none());
+
+        let mut replica = EventStreamState::default();
+        for event in state.replicate() {
+            let wire = serde_json::to_string(&event).unwrap();
+            assert!(replica.apply(serde_json::from_str(&wire).unwrap()).is_none());
+        }
+        assert_eq!((replica.cursor_camera.on, replica.cursor_camera.zoom), (true, 2.5));
+        assert_eq!(replica.outputs.outputs, state.outputs.outputs);
+        replica.apply(Event::OutputsChanged { outputs: HashMap::new() });
+        assert!(replica.outputs.outputs.is_empty());
     }
 }

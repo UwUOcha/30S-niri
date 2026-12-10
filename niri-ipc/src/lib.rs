@@ -1729,7 +1729,7 @@ pub struct VrrToSet {
 }
 
 /// Connected output.
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct Output {
     /// Name of the output.
@@ -2036,6 +2036,9 @@ pub struct Workspace {
     ///
     /// There's only one focused workspace across all outputs.
     pub is_focused: bool,
+    /// Whether the scrolling view of this workspace is locked.
+    #[serde(default)]
+    pub view_locked: bool,
     /// Id of the active window on this workspace, if any.
     pub active_window_id: Option<u64>,
 }
@@ -2319,6 +2322,18 @@ pub enum Event {
     CastStopped {
         /// Stream ID of the stopped screencast.
         stream_id: u64,
+    },
+    /// The cursor camera was toggled or its target zoom changed.
+    CursorCameraChanged {
+        /// Whether the camera is enabled.
+        on: bool,
+        /// Target zoom factor, or 1.0 when off. Does not track animation frames.
+        zoom: f64,
+    },
+    /// The connected outputs changed (including their logical positions and HDR state).
+    OutputsChanged {
+        /// Complete replacement map keyed by connector name, as in [`Response::Outputs`].
+        outputs: HashMap<String, Output>,
     },
     /// Touchpad toggled on/off via [`Action::ToggleTouchpad`].
     TouchpadToggled {

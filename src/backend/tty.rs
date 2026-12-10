@@ -81,7 +81,7 @@ use super::{IpcOutputMap, RenderResult};
 use crate::backend::OutputId;
 use crate::color::{
     white_balance_from_gamma_ramp, EdidColorCaps, HdrStaticMetadataInfo, OutputColorCapabilities,
-    Primaries, SdrEotf, BT2408_REFERENCE_WHITE_NITS, DEFAULT_HDR_MAX_LUMINANCE,
+    OutputColorState, Primaries, SdrEotf, BT2408_REFERENCE_WHITE_NITS, DEFAULT_HDR_MAX_LUMINANCE,
 };
 use crate::cursor::{RenderCursor, XCursor};
 use crate::frame_clock::{FrameClock, RenderTimeSample, ScheduledFrame};
@@ -491,6 +491,34 @@ fn compute_cursor_state(
     }
 }
 
+/// Per-CRTC SDR LUT. Updating the saved ramp invalidates its generation without
+/// comparing (or hashing) ramp entries in the redraw path.
+#[derive(Default)]
+struct SdrKmsLut {
+    ramp: Option<Vec<u16>>,
+    cached: Option<(u32, SdrEotf, Arc<[[u16; 3]]>)>,
+}
+
+impl SdrKmsLut {
+    fn set_ramp(&mut self, ramp: &Option<Vec<u16>>) {
+        if self.ramp != *ramp {
+            self.ramp.clone_from(ramp);
+            self.cached = None;
+        }
+    }
+
+    fn get(&mut self, size: u32, color: &OutputColorState) -> Arc<[[u16; 3]]> {
+        if let Some((cached_size, eotf, lut)) = &self.cached {
+            if (*cached_size, *eotf) == (size, color.sdr_eotf) {
+                return lut.clone();
+            }
+        }
+        let lut = color.sdr_crtc_regamma_lut(size, self.ramp.as_deref());
+        self.cached = Some((size, color.sdr_eotf, lut.clone()));
+        lut
+    }
+}
+
 struct Surface {
     name: OutputName,
     compositor: GbmDrmCompositor,
@@ -518,7 +546,7 @@ struct Surface {
     /// FP16 modifiers the renderer can draw to, for KMS color pipeline mode.
     fp16_modifiers: Vec<Modifier>,
     gamma_suspended_for_color_pipeline: bool,
-    last_gamma_ramp: Option<Vec<u16>>,
+    sdr_lut: SdrKmsLut,
     gamma_props: Option<GammaProps>,
     /// Gamma change to apply upon session resume.
     pending_gamma_change: Option<Option<Vec<u16>>>,
@@ -902,7 +930,7 @@ impl Tty {
 
                         if let Some(gamma_props) = &mut surface.gamma_props {
                             if let Some(ramp) = surface.pending_gamma_change.take() {
-                                surface.last_gamma_ramp = ramp.clone();
+                                surface.sdr_lut.set_ramp(&ramp);
                                 if was_color_pipeline {
                                     let _ = gamma_props.set_gamma(&device.drm, ramp);
                                     let _ = gamma_props.clear_temporary(&device.drm);
@@ -1876,7 +1904,7 @@ impl Tty {
             sdr_format,
             fp16_modifiers,
             gamma_suspended_for_color_pipeline: false,
-            last_gamma_ramp: None,
+            sdr_lut: SdrKmsLut::default(),
             gamma_props,
             pending_gamma_change: None,
             previous_wayland_buffer_timer: None,
@@ -2799,7 +2827,7 @@ impl Tty {
             return Ok(());
         }
 
-        surface.last_gamma_ramp = ramp.clone();
+        surface.sdr_lut.set_ramp(&ramp);
 
         // While HDR or the KMS color pipeline is active, legacy CRTC GAMMA_LUT is kept cleared:
         // HDR applies white balance via CRTC CTM or Output Finalize, and SDR KMS composes the
@@ -3057,11 +3085,6 @@ impl Tty {
             return;
         };
         let output = output.clone();
-        if niri.cursor_effects_active_on(&output) {
-            niri.queue_redraw_all();
-            return;
-        }
-
         // A normal redraw is needed on neighboring outputs the cursor can straddle, and
         // on any old CRTC whose hardware cursor must be cleared after a jump. An outer
         // edge has no such neighbor and stays on the async move path.
@@ -3085,7 +3108,9 @@ impl Tty {
             })
             .cloned()
             .collect();
-        if !peers.is_empty() {
+        // refresh_pointer_outputs already queued the old and new software-effect
+        // footprints. Still clear any hardware cursor left behind on a peer.
+        if niri.cursor_effects_active_on(&output) || !peers.is_empty() {
             for peer in peers {
                 niri.queue_redraw(&peer);
             }
@@ -3336,7 +3361,7 @@ impl Tty {
         color.linear_compositing = linear_compositing;
         color.output_bpc = output_bpc;
         color.gamma_white_balance =
-            white_balance_from_gamma_ramp(surface.last_gamma_ramp.as_deref());
+            white_balance_from_gamma_ramp(surface.sdr_lut.ramp.as_deref());
         // The display re-evaluates its HDR mode (blanking on many monitors and TVs) whenever the
         // infoframe changes, so content metadata is only passed through when HDR turns on. While
         // HDR stays active (a fullscreen video on an output that was already in HDR, SDR white or
@@ -3372,10 +3397,7 @@ impl Tty {
         } else if want_kms_sdr {
             CrtcColor {
                 pq_divisor: Some(crate::color::SDR_CRTC_PQ_DIVISOR),
-                regamma_lut: Some(color.sdr_crtc_regamma_lut(
-                    surface.crtc_regamma_lut_size,
-                    surface.last_gamma_ramp.as_deref(),
-                )),
+                regamma_lut: Some(surface.sdr_lut.get(surface.crtc_regamma_lut_size, &color)),
                 ctm: None,
             }
         } else {
@@ -5229,6 +5251,27 @@ mod tests {
     use niri_ipc::{HSyncPolarity, VSyncPolarity};
 
     use crate::backend::tty::{calculate_drm_mode_from_modeline, calculate_mode_cvt};
+
+    #[test]
+    fn sdr_lut_reuses_only_matching_ramp_size_and_eotf() {
+        use super::{Arc, OutputColorState, SdrEotf, SdrKmsLut};
+        let mut cache = SdrKmsLut::default();
+        let mut color = OutputColorState::new_sdr(SdrEotf::Srgb, 8);
+        let first = cache.get(1024, &color);
+        assert!(Arc::ptr_eq(&first, &cache.get(1024, &color)));
+        color.sdr_eotf = SdrEotf::Gamma22;
+        assert_ne!(first, cache.get(1024, &color));
+        let plain = cache.get(256, &color);
+        assert_eq!(plain.len(), 256);
+        let ramp = Some(vec![0, 0xffff, 0, 0x8000, 0, 0x4000]);
+        cache.set_ramp(&ramp);
+        let tinted = cache.get(256, &color);
+        assert_ne!(plain, tinted);
+        cache.set_ramp(&ramp);
+        assert!(Arc::ptr_eq(&tinted, &cache.get(256, &color)));
+        cache.set_ramp(&None);
+        assert_eq!(plain, cache.get(256, &color));
+    }
 
     #[test]
     fn test_calculate_drmmode_from_modeline() {
