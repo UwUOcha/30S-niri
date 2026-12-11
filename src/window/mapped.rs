@@ -743,6 +743,7 @@ impl LayoutElement for Mapped {
                     popup_rules.geometry_corner_radius.unwrap_or_default(),
                     effect,
                     false,
+                    alpha,
                     xray_pos,
                     &mut |elem| push(elem.into()),
                 )
@@ -758,6 +759,7 @@ impl LayoutElement for Mapped {
         clip_to_geometry: bool,
         surface_anim_scale: Scale<f64>,
         radius: CornerRadius,
+        alpha: f32,
         xray_pos: XrayPos,
         push: &mut dyn FnMut(BackgroundEffectElement),
     ) {
@@ -775,6 +777,7 @@ impl LayoutElement for Mapped {
             radius,
             self.rules.background_effect,
             should_block_out,
+            alpha,
             xray_pos,
             push,
         );

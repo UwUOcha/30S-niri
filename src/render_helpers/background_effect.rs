@@ -2,8 +2,12 @@ use std::sync::{Arc, Mutex};
 
 use niri_config::CornerRadius;
 use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::utils::{Logical, Point, Rectangle, Scale};
-use smithay::wayland::compositor::{with_states, SurfaceData};
+use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
+use smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState;
+use smithay::wayland::compositor::{
+    with_states, with_surface_tree_downward, SurfaceData, TraversalAction,
+};
 use wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::handlers::background_effect::get_cached_blur_region;
@@ -334,6 +338,182 @@ pub fn damage_surface(states: &SurfaceData) {
     }
 }
 
+fn effect_target_rects(
+    geometry_size: Size<f64, Logical>,
+    surface_off: Point<i32, Logical>,
+    surface_anim_scale: Scale<f64>,
+    clip_to_geometry: bool,
+    blur_region: Option<&[Rectangle<i32, Logical>]>,
+    root_surface_geo: Option<Rectangle<i32, Logical>>,
+) -> Option<Vec<Rectangle<i32, Logical>>> {
+    if surface_anim_scale.x <= 0. || surface_anim_scale.y <= 0. {
+        return None;
+    }
+
+    let unscaled_size = geometry_size.downscale(surface_anim_scale);
+    if !unscaled_size.w.is_finite() || !unscaled_size.h.is_finite() {
+        return None;
+    }
+
+    // Round outward conservatively so fractional sizes never skip visible blur at the edge,
+    // while tolerating tiny floating-point error from dividing by `surface_anim_scale`.
+    let geo_w = (unscaled_size.w - 1e-6).ceil() as i32;
+    let geo_h = (unscaled_size.h - 1e-6).ceil() as i32;
+    if geo_w <= 0 || geo_h <= 0 {
+        return Some(Vec::new());
+    }
+    let geo_rect = Rectangle::from_size(Size::from((geo_w, geo_h)));
+
+    let Some(blur_rects) = blur_region else {
+        return Some(vec![geo_rect]);
+    };
+
+    let Some(mut root_geo) = root_surface_geo else {
+        return Some(Vec::new());
+    };
+    root_geo.loc += surface_off;
+
+    let clip_rect = if clip_to_geometry {
+        match root_geo.intersection(geo_rect) {
+            Some(rect) => rect,
+            None => return Some(Vec::new()),
+        }
+    } else {
+        root_geo
+    };
+
+    let mut target_rects = Vec::with_capacity(blur_rects.len());
+    for mut rect in blur_rects.iter().copied() {
+        rect.loc += root_geo.loc;
+        if let Some(clipped) = rect.intersection(clip_rect) {
+            target_rects.push(clipped);
+        }
+    }
+
+    Some(target_rects)
+}
+
+fn rects_covered_by_opaque(
+    target_rects: &[Rectangle<i32, Logical>],
+    opaque_rects: &[Rectangle<i32, Logical>],
+) -> bool {
+    if target_rects.is_empty() {
+        return true;
+    }
+    if opaque_rects.is_empty() {
+        return false;
+    }
+    if target_rects.len() == 1 && opaque_rects.iter().any(|r| r.contains_rect(target_rects[0])) {
+        return true;
+    }
+
+    Rectangle::subtract_rects_many(
+        target_rects.iter().copied(),
+        opaque_rects.iter().copied(),
+    )
+    .is_empty()
+}
+
+fn collect_surface_tree_opaque_rects(
+    surface: &WlSurface,
+    surface_off: Point<i32, Logical>,
+    alpha: f32,
+) -> Vec<Rectangle<i32, Logical>> {
+    let mut opaque_rects = Vec::new();
+
+    with_surface_tree_downward(
+        surface,
+        surface_off,
+        |_, states, location| {
+            let data = states.data_map.get::<RendererSurfaceStateUserData>();
+            if let Some(data) = data {
+                if let Some(view) = data.lock().unwrap().view() {
+                    return TraversalAction::DoChildren(*location + view.offset);
+                }
+            }
+            TraversalAction::SkipChildren
+        },
+        |_, states, location| {
+            let alpha_multiplier = states
+                .cached_state
+                .get::<AlphaModifierSurfaceCachedState>()
+                .current()
+                .multiplier_f32()
+                .unwrap_or(1.0);
+            if alpha * alpha_multiplier < 1.0 {
+                return;
+            }
+
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
+                return;
+            };
+            let guard = data.lock().unwrap();
+            let Some(view) = guard.view() else {
+                return;
+            };
+            let Some(regions) = guard.opaque_regions() else {
+                return;
+            };
+
+            let loc = *location + view.offset;
+            for mut rect in regions.iter().copied() {
+                rect.loc += loc;
+                opaque_rects.push(rect);
+            }
+        },
+        |_, _, _| true,
+    );
+
+    opaque_rects
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_covered_by_opaque_surface(
+    surface: &WlSurface,
+    surface_off: Point<f64, Logical>,
+    geometry_size: Size<f64, Logical>,
+    surface_anim_scale: Scale<f64>,
+    clip_to_geometry: bool,
+    should_block_out: bool,
+    blur_region: Option<&[Rectangle<i32, Logical>]>,
+    root_surface_geo: Option<Rectangle<i32, Logical>>,
+    alpha: f32,
+) -> bool {
+    if alpha < 1.0 {
+        return false;
+    }
+
+    if should_block_out {
+        // Blocked-out windows/layers are drawn as an opaque solid color (clipped to the same
+        // geometry and a smaller corner radius than the background effect).
+        return true;
+    }
+
+    if surface_off.x.fract().abs() > 1e-6 || surface_off.y.fract().abs() > 1e-6 {
+        return false;
+    }
+    let surface_off = Point::from((surface_off.x.round() as i32, surface_off.y.round() as i32));
+
+    let Some(target_rects) = effect_target_rects(
+        geometry_size,
+        surface_off,
+        surface_anim_scale,
+        clip_to_geometry,
+        blur_region,
+        root_surface_geo,
+    ) else {
+        return false;
+    };
+
+    if target_rects.is_empty() {
+        return true;
+    }
+
+    let opaque_rects = collect_surface_tree_opaque_rects(surface, surface_off, alpha);
+    rects_covered_by_opaque(&target_rects, &opaque_rects)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_for_tile(
     ctx: RenderCtx<GlesRenderer>,
     ns: Option<usize>,
@@ -347,10 +527,11 @@ pub fn render_for_tile(
     radius: CornerRadius,
     effect: niri_config::BackgroundEffect,
     should_block_out: bool,
+    alpha: f32,
     xray_pos: XrayPos,
     push: &mut dyn FnMut(BackgroundEffectElement),
 ) {
-    with_states(surface, |states| {
+    let Some((blur_region, root_surface_geo)) = with_states(surface, |states| {
         let background_effect = SurfaceBackgroundEffect::get(states);
         let mut background_effect = background_effect.0.lock().unwrap();
 
@@ -361,25 +542,201 @@ pub fn render_for_tile(
         background_effect.update_render_elements(radius, effect, has_blur_region);
 
         if !background_effect.is_visible() {
-            return;
+            return None;
         }
 
-        let mut surface_geo = surface_geo(states).unwrap_or_default().to_f64();
-        surface_geo.loc += surface_off;
+        Some((blur_region, surface_geo(states)))
+    }) else {
+        return;
+    };
 
-        let Some(params) = render_params_for_tile(
-            geometry,
-            scale,
-            clip_to_geometry,
-            should_block_out,
-            blur_region,
-            surface_geo,
-            surface_anim_scale,
-        ) else {
-            return;
-        };
+    if is_covered_by_opaque_surface(
+        surface,
+        surface_off,
+        geometry.size,
+        surface_anim_scale,
+        clip_to_geometry,
+        should_block_out,
+        blur_region.as_deref().map(Vec::as_slice),
+        root_surface_geo,
+        alpha,
+    ) {
+        return;
+    }
 
-        let xray_pos = xray_pos.offset(params.geometry.loc - geometry.loc);
+    let mut surface_geo = root_surface_geo.unwrap_or_default().to_f64();
+    surface_geo.loc += surface_off;
+
+    let Some(params) = render_params_for_tile(
+        geometry,
+        scale,
+        clip_to_geometry,
+        should_block_out,
+        blur_region,
+        surface_geo,
+        surface_anim_scale,
+    ) else {
+        return;
+    };
+
+    let xray_pos = xray_pos.offset(params.geometry.loc - geometry.loc);
+    with_states(surface, |states| {
+        let background_effect = SurfaceBackgroundEffect::get(states);
+        let background_effect = background_effect.0.lock().unwrap();
         background_effect.render(ctx, ns, params, xray_pos, push);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new(Point::from((x, y)), Size::from((w, h)))
+    }
+
+    #[test]
+    fn full_opaque_window_is_covered() {
+        let target = effect_target_rects(
+            Size::from((800., 600.)),
+            Point::from((0, 0)),
+            Scale::from(1.),
+            true,
+            None,
+            Some(rect(0, 0, 800, 600)),
+        )
+        .unwrap();
+
+        assert!(rects_covered_by_opaque(&target, &[rect(0, 0, 800, 600)]));
+        assert!(!rects_covered_by_opaque(&target, &[]));
+    }
+
+    #[test]
+    fn csd_with_transparent_corners_or_margins_is_not_covered() {
+        let target = effect_target_rects(
+            Size::from((800., 600.)),
+            Point::from((-20, -20)),
+            Scale::from(1.),
+            false,
+            None,
+            Some(rect(0, 0, 840, 640)),
+        )
+        .unwrap();
+
+        // Opaque region inset by 12px at top/bottom for CSD rounded corners.
+        let opaque = [rect(12, 0, 776, 600), rect(0, 12, 800, 576)];
+        assert!(!rects_covered_by_opaque(&target, &opaque));
+
+        // Full opaque region matching window geometry after surface_off shift.
+        assert!(rects_covered_by_opaque(&target, &[rect(0, 0, 800, 600)]));
+    }
+
+    #[test]
+    fn multiple_subsurfaces_covering_geometry() {
+        let target = effect_target_rects(
+            Size::from((800., 600.)),
+            Point::from((0, 0)),
+            Scale::from(1.),
+            true,
+            None,
+            Some(rect(0, 0, 800, 600)),
+        )
+        .unwrap();
+
+        let opaque = [rect(0, 0, 300, 600), rect(300, 0, 500, 600)];
+        assert!(rects_covered_by_opaque(&target, &opaque));
+
+        let opaque_with_gap = [rect(0, 0, 299, 600), rect(300, 0, 500, 600)];
+        assert!(!rects_covered_by_opaque(&target, &opaque_with_gap));
+    }
+
+    #[test]
+    fn blur_region_with_partial_opaque_surface() {
+        // Sidebar on the left (0..200) requests blur; content on the right (200..800) is opaque.
+        let blur_region = [rect(0, 0, 200, 600)];
+        let target = effect_target_rects(
+            Size::from((800., 600.)),
+            Point::from((0, 0)),
+            Scale::from(1.),
+            false,
+            Some(&blur_region),
+            Some(rect(0, 0, 800, 600)),
+        )
+        .unwrap();
+
+        assert!(!rects_covered_by_opaque(&target, &[rect(200, 0, 600, 600)]));
+        assert!(rects_covered_by_opaque(&target, &[rect(0, 0, 200, 600)]));
+    }
+
+    #[test]
+    fn blur_region_respects_clip_to_geometry_and_surface_off() {
+        // Surface is 840x640 with 20px CSD shadow; geometry is 800x600 at surface (20, 20).
+        // Blur region covers the entire surface including shadow.
+        let blur_region = [rect(0, 0, 840, 640)];
+
+        // With clip_to_geometry=true, blur is clipped to (0, 0, 800, 600).
+        let target_clipped = effect_target_rects(
+            Size::from((800., 600.)),
+            Point::from((-20, -20)),
+            Scale::from(1.),
+            true,
+            Some(&blur_region),
+            Some(rect(0, 0, 840, 640)),
+        )
+        .unwrap();
+        assert!(rects_covered_by_opaque(
+            &target_clipped,
+            &[rect(0, 0, 800, 600)]
+        ));
+
+        // With clip_to_geometry=false, blur extends to (-20, -20, 840, 640).
+        let target_unclipped = effect_target_rects(
+            Size::from((800., 600.)),
+            Point::from((-20, -20)),
+            Scale::from(1.),
+            false,
+            Some(&blur_region),
+            Some(rect(0, 0, 840, 640)),
+        )
+        .unwrap();
+        assert!(!rects_covered_by_opaque(
+            &target_unclipped,
+            &[rect(0, 0, 800, 600)]
+        ));
+        assert!(rects_covered_by_opaque(
+            &target_unclipped,
+            &[rect(-20, -20, 840, 640)]
+        ));
+    }
+
+    #[test]
+    fn resize_anim_scale_and_fractional_size() {
+        // Animated size 960x540 for 800x600 window => scale (1.2, 0.9).
+        let scale = Scale::from((960. / 800., 540. / 600.));
+        let target = effect_target_rects(
+            Size::from((960., 540.)),
+            Point::from((0, 0)),
+            scale,
+            true,
+            None,
+            Some(rect(0, 0, 800, 600)),
+        )
+        .unwrap();
+        assert!(rects_covered_by_opaque(&target, &[rect(0, 0, 800, 600)]));
+
+        // Fractional size rounds outward conservatively.
+        let target_frac = effect_target_rects(
+            Size::from((800.5, 600.)),
+            Point::from((0, 0)),
+            Scale::from(1.),
+            true,
+            None,
+            Some(rect(0, 0, 800, 600)),
+        )
+        .unwrap();
+        assert!(!rects_covered_by_opaque(
+            &target_frac,
+            &[rect(0, 0, 800, 600)]
+        ));
+    }
 }

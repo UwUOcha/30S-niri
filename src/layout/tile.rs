@@ -1465,6 +1465,7 @@ impl<W: LayoutElement> Tile<W> {
             clip_to_geometry,
             surface_anim_scale,
             radius,
+            win_alpha,
             xray_pos,
             &mut |elem| push(elem.into()),
         );
