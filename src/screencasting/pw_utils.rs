@@ -135,6 +135,10 @@ struct CastInner {
     rendering_buffers: Vec<(NonNull<pw_buffer>, SyncPoint)>,
 }
 
+// `SPA_VIDEO_TRANSFER_SMPTE2084` (PQ) was added in newer PipeWire headers; keep the
+// stable SPA ABI value explicit so builds against older `pipewire-devel` still compile.
+const SPA_VIDEO_TRANSFER_PQ: spa_video_transfer_function = 14;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoColorimetry {
     SdrBt709Srgb,
@@ -320,7 +324,7 @@ fn make_video_params(
             properties.push(Property {
                 key: FormatProperties::VideoTransferFunction.as_raw(),
                 flags: PropertyFlags::MANDATORY,
-                value: pod::Value::Id(spa::utils::Id(SPA_VIDEO_TRANSFER_SMPTE2084)),
+                value: pod::Value::Id(spa::utils::Id(SPA_VIDEO_TRANSFER_PQ)),
             });
         }
     }
@@ -711,8 +715,7 @@ impl PipeWire {
                             stop_cast();
                             return;
                         };
-                        let colorimetry = if format.transfer_function()
-                            == SPA_VIDEO_TRANSFER_SMPTE2084
+                        let colorimetry = if format.transfer_function() == SPA_VIDEO_TRANSFER_PQ
                             && format.color_primaries() == SPA_VIDEO_COLOR_PRIMARIES_BT2020
                         {
                             VideoColorimetry::HdrPqBt2020
@@ -2247,7 +2250,7 @@ mod tests {
         assert!(tf.flags.contains(PropertyFlags::MANDATORY));
         assert_eq!(
             tf.value,
-            pod::Value::Id(spa::utils::Id(SPA_VIDEO_TRANSFER_SMPTE2084))
+            pod::Value::Id(spa::utils::Id(SPA_VIDEO_TRANSFER_PQ))
         );
         for obj in hdr_objs {
             let mut buf = Vec::new();
