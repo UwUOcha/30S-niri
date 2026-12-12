@@ -47,6 +47,7 @@
               ./niri-visual-tests
               ./resources
               ./src
+              ./vendor
               ./Cargo.toml
               ./Cargo.lock
               ./build.rs
