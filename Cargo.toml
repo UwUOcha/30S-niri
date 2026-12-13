@@ -39,13 +39,13 @@ tracy-client = { version = "0.18.5", default-features = false }
 [workspace.dependencies.smithay]
 # version = "0.4.1"
 git = "https://github.com/UwUOcha/30S-smithay.git"
-rev = "e568500b54c6e8b41db281d1d5fc0315e3731e43"
+rev = "7b836723a71f7fd31c128825b361d189c87770e0"
 default-features = false
 
 [workspace.dependencies.smithay-drm-extras]
 # version = "0.1.0"
 git = "https://github.com/UwUOcha/30S-smithay.git"
-rev = "e568500b54c6e8b41db281d1d5fc0315e3731e43"
+rev = "7b836723a71f7fd31c128825b361d189c87770e0"
 
 [patch.crates-io]
 wayland-backend = { path = "vendor/wayland-backend" }

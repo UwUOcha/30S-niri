@@ -13,6 +13,7 @@ mod floating;
 mod fullscreen;
 mod layer_shell;
 mod output_redraw;
+mod pointer_warping;
 mod remove_output;
 mod transactions;
 mod virtual_pointer;
