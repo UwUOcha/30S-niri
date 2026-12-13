@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use smithay::backend::input::InputTime;
+use smithay::backend::input::{ButtonState, InputTime};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, GestureHoldBeginEvent, GestureHoldEndEvent,
     GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
@@ -185,8 +185,9 @@ impl PointerGrab<State> for SpatialMovementGrab {
     ) {
         handle.button(data, event);
 
-        if handle.current_pressed().is_empty() {
-            // No more buttons are pressed, release the grab.
+        // The initiating press is consumed before Smithay tracks it. Other buttons
+        // (including stale presses from a device switch) don't own this grab.
+        if event.button == self.start_data.button && event.state == ButtonState::Released {
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
     }

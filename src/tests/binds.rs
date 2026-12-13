@@ -2398,6 +2398,38 @@ fn other_input_cancels_release_only_mouse_bind() {
 }
 
 #[test]
+fn spatial_grab_ends_only_on_initiating_button_release() {
+    let (mut f, id, surface) = set_up("gestures { free-view-scroll; }");
+    let pointer = f.niri().seat.get_pointer().unwrap();
+    let mouse = f.client(id).state.virtual_pointer();
+    mouse.motion(1, 500., 400.);
+    mouse.frame();
+    f.roundtrip(id);
+
+    run_f(&mut f, id, &surface, "+LWIN +MouseMiddle");
+    mouse.motion(10, 55., 0.);
+    mouse.frame();
+    f.roundtrip(id);
+    assert!(pointer.is_grabbed());
+
+    // A held (or stale) left button must not keep the pan alive.
+    run_f(&mut f, id, &surface, "+MouseLeft -LWIN -MouseMiddle");
+    assert!(!pointer.is_grabbed());
+    run_f(&mut f, id, &surface, "-MouseLeft");
+
+    // Conversely, releasing another button must not end the pan early.
+    run_f(
+        &mut f,
+        id,
+        &surface,
+        "+LWIN +MouseMiddle +MouseLeft -MouseLeft",
+    );
+    assert!(pointer.is_grabbed());
+    run_f(&mut f, id, &surface, "-MouseMiddle -LWIN");
+    assert!(!pointer.is_grabbed());
+}
+
+#[test]
 fn mouse_button_press_cancels_release_only_key_bind() {
     // A mouse button press is other input, so it interrupts a pending release-only keyboard bind,
     // including one on a bare modifier. Only the mouse bind's press action runs.
