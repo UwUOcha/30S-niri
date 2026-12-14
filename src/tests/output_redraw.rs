@@ -133,3 +133,93 @@ fn living_cursor_warp_preserves_ripple_output_then_cleans_up_when_hidden() {
     niri.refresh_pointer_outputs();
     assert_eq!(queued(niri), [false; 4]);
 }
+
+#[test]
+fn hybrid_living_cursor_uses_software_only_for_events() {
+    use std::time::Duration;
+
+    use smithay::input::pointer::{CursorIcon, CursorImageStatus};
+
+    use crate::cursor_fx as fx;
+
+    let mut f = Fixture::new();
+    for n in 1..=2 {
+        f.add_output(n, (800, 600));
+    }
+    let outputs = [1, 2].map(|n| f.niri_output(n));
+    let niri = f.niri();
+    for (i, out) in outputs.iter().enumerate() {
+        niri.global_space.map_output(out, (i as i32 * 800, 0));
+    }
+    let queued = |niri: &crate::niri::Niri| {
+        outputs.each_ref().map(|o| {
+            matches!(niri.output_state[o].redraw_state, RedrawState::Queued { .. })
+        })
+    };
+    let clear = |niri: &mut crate::niri::Niri| {
+        for out in &outputs {
+            niri.output_state.get_mut(out).unwrap().redraw_state = RedrawState::Idle;
+        }
+    };
+
+    fx::set(fx::Params {
+        on: true,
+        size: 1.,
+        sway: 0.,
+        shadow: 0.,
+        bounce: 1.,
+        ripple: 1.,
+        pop: 1.,
+        ..Default::default()
+    });
+
+    let t0 = Duration::from_secs(10);
+    niri.clock.set_unadjusted(t0);
+    niri.tablet_cursor_location = Some((300., 200.).into());
+    niri.refresh_pointer_outputs();
+    clear(niri);
+
+    // Normal cursor motion in hybrid mode does not disable hardware cursor or force redraw.
+    niri.tablet_cursor_location = Some((350., 210.).into());
+    niri.cursor_move_pending = true;
+    niri.refresh_pointer_outputs();
+    niri.cursor_move_pending = false;
+    assert!(!niri.cursor_effects_active_on(&outputs[0]));
+    assert_eq!(queued(niri), [false, false]);
+
+    // Click triggers bounce/ripple and switches to software cursor for the active output.
+    niri.living_cursor_click();
+    niri.refresh_pointer_outputs();
+    assert!(niri.cursor_effects_active_on(&outputs[0]));
+    assert_eq!(queued(niri), [true, false]);
+
+    let t1 = t0 + Duration::from_millis(10);
+    niri.clock.set_unadjusted(t1);
+    assert!(fx::update(t1, (350., 210.).into(), None, true, false).is_some());
+
+    // Once ripple/bounce finish, hybrid mode returns to hardware cursor after one cleanup redraw.
+    clear(niri);
+    let t2 = t1 + Duration::from_millis(500);
+    niri.clock.set_unadjusted(t2);
+    assert!(!niri.cursor_effects_active_on(&outputs[0]));
+    niri.refresh_pointer_outputs();
+    assert_eq!(queued(niri), [true, false]);
+    clear(niri);
+    niri.refresh_pointer_outputs();
+    assert_eq!(queued(niri), [false, false]);
+
+    // Shape change triggers pop animation, then returns to hardware cursor.
+    niri.cursor_manager
+        .set_cursor_image(CursorImageStatus::Named(CursorIcon::Pointer));
+    niri.refresh_pointer_outputs();
+    assert!(niri.cursor_effects_active_on(&outputs[0]));
+    assert_eq!(queued(niri), [true, false]);
+    clear(niri);
+    niri.clock.set_unadjusted(t2 + Duration::from_millis(250));
+    assert!(!niri.cursor_effects_active_on(&outputs[0]));
+    niri.refresh_pointer_outputs();
+    assert_eq!(queued(niri), [true, false]);
+    clear(niri);
+    niri.refresh_pointer_outputs();
+    assert_eq!(queued(niri), [false, false]);
+}

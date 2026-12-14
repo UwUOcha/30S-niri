@@ -4810,7 +4810,11 @@ impl Niri {
         if crate::cursor_zoom::on(now) || crate::camera::is_active() {
             return true;
         }
-        self.living_cursor_enabled_on(output)
+        self.living_cursor_active_on(output, now)
+    }
+
+    fn living_cursor_active_on(&self, output: &Output, now: Duration) -> bool {
+        self.living_cursor_enabled_on(output) && crate::cursor_fx::active(now)
     }
 
     fn living_cursor_enabled_on(&self, output: &Output) -> bool {
@@ -4828,8 +4832,9 @@ impl Niri {
         }
         let pos = self.tablet_cursor_location
             .unwrap_or_else(|| self.seat.get_pointer().unwrap().current_location());
-        if self.output_under(pos).is_some_and(|(o, _)| self.living_cursor_enabled_on(o)) {
-            crate::cursor_fx::button(true, self.clock.now());
+        if self.output_under(pos).is_some_and(|(o, _)| self.living_cursor_enabled_on(o))
+            && crate::cursor_fx::button(true, self.clock.now())
+        {
             self.queue_redraw_at_cursor();
         }
     }
@@ -5237,9 +5242,31 @@ impl Niri {
             && !matches!(self.cursor_manager.cursor_image(), CursorImageStatus::Hidden);
         let pos = self.tablet_cursor_location
             .unwrap_or_else(|| self.seat.get_pointer().unwrap().current_location());
-        let mut living_cursor_visible = false;
+        if fx_on {
+            let output_under = self.output_under(pos).map(|(o, _)| o.clone());
+            let living_cursor_visible = visible
+                && self.global_space.outputs().any(|o| {
+                    self.living_cursor_enabled_on(o)
+                        && (self.outputs_overlapping_pointer.contains(o)
+                            || output_under.as_ref() == Some(o))
+                });
+            crate::cursor_fx::suspend(!living_cursor_visible);
+            if living_cursor_visible {
+                crate::cursor_fx::prune(now);
+                match self.cursor_manager.cursor_image() {
+                    CursorImageStatus::Named(icon) => {
+                        crate::cursor_fx::named_shape(now, *icon);
+                    }
+                    CursorImageStatus::Surface(surface) => {
+                        crate::cursor_fx::note_surface(now, surface);
+                    }
+                    CursorImageStatus::Hidden => (),
+                }
+            }
+        }
+        let fx_active = fx_on && crate::cursor_fx::active(now);
         for output in self.global_space.outputs() {
-            let living = fx_on && self.living_cursor_enabled_on(output);
+            let living = fx_active && self.living_cursor_enabled_on(output);
             let mut overlap = false;
             if visible && (living || zooming || camera_active) {
                 let geo = self.global_space.output_geometry(output).unwrap().to_f64();
@@ -5266,13 +5293,13 @@ impl Niri {
                 };
                 let cam = camera_active.then(|| crate::camera::current(&output.name())).flatten();
                 let (cursor, rings) = crate::cursor_fx::footprint(
+                    now,
                     Rectangle::from_size(geo.size), bounds, pos,
                     |at| cam.map_or(at - geo.loc, |c| c.to_screen(at - geo.loc)),
                     cam.map_or(1., |c| c.pointer_grow()),
                     if zooming { crate::cursor_zoom::peak_zoom(now) } else { 1. },
                     living, 3. / output.current_scale().fractional_scale(),
                 );
-                living_cursor_visible |= living && cursor;
                 overlap = cursor || rings;
             }
             let state = self.output_state.get_mut(output).unwrap();
@@ -5280,9 +5307,6 @@ impl Niri {
                 state.redraw_state.queue_redraw();
             }
             state.cursor_effect_overlap = overlap;
-        }
-        if fx_on {
-            crate::cursor_fx::suspend(!living_cursor_visible);
         }
     }
 

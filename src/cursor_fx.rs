@@ -12,9 +12,13 @@ use std::time::Duration;
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
+use smithay::backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserData};
 use smithay::input::pointer::CursorIcon;
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::Resource as _;
 use smithay::utils::{Logical, Point, Rectangle, Transform};
+use smithay::wayland::compositor::with_states;
 
 use crate::cursor::XCursor;
 
@@ -47,6 +51,12 @@ pub struct Params {
     pub pop: f64,
     pub pixelated: bool,
     pub disable_in_fullscreen: bool,
+}
+
+impl Params {
+    fn needs_continuous(&self) -> bool {
+        self.on && (self.sway > 0. || self.shadow > 0. || (self.size - 1.).abs() > 1e-3)
+    }
 }
 
 impl Default for Params {
@@ -89,6 +99,12 @@ impl Spring {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Named(CursorIcon),
+    Surface(u64),
+}
+
 #[derive(Default)]
 struct State {
     suspended: bool,
@@ -100,11 +116,51 @@ struct State {
     lift: Spring,
     press_at: Option<Duration>,
     pop_at: Option<Duration>,
-    icon: Option<CursorIcon>,
+    shape: Option<Shape>,
+    last_surface: Option<(ObjectId, CommitCounter)>,
     pending_click: bool,
     ripples: Vec<(Point<f64, Logical>, Duration)>,
     fx: Option<Fx>,
-    surface_key: Option<u64>,
+}
+
+impl State {
+    fn is_animating(&self, now: Duration) -> bool {
+        if !self.params.on {
+            return false;
+        }
+        let p = self.params;
+        let motion = p.sway > 0. || p.shadow > 0.;
+        let busy = |at: Option<Duration>, ms: f64| {
+            at.is_some_and(|at| now < at + Duration::from_millis(ms as u64))
+        };
+        (motion
+            && (!self.tilt.settled(0.)
+                || !self.lift.settled(0.)
+                || self.vel.0.hypot(self.vel.1) > 2.))
+            || (p.ripple > 0.
+                && (self.pending_click
+                    || self
+                        .ripples
+                        .iter()
+                        .any(|(_, at)| busy(Some(*at), RING_MS))))
+            || (p.bounce > 0. && busy(self.press_at, BOUNCE_MS))
+            || (p.pop > 0. && busy(self.pop_at, POP_MS))
+    }
+
+    fn is_active(&self, now: Duration) -> bool {
+        self.params.needs_continuous() || self.is_animating(now)
+    }
+
+    fn set_shape(&mut self, now: Duration, shape: Shape) -> bool {
+        let changed = self.shape.is_some_and(|prev| prev != shape);
+        self.shape = Some(shape);
+        if changed && self.params.on && !self.suspended && self.params.pop > 0. {
+            self.pop_at = Some(now);
+            self.fx = None;
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -167,8 +223,55 @@ pub fn is_on() -> bool {
     STATE.with_borrow(|s| s.params.on)
 }
 
+pub fn active(now: Duration) -> bool {
+    STATE.with_borrow(|s| s.is_active(now))
+}
+
 pub fn disable_in_fullscreen() -> bool {
     STATE.with_borrow(|s| s.params.disable_in_fullscreen)
+}
+
+pub fn prune(now: Duration) {
+    STATE.with_borrow_mut(|s| {
+        if !s.ripples.is_empty() {
+            let ring = Duration::from_millis(RING_MS as u64);
+            s.ripples.retain(|(_, at)| now < *at + ring);
+        }
+    });
+}
+
+pub fn named_shape(now: Duration, icon: CursorIcon) -> bool {
+    STATE.with_borrow_mut(|s| {
+        s.last_surface = None;
+        if !s.params.on || s.suspended || s.params.pop <= 0. {
+            return false;
+        }
+        s.set_shape(now, Shape::Named(icon))
+    })
+}
+
+pub fn note_surface(now: Duration, surface: &WlSurface) -> bool {
+    let should_hash = STATE.with_borrow_mut(|s| {
+        if !s.params.on || s.suspended || s.params.pop <= 0. {
+            return false;
+        }
+        let commit = with_states(surface, |states| {
+            states
+                .data_map
+                .get::<RendererSurfaceStateUserData>()
+                .map(|d| d.lock().unwrap().current_commit())
+        });
+        let id_commit = commit.map(|c| (surface.id(), c));
+        if s.last_surface == id_commit {
+            return false;
+        }
+        s.last_surface = id_commit;
+        s.last_surface.is_some()
+    });
+    if !should_hash {
+        return false;
+    }
+    surface_pixels(surface).is_some_and(|raw| surface_shape(now, raw.key))
 }
 
 /// Reset the shared animation only when no output can display the living pointer.
@@ -183,7 +286,9 @@ pub fn suspend(suspended: bool) {
 
 /// Conservative bounds for all spring angles, including cursor scaling, the shadow offset,
 /// and the full lifetime of each independently anchored ring. Coordinates are output-local.
+#[allow(clippy::too_many_arguments)]
 pub fn footprint(
+    now: Duration,
     output: Rectangle<f64, Logical>,
     cursor: Rectangle<f64, Logical>, // relative to the hotspot
     pos: Point<f64, Logical>,
@@ -209,21 +314,34 @@ pub fn footprint(
             extent = extent.max(far_x.hypot(far_y) * max_scale + shadow);
         }
         let cursor_hit = radius(pos, extent + padding);
+        let ring = Duration::from_millis(RING_MS as u64);
         let ring_radius = (cursor.size.h * max_scale).max(24. * size) * p.ripple * RING_REACH + 4. + padding;
         let ripple_hit = living && p.ripple > 0.
             && ((s.pending_click && radius(pos, ring_radius))
-                || s.ripples.iter().any(|(at, _)| radius(*at, ring_radius)));
+                || s.ripples.iter().any(|(at, t0)| now < *t0 + ring && radius(*at, ring_radius)));
         (cursor_hit, ripple_hit)
     })
 }
 
-pub fn button(pressed: bool, now: Duration) {
+pub fn button(pressed: bool, now: Duration) -> bool {
     STATE.with_borrow_mut(|s| {
-        if s.params.on && !s.suspended && pressed {
-            s.press_at = Some(now);
-            s.pending_click = true;
+        if !s.params.on || s.suspended || !pressed {
+            return false;
         }
-    });
+        let mut triggered = false;
+        if s.params.bounce > 0. {
+            s.press_at = Some(now);
+            triggered = true;
+        }
+        if s.params.ripple > 0. {
+            s.pending_click = true;
+            triggered = true;
+        }
+        if triggered {
+            s.fx = None;
+        }
+        triggered
+    })
 }
 
 pub fn update(
@@ -235,6 +353,16 @@ pub fn update(
 ) -> Option<Fx> {
     STATE.with_borrow_mut(|s| {
         if !visible || s.suspended || !s.params.on || (fullscreen_active && s.params.disable_in_fullscreen) {
+            return None;
+        }
+        if let Some(ic) = icon {
+            s.last_surface = None;
+            s.set_shape(now, Shape::Named(ic));
+        }
+        if !s.is_active(now) {
+            let ring = Duration::from_millis(RING_MS as u64);
+            s.ripples.retain(|(_, at)| now < *at + ring);
+            s.fx = None;
             return None;
         }
         if let (Some(fx), Some(last)) = (&s.fx, s.last) {
@@ -250,39 +378,38 @@ pub fn update(
         };
         let dt = if dt > 0.1 { 0. } else { dt };
 
-        if dt > 0. {
-            let (dx, dy) = (pos.x - s.pos.x, pos.y - s.pos.y);
-            if dx.hypot(dy) > 400. {
-                s.vel = (0., 0.);
+        if p.sway > 0. || p.shadow > 0. {
+            if dt > 0. {
+                let (dx, dy) = (pos.x - s.pos.x, pos.y - s.pos.y);
+                if dx.hypot(dy) > 400. {
+                    s.vel = (0., 0.);
+                } else {
+                    let raw = (dx / dt, dy / dt);
+                    let a = 1. - (-dt / 0.03).exp();
+                    s.vel = (s.vel.0 + (raw.0 - s.vel.0) * a, s.vel.1 + (raw.1 - s.vel.1) * a);
+                }
             } else {
-                let raw = (dx / dt, dy / dt);
-                let a = 1. - (-dt / 0.03).exp();
-                s.vel = (s.vel.0 + (raw.0 - s.vel.0) * a, s.vel.1 + (raw.1 - s.vel.1) * a);
+                s.vel = (0., 0.);
             }
+
+            let (vx, vy) = s.vel;
+            let speed = vx.hypot(vy);
+            let tilt_target = if speed > 1. {
+                let bias = ((vx + vy * SWAY_VERTICAL_WEIGHT) / speed).clamp(-1., 1.);
+                bias * (speed / SWAY_SPEED_REF).clamp(0., 1.) * SWAY_MAX_DEG * p.sway
+            } else {
+                0.
+            };
+            s.tilt.step(tilt_target, 260., 14.5, dt);
+            let lift_target = (speed / LIFT_SPEED).clamp(0., 1.) * p.shadow.min(1.);
+            s.lift.step(lift_target, 120., 20., dt);
         } else {
             s.vel = (0., 0.);
+            s.tilt = Spring::default();
+            s.lift = Spring::default();
         }
         s.pos = pos;
         s.last = Some(now);
-
-        let (vx, vy) = s.vel;
-        let speed = vx.hypot(vy);
-        let tilt_target = if speed > 1. {
-            let bias = ((vx + vy * SWAY_VERTICAL_WEIGHT) / speed).clamp(-1., 1.);
-            bias * (speed / SWAY_SPEED_REF).clamp(0., 1.) * SWAY_MAX_DEG * p.sway
-        } else {
-            0.
-        };
-        s.tilt.step(tilt_target, 260., 14.5, dt);
-        let lift_target = (speed / LIFT_SPEED).clamp(0., 1.) * p.shadow.min(1.);
-        s.lift.step(lift_target, 120., 20., dt);
-
-        if s.icon.is_some() && icon.is_some() && s.icon != icon {
-            s.pop_at = Some(now);
-        }
-        if icon.is_some() {
-            s.icon = icon;
-        }
 
         if s.pending_click {
             s.pending_click = false;
@@ -341,21 +468,7 @@ pub fn update(
 }
 
 pub fn animating(now: Duration) -> bool {
-    STATE.with_borrow(|s| {
-        if !s.params.on {
-            return false;
-        }
-        let busy = |at: Option<Duration>, ms: f64| {
-            at.is_some_and(|at| now < at + Duration::from_millis(ms as u64 + 20))
-        };
-        !s.tilt.settled(0.)
-            || !s.lift.settled(0.)
-            || s.vel.0.hypot(s.vel.1) > 2.
-            || s.ripples.iter().any(|(_, at)| busy(Some(*at), RING_MS))
-            || s.pending_click
-            || busy(s.press_at, BOUNCE_MS)
-            || busy(s.pop_at, POP_MS)
-    })
+    STATE.with_borrow(|s| s.is_animating(now))
 }
 
 #[derive(Clone)]
@@ -498,13 +611,8 @@ pub fn surface_pixels(surface: &WlSurface) -> Option<RawCursor> {
     })
 }
 
-pub fn surface_shape(now: Duration, key: u64) {
-    STATE.with_borrow_mut(|s| {
-        if s.params.on && s.surface_key.is_some_and(|k| k != key) {
-            s.pop_at = Some(now);
-        }
-        s.surface_key = Some(key);
-    });
+pub fn surface_shape(now: Duration, key: u64) -> bool {
+    STATE.with_borrow_mut(|s| s.set_shape(now, Shape::Surface(key)))
 }
 
 pub fn frame_raw(raw: &RawCursor, hot: Point<i32, Logical>, fx: &Fx) -> Frame {
@@ -787,5 +895,98 @@ mod tests {
         let src = vec![255u8; 4 * 4 * 4];
         let f = build_frame(&src, 4, 4, (0., 0.), 0., 2., 1, false);
         assert_eq!(f.hot, Point::from((1., 1.)));
+    }
+
+    #[test]
+    fn hybrid_mode_activates_only_during_event_animations() {
+        let hybrid = Params {
+            on: true,
+            size: 1.,
+            sway: 0.,
+            shadow: 0.,
+            bounce: 1.,
+            ripple: 1.,
+            pop: 1.,
+            ..Default::default()
+        };
+        set(hybrid);
+
+        let t0 = Duration::from_secs(10);
+        assert!(!active(t0));
+        assert!(!animating(t0));
+        assert!(update(t0, (100., 100.).into(), Some(CursorIcon::Default), true, false).is_none());
+
+        // Fast movement without sway/shadow never activates software cursor.
+        let t1 = t0 + Duration::from_millis(8);
+        assert!(update(t1, (250., 140.).into(), Some(CursorIcon::Default), true, false).is_none());
+        assert!(!active(t1));
+        assert!(!animating(t1));
+
+        // Click activates bounce + ripple and clears cleanly once finished even if moving.
+        assert!(button(true, t1));
+        assert!(active(t1));
+        assert!(animating(t1));
+        let t2 = t1 + Duration::from_millis(20);
+        let fx = update(t2, (260., 140.).into(), Some(CursorIcon::Default), true, false).unwrap();
+        assert_eq!(fx.ripples.len(), 1);
+        assert!(fx.scale < 1.0);
+
+        // Moving during the ripple must not keep `animating` alive via velocity after RING_MS.
+        let t3 = t2 + Duration::from_millis(200);
+        assert!(update(t3, (340., 190.).into(), Some(CursorIcon::Default), true, false).is_some());
+        let t_done = t2 + Duration::from_millis(RING_MS as u64);
+        assert!(!animating(t_done));
+        assert!(!active(t_done));
+        assert!(update(t_done, (360., 200.).into(), Some(CursorIcon::Default), true, false).is_none());
+
+        // Shape change triggers pop, then returns to inactive.
+        let t4 = t_done + Duration::from_millis(50);
+        assert!(named_shape(t4, CursorIcon::Pointer));
+        assert!(active(t4));
+        let fx_pop = update(
+            t4 + Duration::from_millis(50),
+            (360., 200.).into(),
+            Some(CursorIcon::Pointer),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(fx_pop.scale > 1.0);
+        let t_pop_done = t4 + Duration::from_millis(POP_MS as u64);
+        assert!(!active(t_pop_done));
+        assert!(update(t_pop_done, (360., 200.).into(), Some(CursorIcon::Pointer), true, false).is_none());
+    }
+
+    #[test]
+    fn hybrid_zero_event_effects_never_activate() {
+        set(Params {
+            on: true,
+            size: 1.,
+            sway: 0.,
+            shadow: 0.,
+            bounce: 0.,
+            ripple: 0.,
+            pop: 0.,
+            ..Default::default()
+        });
+        let t0 = Duration::from_secs(5);
+        assert!(!active(t0));
+        assert!(!button(true, t0));
+        assert!(!named_shape(t0, CursorIcon::Default));
+        assert!(!named_shape(t0 + Duration::from_millis(10), CursorIcon::Pointer));
+        assert!(!active(t0 + Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn continuous_modes_stay_active_at_rest() {
+        let t0 = Duration::from_secs(1);
+        for params in [
+            Params { on: true, sway: 0.5, shadow: 0., size: 1., ..Default::default() },
+            Params { on: true, sway: 0., shadow: 0.3, size: 1., ..Default::default() },
+            Params { on: true, sway: 0., shadow: 0., size: 1.25, ..Default::default() },
+        ] {
+            set(params);
+            assert!(active(t0));
+        }
     }
 }
