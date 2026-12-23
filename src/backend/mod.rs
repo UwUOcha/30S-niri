@@ -85,21 +85,6 @@ impl Backend {
         }
     }
 
-    pub fn cleanup_texture_cache(&mut self) {
-        use smithay::backend::renderer::Renderer as _;
-
-        match self {
-            Self::Tty(tty) => tty.cleanup_texture_cache(),
-            _ => {
-                self.with_primary_renderer(|renderer| {
-                    if let Err(err) = renderer.cleanup_texture_cache() {
-                        warn!("error cleaning up texture cache: {err:?}");
-                    }
-                });
-            }
-        }
-    }
-
     /// DRM render node of the primary renderer, if it has one.
     ///
     /// This is the node clients should allocate dma-bufs on for the primary renderer to import
@@ -184,6 +169,15 @@ impl Backend {
         match self {
             Backend::Tty(tty) => tty.early_import(surface),
             Backend::Winit(_) => (),
+            Backend::Headless(_) => (),
+        }
+    }
+
+    pub fn cleanup_texture_cache(&mut self) {
+        let _span = tracy_client::span!("Backend::cleanup_texture_cache");
+        match self {
+            Backend::Tty(tty) => tty.cleanup_texture_cache(),
+            Backend::Winit(winit) => winit.cleanup_texture_cache(),
             Backend::Headless(_) => (),
         }
     }

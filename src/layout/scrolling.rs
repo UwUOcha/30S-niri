@@ -1124,15 +1124,15 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             }
         }
 
-        if activate && (!self.view_lock || was_empty) {
-            // If this is the first window on an empty workspace, remove the effect of whatever
-            // view_offset was left over and skip the animation.
-            if was_empty {
-                self.view_offset = ViewOffset::Static(0.);
-                self.view_offset =
-                    ViewOffset::Static(self.compute_initial_view_offset_for_column(idx));
-            }
+        // If this is the first window on an empty workspace, remove the effect of whatever
+        // view_offset was left over and skip the animation.
+        if was_empty {
+            self.view_offset = ViewOffset::Static(0.);
+            self.view_offset =
+                ViewOffset::Static(self.compute_initial_view_offset_for_column(idx));
+        }
 
+        if activate && (!self.view_lock || was_empty) {
             let prev_offset = (!was_empty && idx == self.active_column_idx + 1)
                 .then(|| self.view_offset.stationary());
 

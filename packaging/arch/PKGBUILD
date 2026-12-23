@@ -9,7 +9,7 @@ depends=(
     'cairo'
     'glib2'
     'glibc'
-    'libdisplay-info'
+    'libdisplay-info.so'
     'libgcc'
     'libinput'
     'libpipewire'
@@ -87,6 +87,9 @@ package() {
     install -Dm644 resources/niri.service "$pkgdir/usr/lib/systemd/user/niri.service"
     install -Dm644 resources/niri-shutdown.target "$pkgdir/usr/lib/systemd/user/niri-shutdown.target"
     install -Dm644 resources/niri.desktop "$pkgdir/usr/share/wayland-sessions/niri.desktop"
+    install -Dm644 resources/rs.bxt.niri.desktop "$pkgdir/usr/share/applications/rs.bxt.niri.desktop"
+    install -Dm644 resources/niri.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/niri.png"
+    install -Dm644 resources/niri.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/niri.svg"
     install -Dm644 resources/niri-portals.conf "$pkgdir/usr/share/xdg-desktop-portal/niri-portals.conf"
     install -Dm644 README.md "$pkgdir/usr/share/doc/niri/README.md"
     install -Dm644 resources/default-config.kdl "$pkgdir/usr/share/doc/niri/default-config.kdl"

@@ -537,11 +537,26 @@ pub struct EdidColorCaps {
 
 impl EdidColorCaps {
     pub fn from_edid(edid: &[u8]) -> Option<Self> {
-        let info = libdisplay_info::info::Info::parse_edid(edid).ok()?;
-        let hdr = info.hdr_static_metadata();
-        let colorimetry = info.supported_signal_colorimetry();
-        let prim = info.default_color_primaries();
-        let default_gamma = info.default_gamma();
+        // The 0.4 safe wrapper still gates these getters on legacy ABI features.
+        use libdisplay_info_sys::v0_4::info as di;
+
+        // SAFETY: parse_edid reads only the supplied slice. Copy the metadata
+        // owned by di_info before destroying it; none of the copies hold pointers.
+        let (hdr, colorimetry, prim, gamma) = unsafe {
+            let info = di::di_info_parse_edid(edid.as_ptr().cast(), edid.len());
+            if info.is_null() {
+                return None;
+            }
+            let hdr = di::di_info_get_hdr_static_metadata(info).as_ref().copied();
+            let colorimetry = di::di_info_get_supported_signal_colorimetry(info)
+                .as_ref()
+                .copied();
+            let prim = di::di_info_get_default_color_primaries(info).as_ref().copied();
+            let gamma = di::di_info_get_default_gamma(info);
+            di::di_info_destroy(info);
+            (hdr?, colorimetry?, prim?, gamma)
+        };
+        let default_gamma = (gamma != 0.).then_some(gamma);
 
         let default_primaries = if prim.has_primaries && prim.has_default_white_point {
             let candidate = Primaries {
