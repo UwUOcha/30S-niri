@@ -2092,6 +2092,10 @@ impl Tty {
 
         let refresh_interval = output_state.frame_clock.refresh_interval();
 
+        let presentation_time = output_state
+            .vblank_throttle
+            .sanitize_presentation_time(presentation_time, now, refresh_interval);
+
         let time = if presentation_time.is_zero() {
             now
         } else {
