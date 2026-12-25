@@ -3147,31 +3147,8 @@ impl Tty {
             return;
         }
 
-        // Only issue an out-of-band DRM move_cursor when this output is idle.
-        // - During WaitingForVBlank, a page flip is in flight; on nvidia-drm `move_cursor` runs a
-        //   blocking atomic commit that sleeps until that flip finishes.
-        // - During Queued / WaitingForRenderTimer, a normal atomic commit is already scheduled for
-        //   this frame and will reposition the cursor plane without an extra NVKMS flip.
-        let Some(output_state) = niri.output_state.get(&output) else {
+        if !niri.output_state.contains_key(&output) {
             return;
-        };
-        match output_state.redraw_state {
-            RedrawState::Idle | RedrawState::WaitingForEstimatedVBlank(_) => (),
-            RedrawState::WaitingForVBlank { .. } => {
-                if let Some(token) = surface.async_cursor_move_timer.take() {
-                    niri.event_loop.remove(token);
-                }
-                niri.queue_redraw(&output);
-                return;
-            }
-            RedrawState::Queued { .. }
-            | RedrawState::WaitingForRenderTimer { .. }
-            | RedrawState::WaitingForEstimatedVBlankAndQueued(_) => {
-                if let Some(token) = surface.async_cursor_move_timer.take() {
-                    niri.event_loop.remove(token);
-                }
-                return;
-            }
         }
 
         let now = get_monotonic_time();
