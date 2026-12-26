@@ -437,10 +437,37 @@ enum CursorFingerprint {
     },
 }
 
-fn compute_cursor_state(
-    niri: &Niri,
-    output: &Output,
-) -> Option<(CursorFingerprint, Point<i32, Physical>)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LastCursorState {
+    fingerprint: CursorFingerprint,
+    hotspot: Point<i32, Logical>,
+}
+
+struct ComputedCursorState {
+    fingerprint: CursorFingerprint,
+    hotspot: Point<i32, Logical>,
+    local_pos: Point<f64, Logical>,
+    frac_scale: Scale<f64>,
+}
+
+impl ComputedCursorState {
+    fn last_state(&self) -> LastCursorState {
+        LastCursorState {
+            fingerprint: self.fingerprint.clone(),
+            hotspot: self.hotspot,
+        }
+    }
+
+    fn location_for_hotspot(&self, hotspot: Point<i32, Logical>) -> Point<i32, Physical> {
+        (self.local_pos - hotspot.to_f64()).to_physical_precise_round(self.frac_scale)
+    }
+
+    fn location(&self) -> Point<i32, Physical> {
+        self.location_for_hotspot(self.hotspot)
+    }
+}
+
+fn compute_cursor_state(niri: &Niri, output: &Output) -> Option<ComputedCursorState> {
     let output_scale = output.current_scale();
     let output_geo = niri.global_space.output_geometry(output)?;
     let pointer_pos = niri
@@ -461,15 +488,16 @@ fn compute_cursor_state(
                     .get::<RendererSurfaceStateUserData>()
                     .map(|d| d.lock().unwrap().current_commit())
             })?;
-            let loc = (local_pos - hotspot.to_f64()).to_physical_precise_round(frac_scale);
-            Some((
-                CursorFingerprint::Surface {
+            Some(ComputedCursorState {
+                fingerprint: CursorFingerprint::Surface {
                     id: surface.id(),
                     commit,
                     hotspot,
                 },
-                loc,
-            ))
+                hotspot,
+                local_pos,
+                frac_scale,
+            })
         }
         RenderCursor::Named {
             icon,
@@ -478,15 +506,16 @@ fn compute_cursor_state(
         } => {
             let (frame_idx, frame) = cursor.frame(niri.start_time.elapsed().as_millis() as u32);
             let hotspot = XCursor::hotspot(frame).to_logical(scale);
-            let loc = (local_pos - hotspot.to_f64()).to_physical_precise_round(frac_scale);
-            Some((
-                CursorFingerprint::Named {
+            Some(ComputedCursorState {
+                fingerprint: CursorFingerprint::Named {
                     icon,
                     scale,
                     frame_idx,
                 },
-                loc,
-            ))
+                hotspot,
+                local_pos,
+                frac_scale,
+            })
         }
     }
 }
@@ -559,7 +588,7 @@ struct Surface {
     submitted_timing: SubmittedTiming,
     /// Cursor content fingerprint last scanned out on the hardware cursor plane (`None` when the
     /// cursor was hidden, software-composited, or not on this output).
-    last_cursor_fingerprint: Option<CursorFingerprint>,
+    last_cursor_state: Option<LastCursorState>,
     /// Monotonic timestamp of the last asynchronous DRM `move_cursor` ioctl on this CRTC.
     last_async_cursor_move: Option<Duration>,
     /// Deferred timer scheduled when an async cursor move is throttled by
@@ -1401,7 +1430,7 @@ impl Tty {
                     warn!("error resetting DrmCompositor state: {err:?}");
                 }
                 surface.compositor.reset_buffers();
-                surface.last_cursor_fingerprint = None;
+                surface.last_cursor_state = None;
                 if let Some(token) = surface.async_cursor_move_timer.take() {
                     niri.event_loop.remove(token);
                 }
@@ -1910,7 +1939,7 @@ impl Tty {
             previous_wayland_buffer_timer: None,
             gpu_timer: GpuRenderTimer::new(),
             submitted_timing: SubmittedTiming::Unmeasured,
-            last_cursor_fingerprint: None,
+            last_cursor_state: None,
             last_async_cursor_move: None,
             async_cursor_move_timer: None,
             vblank_frame: None,
@@ -2496,7 +2525,7 @@ impl Tty {
         };
 
         // Hand them over to the DRM.
-        let rendered_cursor_fingerprint = compute_cursor_state(niri, output).map(|(fp, _)| fp);
+        let rendered_cursor_state = compute_cursor_state(niri, output).map(|s| s.last_state());
         let kms_color_pipeline = output_color.kms_color_pipeline;
         let drm_compositor = &mut surface.compositor;
         drm_compositor.set_cursor_color_transform(output_color.cursor_color_transform());
@@ -2590,8 +2619,8 @@ impl Tty {
             },
         ) {
             Ok(res) => {
-                let next_cursor_fingerprint = if res.cursor_element.is_some() {
-                    rendered_cursor_fingerprint
+                let next_cursor_state = if res.cursor_element.is_some() {
+                    rendered_cursor_state
                 } else {
                     None
                 };
@@ -2638,7 +2667,7 @@ impl Tty {
 
                     match drm_compositor.queue_frame(data) {
                         Ok(()) => {
-                            surface.last_cursor_fingerprint = next_cursor_fingerprint;
+                            surface.last_cursor_state = next_cursor_state;
                             let cpu_total = get_monotonic_time().saturating_sub(redraw_start);
                             let output_state = niri.output_state.get_mut(output).unwrap();
                             surface.submitted_timing = if is_direct_scanout
@@ -2705,16 +2734,16 @@ impl Tty {
                             // prevent us from submitting the same red frame.
                             linear_scene.clear();
                             drm_compositor.reset_buffer_ages();
-                            surface.last_cursor_fingerprint = None;
+                            surface.last_cursor_state = None;
                         }
                     }
                 } else {
-                    surface.last_cursor_fingerprint = next_cursor_fingerprint;
+                    surface.last_cursor_state = next_cursor_state;
                     rv = RenderResult::NoDamage;
                 }
             }
             Err(err) => {
-                surface.last_cursor_fingerprint = None;
+                surface.last_cursor_state = None;
                 // Can fail if we switched to a different TTY.
                 warn!("error rendering frame: {err}");
                 if kms_color_pipeline && device.drm.is_active() {
@@ -3032,7 +3061,7 @@ impl Tty {
 
         for device in self.devices.values_mut() {
             for surface in device.surfaces.values_mut() {
-                surface.last_cursor_fingerprint = None;
+                surface.last_cursor_state = None;
                 if let Err(err) = surface.compositor.clear() {
                     warn!("error clearing drm surface: {err:?}");
                 }
@@ -3108,7 +3137,7 @@ impl Tty {
                             .and_then(|state| {
                                 self.devices.get(&state.node)?.surfaces.get(&state.crtc)
                             })
-                            .is_some_and(|surface| surface.last_cursor_fingerprint.is_some()))
+                            .is_some_and(|surface| surface.last_cursor_state.is_some()))
             })
             .cloned()
             .collect();
@@ -3122,7 +3151,7 @@ impl Tty {
             return;
         }
 
-        let Some((fingerprint, element_location)) = compute_cursor_state(niri, &output) else {
+        let Some(cursor_state) = compute_cursor_state(niri, &output) else {
             niri.queue_redraw_all();
             return;
         };
@@ -3143,13 +3172,22 @@ impl Tty {
             return;
         };
 
-        if surface.last_cursor_fingerprint.as_ref() != Some(&fingerprint) {
+        let Some(last_cursor) = surface.last_cursor_state.as_ref() else {
             if let Some(token) = surface.async_cursor_move_timer.take() {
                 niri.event_loop.remove(token);
             }
             niri.queue_redraw(&output);
             return;
-        }
+        };
+
+        let element_location = if last_cursor.fingerprint != cursor_state.fingerprint {
+            // Queue a redraw to upload the new cursor image, but keep moving the currently
+            // scanned-out hardware cursor via PIO with its own hotspot until the new frame flips.
+            niri.queue_redraw(&output);
+            cursor_state.location_for_hotspot(last_cursor.hotspot)
+        } else {
+            cursor_state.location()
+        };
 
         if !niri.output_state.contains_key(&output) {
             return;

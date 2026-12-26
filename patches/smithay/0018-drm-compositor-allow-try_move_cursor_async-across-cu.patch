@@ -1,0 +1,40 @@
+From 4959bbf699eb580ff555d47046c8a7c643a27f22 Mon Sep 17 00:00:00 2001
+From: Mikhail <ochalitva@gmail.com>
+Date: Sat, 26 Dec 2026 22:57:34 +0300
+Subject: [PATCH] drm-compositor: allow try_move_cursor_async across cursor
+ buffer swaps
+
+---
+ src/backend/drm/compositor/mod.rs | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
+index 95be295..079b2d2 100644
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -3465,9 +3465,9 @@ where
+     /// the legacy DRM `move_cursor` ioctl (`DRM_IOCTL_MODE_CURSOR`).
+     ///
+     /// Allowed while a page flip is in flight (`pending_frame`) or queued (`queued_frame`) as long
+-    /// as no modeset/color commit is pending and the in-flight flip keeps the exact same cursor
+-    /// framebuffer and geometry (drivers with `atomic_async_update` or NVKMS PIO cursor moves
+-    /// execute this without blocking on the in-flight flip).
++    /// as no modeset/color commit is pending and the cursor plane remains active with unchanged
++    /// geometry (drivers with `atomic_async_update` or NVKMS PIO cursor moves execute this without
++    /// blocking on the in-flight flip, even if the pending flip swaps in a new cursor framebuffer).
+     pub fn try_move_cursor_async(&mut self, element_location: Point<i32, Physical>) -> AsyncCursorMove {
+         if !self.surface.is_active()
+             || self.reset_pending
+@@ -3529,8 +3529,7 @@ where
+             else {
+                 return AsyncCursorMove::NeedsRedraw;
+             };
+-            if *current_cursor.buffer.as_ref() != *cursor_plane_config.buffer.as_ref()
+-                || current_cursor.properties.src != cursor_plane_config.properties.src
++            if current_cursor.properties.src != cursor_plane_config.properties.src
+                 || current_cursor.properties.dst.size != cursor_plane_config.properties.dst.size
+             {
+                 return AsyncCursorMove::NeedsRedraw;
+-- 
+2.98.0
+
