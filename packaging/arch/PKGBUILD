@@ -1,5 +1,5 @@
 pkgname=30s-niri
-pkgver=26.4.0
+pkgver=26.12.0
 pkgrel=1
 pkgdesc='30S fork of niri with HDR/KMS color pipelines, NVIDIA optimizations, cursor effects & zoom camera, blur improvements, window throw, view lock, and OLED protection'
 arch=('x86_64' 'x86_64_v3')
@@ -41,7 +41,7 @@ optdepends=(
     'xdg-desktop-portal-gtk: a suggested XDG desktop portal'
     'xdg-desktop-portal-gnome: a XDG desktop portal required for screencasting'
 )
-provides=('niri=26.4.0' 'wayland-compositor')
+provides=('niri=26.12.0' 'wayland-compositor')
 conflicts=('niri' 'niri-git' 'niri-fork')
 options=(!lto !debug)
 
